@@ -157,6 +157,15 @@ class ResourceIconTest(TestCase):
 
         self.assert_icon_sizes(resource, (0, 0, 255))
 
+    def test_invalid_icon_warns_without_aborting_save(self):
+        resource = self.create_resource()
+        resource.icon_file = SimpleUploadedFile("invalid.png", b"invalid image", content_type="image/png")
+
+        with self.assertLogs("clist.models", level="WARNING"):
+            resource.save(update_fields=["icon_file"])
+
+        assert Resource.objects.get(pk=resource.pk).icon_file.name == resource.icon_file.name
+
     def test_uploading_same_filename_regenerates_sizes(self):
         resource = self.create_resource()
         resource.update_icon_sizes()

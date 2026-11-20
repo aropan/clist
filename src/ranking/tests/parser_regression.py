@@ -471,6 +471,7 @@ def use_parser_cache(plugin_module, cache_path, allow_network):
     try:
         with ExitStack() as stack:
             original_get = requester.get
+            original_get_safe = requester.get_safe
             original_head = requester.head
             original_geturl = requester.geturl
 
@@ -486,6 +487,45 @@ def use_parser_cache(plugin_module, cache_path, allow_network):
                         if cache_url != url:
                             kwargs["md5_file_cache"] = cache_url
                 return original_get(req, url, *args, **kwargs)
+
+            def cached_get_safe(req, url, *, allowed_origins, **kwargs):
+                if (
+                    kwargs.get("with_cookies")
+                    or kwargs.get("post") is not None
+                    or kwargs.get("method") not in (None, "GET")
+                ):
+                    return original_get_safe(req, url, allowed_origins=allowed_origins, **kwargs)
+
+                # A recording made under a different origin policy or size limit cannot satisfy this request.
+                policy = json.dumps([allowed_origins, kwargs.get("max_bytes")])
+                key = _method_cache_key(f"SAFE GET {policy}", _request_cache_url(url))
+                body = cache_directory / f"{key}.html"
+                metadata_path = body.with_suffix(".html.meta.json")
+                if allow_network:
+                    response = original_get_safe(req, url, allowed_origins=allowed_origins, **kwargs)
+                    body.write_bytes(response.content)
+                    write_json(
+                        metadata_path,
+                        {
+                            "url": response.url,
+                            "code": response.status_code,
+                            "content_type": response.headers.get("Content-Type"),
+                        },
+                    )
+                    return response
+
+                if not metadata_path.is_file() or not body.is_file():
+                    return _unexpected_network_access(url)
+                metadata = read_json(metadata_path)
+                response = requests.Response()
+                response.url = metadata["url"]
+                response.status_code = metadata["code"]
+                if metadata["content_type"]:
+                    response.headers["Content-Type"] = metadata["content_type"]
+                response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+                response._content = body.read_bytes()
+                response._content_consumed = True
+                return response
 
             def cached_head(req, url):
                 key = _method_cache_key("HEAD", url)
@@ -521,6 +561,8 @@ def use_parser_cache(plugin_module, cache_path, allow_network):
                 return methods_cache[key]["result"]
 
             stack.enter_context(patch.object(requester, "get", cached_get))
+            stack.enter_context(patch.object(requester, "get_safe", cached_get_safe))
+            stack.enter_context(patch.object(type(REQ), "get_safe", cached_get_safe))
             stack.enter_context(patch.object(requester, "head", cached_head))
             stack.enter_context(patch.object(requester, "geturl", cached_geturl))
             if not allow_network:

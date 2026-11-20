@@ -28,6 +28,7 @@ import urllib.request
 import zlib
 from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
+from email.message import Message
 from gzip import GzipFile
 from hashlib import md5
 from http.cookiejar import Cookie, MozillaCookieJar
@@ -41,11 +42,15 @@ from time import sleep
 
 import brotli
 import chardet
+import urllib3
 from distutils.util import strtobool
 from filelock import FileLock
+from lazy_object_proxy import Proxy
 from requests.models import Response
 
 from utils.proxy_list import ProxyList
+
+from .safe import ExternalRequestError, UnsafeURL, _session_for
 
 logging.getLogger("chardet.charsetprober").setLevel(logging.INFO)
 logger = logging.getLogger("utils.requester")
@@ -679,6 +684,51 @@ class requester:
             return self.proxer.fail(proxy=proxy or self.proxy, force=force) and not self.proxer.without_new_proxy
         return False
 
+    def _declared_charset(self, data, content_type):
+        headers = Message()
+        headers["Content-Type"] = content_type or ""
+        charset = headers.get_content_charset()
+        if charset or (content_type and "html" not in headers.get_content_type()):
+            return charset
+        for tag in re.finditer(
+            rb"<!--.*?(?:-->|$)|(<meta\b[^>]*(?:>|$))|</head\s*>|<(?:body|pre|script|style)\b",
+            data,
+            re.I | re.S,
+        ):
+            if tag[1]:
+                match = re.search(rb"""\bcharset\s*=\s*["']?([a-z0-9._:+-]+)""", tag[1], re.I)
+                if match:
+                    return match[1].decode("ascii").lower()
+            elif not tag[0].startswith(b"<!--"):
+                break
+        return None
+
+    def get_safe(
+        self, url, *, allowed_origins, with_cookies=False, post=None, method=None, max_bytes=4 * 1024 * 1024, timeout=15
+    ):
+        """Return a bounded Response. Opt in to the requester's cookies and navigation state."""
+        if method is None:
+            method = "POST" if post is not None else "GET"
+        if method not in ("GET", "HEAD", "POST") or (post is not None and method != "POST"):
+            raise ValueError("Invalid external request method")
+        if (with_cookies or post is not None) and allowed_origins is None:
+            raise UnsafeURL("Cookies and form data require an explicit origin allowlist")
+        try:
+            if with_cookies:
+                url = urllib.parse.urljoin(self.last_url, url)
+            with _session_for(url, allowed_origins, max_bytes, timeout) as session:
+                if with_cookies:
+                    session.cookies = self.cookiejar
+                response = session.request(method, url, data=post, stream=True)
+            if with_cookies:
+                content_type = response.headers.get("Content-Type")
+                response.encoding = self._declared_charset(response.content, content_type) or "utf-8"
+                self.last_url = response.url
+                self.last_page = response.text
+            return response
+        except (OSError, ValueError, http.client.HTTPException, urllib3.exceptions.HTTPError) as error:
+            raise ExternalRequestError("Unable to download external content") from error
+
     def get(
         self,
         url,
@@ -778,14 +828,8 @@ class requester:
             if not isinstance(page, bytes):
                 return page
 
-            matches = re.findall(r'charset=["\']?(?P<charset>[^"\'\s\.>;,]{3,}\b)', str(page), re.IGNORECASE)
-            if matches and detect_charsets is not None:
-                charsets = [c.lower() for c in matches]
-                if len(charsets) > 1 and len(set(charsets)) > 1:
-                    self.print(f"[WARNING] set multi charset values: {charsets}")
-                charset = charsets[-1].lower()
-            else:
-                charset = "utf-8"
+            charset = self._declared_charset(page, response_content_type) if detect_charsets is not None else None
+            charset = charset or "utf-8"
 
             if detect_charsets:
                 try:
@@ -1334,3 +1378,23 @@ class requester:
                 metadata_file_cache = self.dir_cache + file_cache + ".meta.json"
                 if path.isfile(metadata_file_cache):
                     remove(metadata_file_cache)
+
+
+def create_requester():
+    req = requester(
+        cookie_filename=os.environ.get("REQUESTER_COOKIE_FILENAME", "sharedfiles/cookies.txt"),
+        proxy_filepath="sharedfiles/proxy",
+    )
+    req.caching = "REQUESTER_CACHING" in os.environ
+    req.time_out = 45
+    req.debug_output = "REQUESTER_DEBUG" in os.environ
+    return req
+
+
+class _SharedRequester(Proxy):
+    """Anonymous downloads can run before the parser's cookies and proxies are initialized."""
+
+    get_safe = requester.get_safe
+
+
+REQ = _SharedRequester(create_requester)

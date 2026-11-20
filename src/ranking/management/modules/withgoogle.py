@@ -569,5 +569,6 @@ class Statistic(BaseModule):
 
     @staticmethod
     def get_source_code(contest, problem):
-        solution = REQ.get(problem["url"])
+        origins = contest.resource.get_outbound_origins("solutions", contest=contest)
+        solution = REQ.get_safe(problem["url"], allowed_origins=origins, with_cookies=True).text
         return {"solution": solution}

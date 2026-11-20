@@ -194,6 +194,7 @@ class Statistic(BaseModule):
     def get_source_code(contest, problem):
         if "url" not in problem:
             raise ExceptionParseStandings("Not found url")
-        solution = REQ.get(problem["url"])
+        origins = contest.resource.get_outbound_origins("solutions", contest=contest)
+        solution = REQ.get_safe(problem["url"], allowed_origins=origins, with_cookies=True).text
         ret = {"solution": solution}
         return ret

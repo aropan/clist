@@ -9,7 +9,6 @@ from threading import Lock
 from time import sleep
 
 import pytz
-import requests
 from django.utils.timezone import now
 
 from logify import live as tqdm
@@ -18,6 +17,7 @@ from logify import live as tqdm
 from ranking.management.modules.common import LOG, REQ, BaseModule
 from ranking.management.modules.excepts import ExceptionParseStandings, ProxyLimitReached
 from utils.ratelimiter import RateLimiter
+from utils.requester import ExternalRequestError
 
 
 def is_rate_limit_error(e):
@@ -340,5 +340,9 @@ class Statistic(BaseModule):
 
     @staticmethod
     def get_source_code(contest, problem):
-        solution = requests.get(problem["url"]).content.decode("utf8")
+        origins = contest.resource.get_outbound_origins("solutions", contest=contest)
+        try:
+            solution = REQ.get_safe(problem["url"], allowed_origins=origins).content.decode("utf8")
+        except (ExternalRequestError, UnicodeError) as error:
+            raise ExceptionParseStandings("Unable to download solution") from error
         return {"solution": solution}

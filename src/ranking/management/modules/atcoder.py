@@ -83,14 +83,23 @@ class Statistic(BaseModule):
 
     @staticmethod
     def _get(*args, **kwargs):
-        page = req.get(*args, raise_codes={404}, **kwargs)
+        if "safe_origins" in kwargs:
+            origins = kwargs.pop("safe_origins")
+
+            def get(url, post=None):
+                return req.get_safe(url, post=post, allowed_origins=origins, with_cookies=True).text
+
+        else:
+            get = req.get
+            kwargs["raise_codes"] = {404}
+        page = get(*args, **kwargs)
         form = req.form(limit=2, page=page, selectors=['class="form-horizontal"'])
         if form:
             form["post"].update({
                 "username": conf.ATCODER_HANDLE,
                 "password": conf.ATCODER_PASSWORD,
             })
-            page = req.get(form["url"], post=form["post"])
+            page = get(form["url"], post=form["post"])
         return page
 
     def fetch_submissions(self, fuser=None, c_page=1):
@@ -759,7 +768,8 @@ class Statistic(BaseModule):
         if "url" not in problem:
             raise ExceptionParseStandings("Not found url")
 
-        page = Statistic._get(problem["url"])
+        origins = contest.resource.get_outbound_origins("solutions", contest=contest)
+        page = Statistic._get(problem["url"], safe_origins=origins)
         match = re.search(r'<pre[^>]*id="submission-code"[^>]*>(?P<source>[^<]*)</pre>', page)
         if not match:
             raise ExceptionParseStandings("Not found source code")

@@ -197,7 +197,8 @@ class Statistic(BaseModule):
 
     @staticmethod
     def get_source_code(contest, problem):
-        page = REQ.get(problem["url"])
+        origins = contest.resource.get_outbound_origins("solutions", contest=contest)
+        page = REQ.get_safe(problem["url"], allowed_origins=origins, with_cookies=True).text
         match = re.search(r'<pre[^>]*id="code"[^>]*>(?P<solution>.*?)</pre>', page, re.DOTALL)
         if not match:
             return {}

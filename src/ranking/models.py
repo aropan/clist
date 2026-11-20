@@ -1,11 +1,6 @@
-import hashlib
 import itertools
-import os
-import re
 from urllib.parse import quote, urljoin
 
-import magic
-import requests
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
@@ -26,6 +21,7 @@ from clist.templatetags.extras import get_item, get_statistic_stats, has_season
 from clist.utils import update_account_by_coders
 from pyclist.indexes import DescNullsLastIndex, ExpressionIndex, GinIndexTrgrmOps
 from pyclist.models import BaseManager, BaseModel
+from ranking.avatars import download_avatar
 from ranking.enums import AccountType
 from true_coders.models import Coder, Party
 from utils.signals import update_n_field_on_change
@@ -513,40 +509,20 @@ class AccountRenaming(BaseModel):
 
 
 def download_avatar_url(account):
-    download_avatar_url = account.info.pop("download_avatar_url_", None)
-    if not download_avatar_url:
+    url = account.info.pop("download_avatar_url_", None)
+    if not url:
         return
 
-    checksum_field = account.resource.info.get("standings", {}).get("download_avatar_checksum_field")
-    if checksum_field:
-        headers = requests.head(download_avatar_url).headers
-        checksum_value = headers[checksum_field]
-        checksum_field += "_"
-        if checksum_value == account.info.get(checksum_field):
-            return
-
-    response = requests.get(download_avatar_url)
-    if response.status_code != 200:
+    resource = account.resource
+    header = resource.info.get("standings", {}).get("download_avatar_checksum_field")
+    downloaded = download_avatar(
+        url, resource, checksum_header=header, previous_checksum=account.info.get(f"{header}_") if header else None
+    )
+    if downloaded is None:
         return
-
-    content_type = response.headers.get("Content-Type")
-    if not content_type:
-        content_type = magic.from_buffer(response.content, mime=True)
-    ext = content_type.split("/")[-1]
-    ext = ext.split("+")[0]
-    folder = re.sub(r"[./]", "_", account.resource.host)
-    hashname = hashlib.md5(download_avatar_url.encode()).hexdigest()
-    hashname = hashname[:2] + "/" + hashname[2:4] + "/" + hashname[4:]
-    relpath = os.path.join("avatars", folder, f"{hashname}.{ext}")
-    filepath = os.path.join(settings.MEDIA_ROOT, relpath)
-
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    with open(filepath, "wb") as fo:
-        fo.write(response.content)
-
-    account.info[AVATAR_RELPATH_FIELD] = relpath
-    if checksum_field:
-        account.info[checksum_field] = checksum_value
+    account.info[AVATAR_RELPATH_FIELD], checksum = downloaded
+    if header:
+        account.info[f"{header}_"] = checksum
 
 
 ACCOUNT_TYPE_COUNTER_FIELDS = {

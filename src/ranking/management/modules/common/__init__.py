@@ -6,7 +6,6 @@
 import csv
 import json
 import logging
-import os
 import re
 import urllib.parse
 from abc import ABCMeta, abstractmethod
@@ -15,26 +14,11 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 
 import pytz
-from lazy_load import lz
 
 from clist.templatetags.extras import as_number, get_item
 from ranking.management.modules.excepts import ExceptionParseStandings
 from utils import parsed_table
-from utils.requester import requester
-
-
-def create_requester():
-    req = requester(
-        cookie_filename=os.environ.get("REQUESTER_COOKIE_FILENAME", "sharedfiles/cookies.txt"),
-        proxy_filepath="sharedfiles/proxy",
-    )
-    req.caching = "REQUESTER_CACHING" in os.environ
-    req.time_out = 45
-    req.debug_output = "REQUESTER_DEBUG" in os.environ
-    return req
-
-
-REQ = lz(create_requester)
+from utils.requester import REQ, create_requester
 
 
 class CustomRequester:

@@ -76,6 +76,7 @@ from utils.colors import get_n_colors
 from utils.json_field import JSONF
 from utils.mathutils import max_with_none, min_with_none
 from utils.regex import get_iregex_filter
+from utils.requester import ExternalRequestError
 from utils.timetools import parse_datetime
 
 
@@ -1984,7 +1985,7 @@ def solutions(request, sid, problem_key):
                 stat.update(source_code)
             except NotImplementedError:
                 return HttpResponseBadRequest("Not implemented")
-            except ExceptionParseStandings, FailOnGetResponse:
+            except ExceptionParseStandings, FailOnGetResponse, ExternalRequestError:
                 return HttpResponseNotFound("Unable to obtain a solution")
             except ProxyLimitReached:
                 return HttpResponseNotFound("Proxy limit reached")

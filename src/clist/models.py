@@ -1,6 +1,5 @@
 import calendar
 import copy
-import io
 import itertools
 import logging
 import math
@@ -12,7 +11,6 @@ from datetime import UTC, datetime, timedelta
 from typing import ClassVar
 from urllib.parse import urljoin, urlparse
 
-import requests
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
 from django.contrib.contenttypes.models import ContentType
@@ -25,7 +23,7 @@ from django.http import Http404
 from django.urls import reverse
 from django.utils.timezone import now as timezone_now
 from django_ltree.fields import PathField
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
 from clist.templatetags.extras import get_item, get_problem_key, slug
 from clist.utils import similar_contests_queryset, update_accounts_by_coders
@@ -35,7 +33,11 @@ from pyclist.models import BaseManager, BaseModel
 from pyclist.storage import OverwriteStorage
 from ranking.enums import AccountType
 from utils.colors import color_to_rgb, darken_hls, hls_to_rgb, lighten_hls, rgb_to_color, rgb_to_hls
+from utils.images import encode_image
+from utils.requester import REQ, ExternalRequestError
 from utils.timetools import Epoch, parse_duration, timed_cache
+
+logger = logging.getLogger(__name__)
 
 contest_and_resource_permissions = (
     ("update_statistics", "Can update statistics"),
@@ -322,13 +324,17 @@ class Resource(BaseModel):
         self.info.setdefault("get_events", {})["colors"] = colors
 
     def update_icon_sizes(self):
-        for size in settings.RESOURCES_ICONS_SIZES:
-            size_folder = os.path.join(settings.MEDIA_ROOT, settings.MEDIA_SIZES_PATHDIR, f"{size}x{size}")
-            out_filepath = os.path.join(size_folder, self.icon_file.name)
-            os.makedirs(os.path.dirname(out_filepath), exist_ok=True)
-            image = Image.open(self.icon_file.path)
-            resized = image.resize((size, size))
-            resized.save(out_filepath)
+        try:
+            with Image.open(self.icon_file.path) as image:
+                for size in settings.RESOURCES_ICONS_SIZES:
+                    size_folder = os.path.join(settings.MEDIA_ROOT, settings.MEDIA_SIZES_PATHDIR, f"{size}x{size}")
+                    out_filepath = os.path.join(size_folder, self.icon_file.name)
+                    os.makedirs(os.path.dirname(out_filepath), exist_ok=True)
+                    resized = image.resize((size, size))
+                    resized.save(out_filepath)
+        except Exception as error:
+            logger.warning("Skipping icon resizing for %s (%s)", self.host, error)
+            return
         if self.icon_updated_at is None:
             self.icon_updated_at = timezone_now()
             self.save()
@@ -342,7 +348,8 @@ class Resource(BaseModel):
         filepath = self.icon_file.path
         try:
             img = Image.open(filepath).convert("RGBA")
-        except UnidentifiedImageError:
+        except Exception as error:
+            logger.warning("Skipping icon background update for %s (%s)", self.host, error)
             return
         img = np.array(img)
         if img.shape[2] != 4:
@@ -363,9 +370,8 @@ class Resource(BaseModel):
 
         for parse_url in (self.url, self.href()):
             try:
-                response = requests.get(parse_url, timeout=7)
-            except Exception as e:
-                logging.error(str(e))
+                response = REQ.get_safe(parse_url, allowed_origins=self.get_outbound_origins("icons"), timeout=7)
+            except ExternalRequestError:
                 continue
 
             matches = re.findall(
@@ -388,21 +394,25 @@ class Resource(BaseModel):
         urls.append((f"https://www.google.com/s2/favicons?domain={self.host}", ".ico"))
         return urls
 
+    def get_outbound_origins(self, purpose, **context):
+        origins = self.info["outbound_origins"][purpose]
+        return None if origins is None else [origin.format(resource=self, **context) for origin in origins]
+
     def update_icon(self):
         urls = self.get_icon_urls()
 
         for url, _ext in urls:
-            response = requests.get(url)
+            try:
+                response = REQ.get_safe(url, allowed_origins=self.get_outbound_origins("icons"))
+            except ExternalRequestError:
+                continue
             if response.status_code == 200:
-                try:
-                    img = Image.open(io.BytesIO(response.content))
-                except UnidentifiedImageError:
+                encoded = encode_image(response.content, output_format="PNG")
+                if encoded is None:
                     continue
-                img = img.convert("RGBA")
-                output_io = io.BytesIO()
-                img.save(output_io, format="PNG")
+                content, _ = encoded
                 filename = re.sub(r"[./]", "_", self.host) + ".png"
-                self.icon_file.save(filename, ContentFile(output_io.getvalue()))
+                self.icon_file.save(filename, ContentFile(content))
                 self.icon_updated_at = timezone_now()
                 self.save()
                 break

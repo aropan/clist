@@ -14,13 +14,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 import time_machine
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from lazy_load import lz
 
 from clist.models import Contest, Resource
-from ranking.management.modules import common
+from ranking.management.modules import common, egoi
 from ranking.management.modules.excepts import FailOnGetResponse
 from ranking.models import Module
 from ranking.tests.parser_regression import (
@@ -253,6 +254,37 @@ class ParserRegressionHelpersTest(SimpleTestCase):
 
             with use_parser_cache(common, temporary_directory, allow_network=False):
                 assert common.REQ.get(replay_url, return_json=True, with_curl=True) == {"result": {"ok": True}}
+
+    def test_parser_cache_replays_safe_downloads_after_redirect(self):
+        parser = egoi.Statistic(
+            standings_url="https://judge.example/standings",
+            start_time=datetime(2026, 7, 1, tzinfo=UTC),
+            resource=Resource(info={"outbound_origins": {"standings": ["{contest.standings_url}"]}}),
+        )
+
+        def download(session, method, url, **kwargs):
+            response = requests.Response()
+            response.status_code = 200
+            if url == parser.standings_url:
+                response.url = "https://judge.example/2026/index.html"
+                response._content = b'url: "data.txt"'
+            else:
+                assert url == "https://judge.example/2026/data.txt"
+                response.url = url
+                response._content = b"0 0\n1\nP Example\n0"
+            return response
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(requests.Session, "request", download),
+                use_parser_cache(egoi, directory, allow_network=True),
+            ):
+                live = parser.get_standings()
+            assert len(list(Path(directory).glob("*.html"))) == 2
+            with use_parser_cache(egoi, directory, allow_network=False):
+                replay = parser.get_standings()
+            assert replay == live
+            assert replay["problems"] == [{"short": "A", "name": "Example"}]
 
     def test_parser_cache_replays_post_request(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

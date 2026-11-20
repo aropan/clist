@@ -1,0 +1,182 @@
+"""Bounded, direct HTTP downloads of URLs received from external services."""
+
+import ipaddress
+import re
+import socket
+import ssl
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, suppress
+from functools import cache, lru_cache
+from os import getpid
+from threading import Timer
+from time import monotonic
+from urllib.parse import urlsplit
+
+import requests
+import urllib3
+from requests.adapters import HTTPAdapter
+from requests.utils import DEFAULT_PORTS
+
+
+class ExternalRequestError(Exception):
+    pass
+
+
+class UnsafeURL(ExternalRequestError):
+    pass
+
+
+def _origin(url):
+    if not isinstance(url, str) or re.search(r"[\x00-\x20\x7f\\]", url):
+        raise UnsafeURL("Invalid external URL")
+    try:
+        parsed = urlsplit(url)
+        port = DEFAULT_PORTS[parsed.scheme]
+        host = (parsed.hostname or "").encode("idna").decode("ascii").lower().rstrip(".")
+        if not host or "%" in host or "@" in parsed.netloc or parsed.port not in (None, port):
+            raise UnsafeURL("Invalid external URL origin")
+    except (KeyError, ValueError) as error:
+        raise UnsafeURL("Invalid external URL") from error
+    return parsed.scheme, host
+
+
+def _allowed(scheme, host, origins):
+    return origins is None or any(
+        scheme == allowed_scheme and (host.endswith(pattern[1:]) if pattern.startswith("*.") else host == pattern)
+        for allowed_scheme, pattern in origins
+    )
+
+
+@lru_cache(maxsize=1)
+def _resolver(pid):
+    # A forked worker cannot use the parent process's resolver threads.
+    return ThreadPoolExecutor(max_workers=8, thread_name_prefix="outbound-dns")
+
+
+@cache
+def _tls_context():
+    context = ssl.create_default_context(cafile=requests.certs.where())
+    context.hostname_checks_common_name = False
+    return context
+
+
+def _shutdown(sock):
+    with suppress(OSError):
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+class _SafeAdapter(HTTPAdapter):
+    def __init__(self, origins, max_bytes, deadline):
+        super().__init__()
+        self.origins = None if origins is None else [_origin(url) for url in origins]
+        self.max_bytes = max_bytes
+        self.deadline = deadline
+        self.https_seen = False
+
+    def remaining(self):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise ExternalRequestError("External download timed out")
+        return remaining
+
+    def connect(self, host, port):
+        # getaddrinfo has no timeout. Only DNS may outlive the caller, in a bounded pool.
+        lookup = _resolver(getpid()).submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+        try:
+            answers = lookup.result(timeout=self.remaining())
+        except TimeoutError as error:
+            raise ExternalRequestError("External download timed out") from error
+        finally:
+            lookup.cancel()
+        for *_, address in answers:
+            ip = ipaddress.ip_address(address[0])
+            if (
+                not ip.is_global
+                or ip.is_multicast
+                or ip.is_reserved
+                or (ip.version == 6 and (ip.is_site_local or ip.ipv4_mapped))
+            ):
+                raise UnsafeURL("External URL resolves to a non-public address")
+
+        last_error = None
+        for family, kind, proto, _, address in answers:
+            timeout = min(5, self.remaining())
+            try:
+                sock = socket.socket(family, kind, proto)
+                try:
+                    sock.settimeout(timeout)
+                    sock.connect(address)
+                    return sock
+                except BaseException:
+                    sock.close()
+                    raise
+            except OSError as error:
+                last_error = error
+        raise ExternalRequestError("No reachable public address") from last_error
+
+    def send(self, request, **kwargs):
+        scheme, host = _origin(request.url)
+        if not _allowed(scheme, host, self.origins):
+            raise UnsafeURL("External URL origin is not allowed")
+        if self.https_seen and scheme != "https":
+            raise UnsafeURL("External redirect downgrades HTTPS")
+        self.https_seen = scheme == "https"
+        port = DEFAULT_PORTS[scheme]
+        with self.connect(host, port) as sock, ExitStack() as stack:
+            if self.https_seen:
+                context = _tls_context()
+                sock.settimeout(min(5, self.remaining()))
+                sock = stack.enter_context(context.wrap_socket(sock, server_hostname=host))
+            conn = stack.enter_context(
+                closing(urllib3.connection.HTTPConnection(host, port, timeout=min(5, self.remaining())))
+            )
+            conn.auto_open = False  # Only the validated socket may carry this request.
+            conn.sock = sock
+            # A socket timeout alone restarts on every byte of a slow header or chunk.
+            timer = Timer(self.remaining(), _shutdown, args=(sock,))
+            timer.start()
+            try:
+                conn.request(
+                    request.method,
+                    request.path_url,
+                    body=request.body,
+                    headers={**request.headers, "Host": f"[{host}]" if ":" in host else host},
+                    preload_content=False,
+                    decode_content=False,
+                )
+                with self.build_response(request, conn.getresponse()) as response:
+                    response.raise_for_status()
+                    response._content = self.read_body(response)
+                response._content_consumed = True
+                return response
+            finally:
+                timer.cancel()
+                self.remaining()
+
+    def read_body(self, response):
+        if response.request.method == "HEAD" or response.is_redirect:
+            return b""
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise ExternalRequestError("Unexpected compressed external response")
+        length = response.headers.get("Content-Length")
+        if length is not None and (not length.isdecimal() or int(length) > self.max_bytes):
+            raise ExternalRequestError("External response is too large")
+        content = bytearray()
+        while len(content) <= self.max_bytes:
+            chunk = response.raw.read1(min(65536, self.max_bytes + 1 - len(content)), decode_content=False)
+            if not chunk:
+                return bytes(content)
+            content.extend(chunk)
+        raise ExternalRequestError("External response is too large")
+
+
+def _session_for(url, allowed_origins, max_bytes, timeout):
+    _origin(url)  # Reject ambiguous input before requests normalizes it.
+    adapter = _SafeAdapter(allowed_origins, max_bytes, monotonic() + timeout)
+    session = requests.Session()
+    session.trust_env = False
+    session.max_redirects = 5
+    session.headers["Accept-Encoding"] = "identity"
+    for scheme in DEFAULT_PORTS:
+        session.mount(f"{scheme}://", adapter)
+    return session

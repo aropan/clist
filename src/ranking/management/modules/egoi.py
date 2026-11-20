@@ -5,6 +5,7 @@ from urllib.parse import urljoin
 
 from ranking.management.modules.common import REQ, BaseModule
 from ranking.management.modules.excepts import ExceptionParseStandings
+from utils.requester import ExternalRequestError
 
 
 class Statistic(BaseModule):
@@ -13,10 +14,16 @@ class Statistic(BaseModule):
         season = self.get_season()
         if not self.standings_url:
             raise ExceptionParseStandings("Empty standings_url")
-        standings_page = REQ.get(self.standings_url)
-        match = re.search(r'url:\s*"(?P<path>[^"]*)"', standings_page)
-        url = urljoin(self.standings_url, match.group("path"))
-        standings_data = REQ.get(url)
+        origins = self.resource.get_outbound_origins("standings", contest=self)
+        try:
+            standings_page = REQ.get_safe(self.standings_url, allowed_origins=origins)
+            match = re.search(r'url:\s*"(?P<path>[^"]*)"', standings_page.content.decode("utf8"))
+            if not match:
+                raise ExceptionParseStandings("Missing standings data URL")
+            url = urljoin(standings_page.url, match.group("path"))
+            standings_data = REQ.get_safe(url, allowed_origins=origins).content.decode("utf8")
+        except (ExternalRequestError, UnicodeError) as error:
+            raise ExceptionParseStandings("Unable to download standings") from error
 
         lines = iter(standings_data.strip().splitlines())
         _ = next(lines)  # skip now and duration
