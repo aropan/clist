@@ -122,6 +122,18 @@ services:
     cpus: 1.0
     mem_limit: 512m
     restart: unless-stopped
+  maintenance:
+    image: python:3.14.7-alpine3.24@sha256:9e9fde4d32eedce0b661d9ab91e826b62dddf28e928c230ec55f1866cac66b01
+    command: ["/bin/sh", "/opt/maintenance/entrypoint.sh"]
+    networks:
+      - clist_network
+    volumes:
+      - ./config/maintenance:/opt/maintenance:ro
+    secrets:
+      - bugsink_api
+    cpus: 0.1
+    mem_limit: 64m
+    restart: unless-stopped
   healthchecks:
     image: healthchecks/healthchecks:v4.4
     networks:
@@ -298,6 +310,8 @@ secrets:
     file: ./.env.db
   monitoring_conf:
     file: ./.env.monitoring
+  bugsink_api:
+    file: ./.env.bugsink-api
 
 volumes:
   postgres_data:

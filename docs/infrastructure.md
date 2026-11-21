@@ -20,7 +20,10 @@ How CLIST is containerized and operated. **High-risk area** — change only with
 | `legacy` | Legacy PHP app (`legacy/Dockerfile`, `php:8.5.12-fpm-trixie`) served alongside Django |
 | `loki`, `alloy`, `grafana` | Log collection, aggregation, and dashboards |
 | `bugsink` | Self-hosted error tracking (sentry-sdk compatible), DB in `db`; env in `.env.bugsink` |
+| `maintenance` | Cron tasks (UTC); resolve Bugsink issues after two months of inactivity, preserving history and reopening on recurrence |
 | `healthchecks` | Self-hosted cron monitoring (pinged by both cron runners), DB in `db`; env in `.env.healthchecks` |
+
+`configure.py` creates `.env.bugsink-api` for the `bugsink_api` secret; fill `BUGSINK_API_TOKEN` to enable the task.
 
 PostgreSQL and Redis expose Compose health checks. Database-dependent services
 start only after PostgreSQL accepts connections, and `prod`, `dev` and `legacy`
@@ -225,6 +228,7 @@ Production runs ASGI (Daphne), uWSGI, cron, redis, logrotate, and **four RQ queu
 | [`config/ipython_config.py`](../config/ipython_config.py) | Enhanced Django shell |
 | [`config/logrotate.conf`](../config/logrotate.conf) | Log rotation |
 | [`config/cron`](../config/cron) | crontab triggers for management commands |
+| [`config/maintenance/`](../config/maintenance/) | Maintenance schedules and task scripts |
 | `config/nginx/` | nginx `conf.d/`, `logrotate.d/`, cron |
 | `config/postgres/` | `postgresql.conf`, supervisord, cron |
 | `config/grafana/` | Grafana provisioning |

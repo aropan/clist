@@ -1,0 +1,2 @@
+# Restart maintenance after changing this file or entrypoint.sh.
+15 3 * * * BASE_URL=https://bugsink.clist.by /usr/local/bin/python /opt/maintenance/clist-bugsink/auto_resolve.py --api-url http://bugsink:8000
