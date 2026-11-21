@@ -22,9 +22,11 @@
     {% block form_content %}
     <div>
     {% if form.is_coming %}
-      <div class="alert alert-info">From will open in <a href="{{ form.start_time|get_timeanddate_href }}">{{ form.start_time|hr_timedelta }}<a></div>
+      <div class="alert alert-info">Form will open in <a href="{{ form.start_time|get_timeanddate_href }}">{{ form.start_time|hr_timedelta }}</a></div>
     {% elif form.is_closed %}
       <div class="alert alert-warning">This form is closed</div>
+    {% elif form.service.disable %}
+      <div class="alert alert-warning">Sign-in is unavailable for this form</div>
     {% else %}
       {% if token %}
       <div class="action-button">

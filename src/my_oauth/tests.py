@@ -8,12 +8,14 @@ from django.contrib.auth.models import AnonymousUser, User
 from django.contrib.sessions.middleware import SessionMiddleware
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse
 from django.test import Client, RequestFactory, TestCase, override_settings
 from lxml import html
 
 from my_oauth.models import Service, Token
-from my_oauth.views import LAST_OAUTH_PROVIDER_COOKIE, login, process_data, signup
+from my_oauth.utils import refresh_acccess_token
+from my_oauth.views import LAST_OAUTH_PROVIDER_COOKIE, login, process_data, query, refresh, signup
+from my_oauth.views import response as oauth_response
 from true_coders.models import Coder
 from utils.custom_request import set_security_cookie
 
@@ -146,6 +148,54 @@ class OAuthAccountLinkingTest(TestCase):
                     assert response.status_code == 302
                     assert LAST_OAUTH_PROVIDER_COOKIE not in response.cookies
                     assert SESSION_KEY not in self.client.session
+
+    def test_disabled_provider_cannot_start_refresh_or_complete_oauth(self):
+        service = self.existing_service
+        Service.objects.filter(pk=service.pk).update(
+            code_uri="https://provider.example/authorize?state=%(state)s",
+            token_uri="https://provider.example/token",
+            token_post='{"code": "%(code)s"}',
+            refresh_token_uri="https://provider.example/refresh",
+            data_uri="https://provider.example/me",
+        )
+        unlinked = Token.objects.create(service=service, user_id="unlinked", email="new@example.com")
+        request = self.make_request()
+        assert query(request, service.name).status_code == 302
+        request.GET = RequestFactory().get("/", {"state": request.session["state"], "code": "test-code"}).GET
+
+        def exchange(*args, **kwargs):
+            Service.objects.filter(pk=service.pk).update(disable=True)
+            return Mock(status_code=200, text='{"access_token": "test-access"}')
+
+        with (
+            patch("my_oauth.views.requests.post", side_effect=exchange) as post,
+            patch("my_oauth.views.requests.get") as get,
+        ):
+            assert oauth_response(request, service.name).status_code == 400
+            assert "token_id" not in request.session
+            with pytest.raises(Http404):
+                query(request, service.name)
+            with pytest.raises(Http404):
+                oauth_response(request, service.name)
+            refresh_request = self.make_request(user=self.owner, data={"action": "refresh"})
+            with pytest.raises(Http404):
+                refresh(refresh_request, service.name)
+            token = Token.objects.select_related("service").get(pk=self.existing_token.pk)
+            with pytest.raises(ValueError, match="OAuth service is disabled"):
+                refresh_acccess_token(token)
+        post.assert_called_once()
+        get.assert_not_called()
+
+        for token, user in ((self.existing_token, None), (unlinked, self.owner)):
+            request = self.make_request(user=user)
+            request.session["token_id"] = token.pk
+            response = signup(request)
+            assert response.status_code == 302
+            assert LAST_OAUTH_PROVIDER_COOKIE not in response.cookies
+            assert "token_id" not in request.session
+            assert SESSION_KEY not in request.session
+        unlinked.refresh_from_db()
+        assert unlinked.coder_id is None
 
     def test_password_fallback_does_not_change_hint(self):
         Service.objects.update(disable=True)

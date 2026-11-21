@@ -126,11 +126,15 @@ class Form(BaseModel):
             self.secret = generate_secret_64()
         super().save(*args, **kwargs)
 
-    def is_coming(self):
-        return self.start_time is not None and timezone.now() < self.start_time
+    def is_coming(self, at=None):
+        return self.start_time is not None and (at or timezone.now()) < self.start_time
 
-    def is_closed(self):
-        return self.end_time is not None and self.end_time < timezone.now()
+    def is_closed(self, at=None):
+        return self.end_time is not None and self.end_time < (at or timezone.now())
+
+    def is_open(self):
+        at = timezone.now()
+        return not (self.is_coming(at) or self.is_closed(at))
 
     def __str__(self):
         return f"{self.name} Form#{self.id}"

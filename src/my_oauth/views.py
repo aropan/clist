@@ -16,7 +16,7 @@ from django.core.management.commands import dumpdata
 from django.db import transaction
 from django.db.models import Count, Q
 from django.forms.models import model_to_dict
-from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
+from django.http import Http404, HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -49,14 +49,24 @@ def _clear_token_context(request):
         request.session.pop(field, None)
 
 
+def _token_context_error(request, service):
+    if request.session.get("token_service_id", service.pk) != service.pk:
+        return HttpResponseBadRequest("Unexpected OAuth service")
+    if request.session.get("token_id_field") == "form_token_id":
+        form = Form.objects.filter(pk=request.session.get("form_id"), service=service).first()
+        if form is None or not form.is_open():
+            return HttpResponseBadRequest("Form is not open")
+    return None
+
+
 def query(request, name):
-    service = get_object_or_404(Service.objects, name=name)
+    service = get_object_or_404(Service.active_objects, name=name)
     redirect_url = request.GET.get("next")
     if redirect_url:
         _clear_token_context(request)
         request.session["next"] = redirect_url
-    if request.session.get("token_service_id", service.pk) != service.pk:
-        return HttpResponseBadRequest("Unexpected OAuth service")
+    if error := _token_context_error(request, service):
+        return error
 
     args = model_to_dict(service)
     args["redirect_uri"] = settings.HTTPS_HOST_URL_ + reverse("auth:response", args=(name,))
@@ -86,21 +96,25 @@ def unlink(request, name):
 @require_POST
 def refresh(request, name):
     token = get_object_or_404(
-        request.user.coder.token_set,
+        request.user.coder.token_set.select_related("service"),
         service__name=name,
+        service__disable=False,
         service__refresh_token_uri__isnull=False,
     )
     _clear_token_context(request)
     access_token = refresh_acccess_token(token)
     request.session["token_url"] = reverse("coder:settings", kwargs={"tab": "social"})
     ret = process_access_token(request, token.service, access_token)
-    request.logger.success(f"{token.service.title} token refreshed")
+    if ret.status_code == 302:
+        request.logger.success(f"{token.service.title} token refreshed")
     return ret
 
 
 def process_data(request, service, access_token, data):
-    if request.session.get("token_service_id", service.pk) != service.pk:
-        return HttpResponseBadRequest("Unexpected OAuth service")
+    if error := _token_context_error(request, service):
+        return error
+    if not Service.active_objects.filter(pk=service.pk).exists():
+        return HttpResponseBadRequest("OAuth service is disabled")
 
     d = deepcopy(data)
     d.update(access_token)
@@ -134,6 +148,10 @@ def process_data(request, service, access_token, data):
 
 
 def process_access_token(request, service, access_token):
+    if error := _token_context_error(request, service):
+        return error
+    if not Service.active_objects.filter(pk=service.pk).exists():
+        return HttpResponseBadRequest("OAuth service is disabled")
     if service.data_header:
         args = model_to_dict(service)
         args.update(access_token)
@@ -172,9 +190,9 @@ def process_access_token(request, service, access_token):
 
 
 def response(request, name):
-    service = get_object_or_404(Service.objects, name=name)
-    if request.session.get("token_service_id", service.pk) != service.pk:
-        return HttpResponseBadRequest("Unexpected OAuth service")
+    service = get_object_or_404(Service.active_objects, name=name)
+    if error := _token_context_error(request, service):
+        return error
     state = request.session.get(service.state_field, None)
     try:
         if state is None:
@@ -269,7 +287,7 @@ def signup(request, action=None):
     token_id = request.session.pop("token_id", None)
     if token_id:
         try:
-            token = Token.objects.get(id=token_id)
+            token = Token.objects.select_related("service").get(id=token_id, service__disable=False)
         except Token.DoesNotExist:
             return signup(request)
 
@@ -361,24 +379,30 @@ def services_dumpdata(request):
     return HttpResponse(json.dumps(services), content_type="application/json")
 
 
+def _form_window_error(form):
+    return HttpResponseBadRequest("Form is closed" if form.is_closed() else "Form is not open yet")
+
+
 def form(request, uuid):
-    form = get_object_or_404(Form.objects, pk=uuid)
+    form = get_object_or_404(Form.objects.select_related("service"), pk=uuid)
 
     timestamp = request.session.get("form_token_timestamp", None)
     logout_delay = timedelta(minutes=settings.FORM_LOGOUT_DELAY_IN_MINUTES)
     if not timestamp or timezone.now().timestamp() - timestamp > logout_delay.total_seconds():
         request.session.pop("form_token_id", None)
-    token_id = request.session.get("form_token_id")
-    token = None
-    if token_id and request.session.get("form_id") == str(form.pk):
-        token = Token.objects.filter(pk=token_id, service_id=form.service_id).first()
 
     action = request.GET.get("action")
     if action:
-        if form.is_closed():
-            return HttpResponseBadRequest("Form is closed")
         form_url = reverse("auth:form", args=(uuid,))
+        if action == "logout":
+            _clear_token_context(request)
+            request.session.pop("form_token_id", None)
+            return allowed_redirect(form_url)
+        if not form.is_open():
+            return _form_window_error(form)
         if action == "login":
+            if form.service.disable:
+                raise Http404
             _clear_token_context(request)
             request.session.pop("form_token_id", None)
             request.session["form_id"] = str(form.pk)
@@ -388,67 +412,80 @@ def form(request, uuid):
             request.session["token_url"] = form_url
             request.session["token_code_args"] = form.service_code_args
             return redirect(reverse("auth:query", args=(form.service.name,)))
-        if action == "logout":
-            _clear_token_context(request)
-            request.session.pop("form_token_id", None)
-        elif action == "register":
+        if action == "register":
             if request.headers.get("X-Secret") != form.secret:
                 return HttpResponseBadRequest("Unauthorized")
             actions = []
-            if form.grant_credentials:
-                login = request.GET.get("login")
-
-                with transaction.atomic():
-                    credential_qs = Credential.objects.filter(form=form, login=login)
-                    credential = credential_qs.exclude(state=Credential.State.APPROVED).first()
+            registration_error = None
+            with transaction.atomic():
+                if form.grant_credentials:
+                    login = request.GET.get("login")
+                    credential = Credential.objects.select_for_update().filter(form=form, login=login).first()
+                form.refresh_from_db(fields=["start_time", "end_time"])
+                if not form.is_open():
+                    return _form_window_error(form)
+                if form.grant_credentials:
                     if not credential:
-                        if credential_qs.first():
-                            return HttpResponseBadRequest("Credential already approved")
                         return HttpResponseBadRequest("Credential not found")
+                    if credential.is_approved():
+                        return HttpResponseBadRequest("Credential already approved")
                     credential.state = Credential.State.APPROVED
                     credential.save(update_fields=["state"])
-
-                actions.append({"name": "approve", "login": credential.login})
-            if form.registration:
-                register_url = form.register_url.format(**request.GET.dict())
-                register_headers = form.register_headers.format(**request.headers)
-                response = requests.post(register_url, headers=json.loads(register_headers))
-                actions.append({"name": "register", "code": response.status_code, "text": response.text})
+                    actions.append({"name": "approve", "login": credential.login})
+                if form.registration:
+                    register_url = form.register_url.format(**request.GET.dict())
+                    register_headers = json.loads(form.register_headers.format(**request.headers))
+                    form.refresh_from_db(fields=["start_time", "end_time"])
+                    if not form.is_open():
+                        transaction.set_rollback(True)
+                        return _form_window_error(form)
+                    try:
+                        response = requests.post(register_url, headers=register_headers, timeout=10)
+                    except requests.RequestException as exc:
+                        # Preserve approval after a remote attempt, which may already have taken effect.
+                        registration_error = exc
+                    else:
+                        actions.append({"name": "register", "code": response.status_code, "text": response.text})
+            if registration_error is not None:
+                raise registration_error
             return JsonResponse({"actions": actions})
-        else:
-            return HttpResponseBadRequest("Unknown action")
-        return allowed_redirect(form_url)
+        return HttpResponseBadRequest("Unknown action")
 
     credential = None
     code = None
     error = None
-    if form.is_closed():
-        token = None
-    elif token:
+    token = None
+    token_id = request.session.get("form_token_id")
+    if token_id and request.session.get("form_id") == str(form.pk) and form.is_open():
+        token = Token.objects.filter(pk=token_id, service_id=form.service_id, service__disable=False).first()
+    if token and form.grant_credentials:
+        with transaction.atomic():
+            # Serialize requests for the same identity before checking its existing assignment.
+            token = Token.objects.select_for_update().get(pk=token.pk)
+            credential = Credential.objects.filter(form=form, token=token).first()
+            if not credential:
+                credential = (
+                    Credential.objects
+                    .select_for_update(skip_locked=True)
+                    .filter(form=form, token__isnull=True, state=Credential.State.UNASSIGNED)
+                    .order_by("?")
+                    .first()
+                )
+            service_active = Service.active_objects.filter(pk=token.service_id).exists()
+            form.refresh_from_db(fields=["start_time", "end_time", "service"])
+            if not service_active or token.service_id != form.service_id or not form.is_open():
+                token = credential = None
+            elif credential and credential.token_id is None:
+                credential.token = token
+                credential.state = Credential.State.ASSIGNED
+                credential.save(update_fields=["token", "state"])
+        if token and not credential:
+            error = "No accounts are currently available. Please try again later."
+    if token and not error:
         data = {k: quote(str(v)) for k, v in flatten(token.data, reducer="underscore").items()}
-        if form.grant_credentials:
-            with transaction.atomic():
-                # Serialize requests for the same identity before checking its existing assignment.
-                Token.objects.select_for_update().get(pk=token.pk)
-                credential = Credential.objects.filter(form=form, token=token).first()
-                if not credential:
-                    credential = (
-                        Credential.objects
-                        .select_for_update(skip_locked=True)
-                        .filter(form=form, token__isnull=True, state=Credential.State.UNASSIGNED)
-                        .order_by("?")
-                        .first()
-                    )
-                    if credential:
-                        credential.token = token
-                        credential.state = Credential.State.ASSIGNED
-                        credential.save(update_fields=["token", "state"])
-            if credential:
-                data["credential_login"] = credential.login
-            else:
-                error = "No accounts are currently available. Please try again later."
-        if not error:
-            code = form.code.format(**data)
+        if credential:
+            data["credential_login"] = credential.login
+        code = form.code.format(**data)
 
     return render(
         request,

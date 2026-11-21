@@ -1111,7 +1111,9 @@ def settings(request, tab=None):
     resources = coder.get_ordered_resources()
     coder.filter_set.filter(resources=[], contest__isnull=True, party__isnull=True).delete()
 
-    services = Service.objects if request.user.has_perm("my_oauth.view_disabled_services") else Service.active_objects
+    services = Service.objects.all()
+    if not request.user.has_perm("my_oauth.view_disabled_services"):
+        services = services.filter(Q(disable=False) | Q(pk__in=coder.token_set.values("service_id")))
     services = services.annotate(n_tokens=Count("token")).order_by("-n_tokens")
 
     selected_resource = request.get_resource()

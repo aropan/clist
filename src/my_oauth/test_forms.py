@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from threading import Barrier
 from unittest.mock import Mock, patch
 
@@ -53,6 +54,116 @@ class OAuthFormSetup:
 
 
 class OAuthFormTest(OAuthFormSetup, TestCase):
+    def test_form_window_gates_login_allocation_and_registration(self):
+        start = timezone.now().replace(microsecond=0)
+        end = start + timedelta(hours=1)
+        self.form.start_time = start
+        self.form.end_time = end
+        self.form.registration = True
+        self.form.register_url = "https://provider.example/register"
+        self.form.register_headers = "{{}}"
+        self.form.save()
+        credential = self.credential()
+
+        def register():
+            request = self.request(action="register")
+            request.GET = request.GET.copy()
+            request.GET["login"] = credential.login
+            request.META["HTTP_X_SECRET"] = self.form.secret
+            return form(request, self.form.pk)
+
+        with (
+            patch("my_oauth.views.timezone.now") as clock,
+            patch("my_oauth.views.requests.post", return_value=Mock(status_code=204, text="")) as post,
+        ):
+            for boundary in (start - timedelta(seconds=1), end + timedelta(seconds=1)):
+                with self.subTest(boundary=boundary):
+                    clock.return_value = boundary
+                    assert form(self.request(action="login"), self.form.pk).status_code == 400
+                    context = self.context(self.request(self.token))
+                    assert context["token"] is None
+                    assert context["credential"] is None
+                    assert context["code"] is None
+                    assert register().status_code == 400
+                    credential.refresh_from_db()
+                    assert credential.token_id is None
+                    assert credential.state == Credential.State.UNASSIGNED
+            post.assert_not_called()
+
+            clock.return_value = start
+            request = self.request(action="login")
+            assert form(request, self.form.pk).status_code == 302
+            assert query(request, self.service.name).status_code == 302
+            assert self.context(self.request(self.token))["credential"] == credential
+
+            save = Credential.save
+
+            def approve_then_close(instance, *args, **kwargs):
+                save(instance, *args, **kwargs)
+                clock.return_value = end + timedelta(seconds=1)
+
+            clock.return_value = end
+            with patch.object(Credential, "save", approve_then_close):
+                assert register().status_code == 400
+            credential.refresh_from_db()
+            assert credential.state == Credential.State.ASSIGNED
+            post.assert_not_called()
+
+            clock.return_value = end
+            assert register().status_code == 200
+            credential.refresh_from_db()
+            assert credential.state == Credential.State.APPROVED
+            post.assert_called_once()
+
+            clock.return_value = end + timedelta(seconds=1)
+            assert self.context(self.request(self.token))["credential"] is None
+            assert query(request, self.service.name).status_code == 400
+            request.GET = RequestFactory().get("/", {"state": request.session["state"], "code": "test-code"}).GET
+            assert response(request, self.service.name).status_code == 400
+            post.assert_called_once()
+            request.GET = RequestFactory().get("/", {"action": "logout"}).GET
+            assert form(request, self.form.pk).status_code == 302
+            assert "token_id_field" not in request.session
+
+    def test_form_rechecks_window_after_lock_and_provider_lookup(self):
+        end = timezone.now().replace(microsecond=0)
+        self.form.end_time = end
+        self.form.save(update_fields=["end_time"])
+        credential = self.credential()
+        first = QuerySet.first
+        exists = QuerySet.exists
+
+        with patch("my_oauth.views.timezone.now") as clock:
+
+            def first_after_wait(queryset):
+                result = first(queryset)
+                if queryset.model is Credential and queryset.query.select_for_update:
+                    clock.return_value = end + timedelta(seconds=1)
+                return result
+
+            def exists_after_wait(queryset):
+                result = exists(queryset)
+                if queryset.model is Service:
+                    clock.return_value = end + timedelta(seconds=1)
+                return result
+
+            with patch.object(QuerySet, "first", first_after_wait):
+                clock.return_value = end
+                assert self.context(self.request(self.token))["credential"] is None
+                clock.return_value = end
+                request = self.request(action="register")
+                request.GET = request.GET.copy()
+                request.GET["login"] = credential.login
+                request.META["HTTP_X_SECRET"] = self.form.secret
+                assert form(request, self.form.pk).status_code == 400
+
+            clock.return_value = end
+            with patch.object(QuerySet, "exists", exists_after_wait):
+                assert self.context(self.request(self.token))["credential"] is None
+        credential.refresh_from_db()
+        assert credential.token_id is None
+        assert credential.state == Credential.State.UNASSIGNED
+
     def test_expected_provider_login_grants_account(self):
         credential = self.credential()
         for previous_provider in (None, "google"):

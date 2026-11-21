@@ -343,10 +343,10 @@
                 <form class="btn-block btn-group" method="post" action="{% url 'auth:unlink' service.name %}">
                     {% csrf_token %}
                     <a class="btn btn-default active service-icon-btn">{% icon_to service.name default=service.title %}</a>
-                    <a {% if not token %}href="{% url 'auth:query' service.name %}?next={% url 'coder:settings' %}social/"{% endif %} class="btn btn-default{% if token %} disabled{% endif %}">
-                        <div class="text-left">{% if token %}{{ token.user_id }}{% if token.email %} ({{ token.email }}){% endif %}{% else %}Connect{% endif %}</div>
+                    <a {% if not token and not service.disable %}href="{% url 'auth:query' service.name %}?next={% url 'coder:settings' %}social/"{% endif %} class="btn btn-default{% if token or service.disable %} disabled{% endif %}">
+                        <div class="text-left">{% if token %}{{ token.user_id }}{% if token.email %} ({{ token.email }}){% endif %}{% if service.disable %} (disabled){% endif %}{% elif service.disable %}Disabled{% else %}Connect{% endif %}</div>
                     </a>
-                    {% if token and token.expires_at and service.refresh_token_uri %}
+                    {% if not service.disable and token and token.expires_at and service.refresh_token_uri %}
                     <button type="submit" class="btn btn-default" formaction="{% url 'auth:refresh' service.name %}" aria-label="Refresh {{ service.title }}">
                         <span title="{{ token.expires_at|timezone:timezone|timezone:timezone|naturaltime }}" data-toggle="tooltip">{% icon_to 'expires' '' %}</span>
                     </button>
