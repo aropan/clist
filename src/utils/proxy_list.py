@@ -5,11 +5,35 @@ import logging
 import random
 import re
 from collections import defaultdict
+from io import StringIO
+from itertools import islice
 from os import getenv
+from urllib.error import HTTPError
+from urllib.request import Request
 
-import requests
+from requests.models import Response
+from requests.structures import CaseInsensitiveDict
+from requests.utils import default_headers, get_encoding_from_headers
 
+from utils.http_limits import RequestBudget, build_bounded_opener, open_response, read_body
 from utils.parsed_table import ParsedTable
+
+_MAX_SOURCE_BYTES = 4 * 1024**2
+
+
+def _load_source(url):
+    headers = default_headers()
+    headers["Accept-Encoding"] = "gzip, deflate, br"
+    opener = build_bounded_opener()
+    budget = RequestBudget(timeout=30, wire_bytes=_MAX_SOURCE_BYTES, body_bytes=_MAX_SOURCE_BYTES)
+    with open_response(opener, Request(url, headers=dict(headers)), budget, timeout=10) as response:
+        if isinstance(response, HTTPError):
+            raise response
+        result = Response()
+        result._content = read_body(response, budget)
+        result.headers = CaseInsensitiveDict(response.headers)
+        result.encoding = get_encoding_from_headers(result.headers)
+        return result
 
 
 class Proxy(dict):
@@ -23,6 +47,8 @@ class Proxy(dict):
 
 
 class ProxyList:
+    MAX_SOURCE_ENTRIES = 20_000
+
     @staticmethod
     def is_proxy(proxy):
         return re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", proxy)
@@ -39,14 +65,13 @@ class ProxyList:
         for url in urls:
             source = url.split("/")[2]
             try:
-                response = requests.get(url, timeout=10)
-                response.raise_for_status()
+                response = _load_source(url)
                 table = ParsedTable(
                     response.content,
                     xpath="(//table[.//th[normalize-space()='IP Address' or normalize-space()='IP:Port']])[1]//tr",
                     header_mapping={"IP Address": "ip", "IP:Port": "proxy"},
                 )
-                for row in table:
+                for row in islice(table, ProxyList.MAX_SOURCE_ENTRIES):
                     row = {k.lower(): v.value for k, v in row.items()}
                     if "https" in row:
                         is_https = row["https"].lower() in {"true", "1", "t", "y", "yes"}
@@ -75,11 +100,8 @@ class ProxyList:
         for url, key in urls:
             source = url.split("/")[2]
             try:
-                response = requests.get(url, timeout=10)
-                response.raise_for_status()
-                table = response.json()
-                table = table[key]
-                for row in table:
+                table = _load_source(url).json()[key]
+                for row in islice(table, ProxyList.MAX_SOURCE_ENTRIES):
                     yield Proxy(proxy=f"{row['ip']}:{row['port']}", source=source)
             except Exception as e:
                 logging.warning(f"Failed to get proxies from {url}: {e}")
@@ -93,11 +115,10 @@ class ProxyList:
         for url in urls:
             source = "/".join(url.split("/")[3:5])
             try:
-                response = requests.get(url, timeout=10)
-                response.raise_for_status()
-                for line in response.text.strip().split("\n"):
-                    if ProxyList.is_proxy(line.strip()):
-                        yield Proxy(proxy=line.strip(), source=source)
+                response = _load_source(url)
+                addresses = filter(ProxyList.is_proxy, map(str.strip, StringIO(response.text)))
+                for address in islice(addresses, ProxyList.MAX_SOURCE_ENTRIES):
+                    yield Proxy(proxy=address, source=source)
             except Exception as e:
                 logging.warning(f"Failed to get proxies from {url}: {e}")
 

@@ -37,6 +37,25 @@ To select or record a fixture, see [testing.md](testing.md#parser-regression-tes
 `parse_statistic --no-update-results` is a live command and can still write
 contest problems and event logs; use it only when those effects are acceptable.
 
+## Download limits
+
+- `REQ.get` limits transferred and decoded bodies, including error responses.
+  One deadline covers redirects, reads, retry waits and waits for the proxy
+  lock. The urllib connection and idle timeouts apply alongside it.
+  See the `DEFAULT_*` constants in [http_limits.py](../src/utils/http_limits.py).
+- The curl path also caps redirects and response headers. Redirects share the
+  transfer budget with the final response. If a transfer fails after curl receives
+  an HTTP status, the requester keeps the status for error handling and discards
+  the incomplete body and subprocess diagnostics.
+  See `curl_response` and `_capture_curl` in [the requester](../src/utils/requester/__init__.py).
+- Each proxy-list source has a download deadline and limits on response size
+  and entry count. A failed download falls back to the next source.
+  [Proxy-list limits](../src/utils/proxy_list.py)
+
+If a size budget is exceeded or the operation deadline expires, the requester raises
+`ResponseLimitError`, stops retrying, and closes the response or terminates and
+reaps curl. Only complete responses within the limits reach the cache.
+
 ## Resource-specific notes
 
 - [Coding Contest](parsers/codingcontest.md) — public results and contest-scoped identities.

@@ -15,6 +15,7 @@ import mimetypes
 import os
 import random
 import re
+import selectors
 import shlex
 import ssl
 import string
@@ -25,11 +26,10 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta
 from email.message import Message
-from gzip import GzipFile
+from email.parser import HeaderParser
 from hashlib import md5
 from http.cookiejar import Cookie, MozillaCookieJar
 from io import BytesIO
@@ -40,14 +40,24 @@ from random import choice, gauss
 from string import ascii_letters, digits
 from time import sleep
 
-import brotli
 import chardet
 import urllib3
 from distutils.util import strtobool
 from filelock import FileLock
 from lazy_object_proxy import Proxy
-from requests.models import Response
 
+from utils.http_limits import (
+    CHUNK_SIZE,
+    DEFAULT_BODY_BYTES,
+    DEFAULT_TIMEOUT,
+    DEFAULT_WIRE_BYTES,
+    RequestBudget,
+    ResponseLimitError,
+    build_bounded_opener,
+    deadline_lock,
+    open_response,
+    read_body,
+)
 from utils.proxy_list import ProxyList
 
 from .safe import ExternalRequestError, UnsafeURL, _session_for
@@ -121,7 +131,14 @@ class FailOnGetResponse(BaseException):
     def response(self):
         if not hasattr(self, "response_"):
             err = self.args[0]
-            self.response_ = read_response(err).decode(errors="replace") if hasattr(err, "fp") else None
+            try:
+                body = err.bounded_body
+            except AttributeError:
+                body = None
+                if getattr(err, "fp", None) is not None:
+                    with err:
+                        body = _read_error_body(err, RequestBudget())
+            self.response_ = body.decode(errors="replace") if body is not None else None
         return self.response_
 
     def has_message(self, message):
@@ -151,6 +168,13 @@ class CachedResponse(BytesIO):
 
     def info(self):
         return self.headers
+
+
+def _read_error_body(error, budget):
+    try:
+        return read_body(error, budget) if error.fp is not None else b""
+    except http.client.HTTPException:
+        return None
 
 
 def raise_fail(err, exc):
@@ -349,7 +373,7 @@ class Proxer:
                 source["_avg_time"] = round(source["_total_time"] / source["_total_count"], 3)
 
     def ok(self, proxy, time_response=None):
-        with self.lock:
+        with deadline_lock(self.lock):
             if not self.proxy or proxy != self.proxy_address:
                 return
             self.proxy["_state"] += 1
@@ -366,7 +390,7 @@ class Proxer:
             self.check_proxy()
 
     def fail(self, proxy, force=False) -> bool:
-        with self.lock:
+        with deadline_lock(self.lock):
             if not self.proxy or proxy != self.proxy_address:
                 return False
             if force:
@@ -397,15 +421,17 @@ class Proxer:
     def connect(self, req, set_proxy):
         if self.connect_func:
             self.without_new_proxy = True
-            while True:
-                try:
-                    self.connect_ret = self.connect_func(req)
-                except FailOnGetResponse:
-                    with self.lock:
-                        set_proxy(self.get())
-                    continue
-                break
-            self.without_new_proxy = False
+            try:
+                while True:
+                    try:
+                        self.connect_ret = self.connect_func(req)
+                    except FailOnGetResponse:
+                        with self.lock:
+                            set_proxy(self.get())
+                        continue
+                    break
+            finally:
+                self.without_new_proxy = False
         return self.connect_ret
 
     def __init__(
@@ -522,60 +548,212 @@ def encode_multipart(fields=None, files=None, boundary=None):
     return body, headers
 
 
-@contextmanager
-def get_response_buffer(response):
-    content_encoding = response.info().get("Content-Encoding", None)
-    if content_encoding == "gzip":
-        buf = BytesIO(response.read())
-        with GzipFile(fileobj=buf) as f:
-            yield f
-    elif content_encoding == "deflate":
-        yield BytesIO(zlib.decompress(response.read(), -zlib.MAX_WBITS))
-    elif content_encoding == "br":
-        yield BytesIO(brotli.decompress(response.read()))
+_CURL_HEADER_BYTES = 512 * 1024
+
+
+def _capture_curl(process, header_stream, metadata_stream, budget, header_bytes):
+    body = bytearray()
+    headers = bytearray()
+    metadata = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ, (body, budget.wire_bytes, "transfer"))
+        selector.register(header_stream, selectors.EVENT_READ, (headers, header_bytes, "headers"))
+        selector.register(metadata_stream, selectors.EVENT_READ, (metadata, _CURL_HEADER_BYTES, "metadata"))
+        while selector.get_map():
+            for key, _ in selector.select(budget.remaining()):
+                buffer, limit, name = key.data
+                chunk = os.read(key.fd, min(CHUNK_SIZE, limit - len(buffer) + 1))
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                if len(buffer) + len(chunk) > limit:
+                    raise ResponseLimitError(f"curl exceeds the {name} limit")
+                buffer.extend(chunk)
+    return bytes(body), bytes(headers), bytes(metadata)
+
+
+def _curl_redirect_args(args):
+    flags = {
+        "-4",
+        "-6",
+        "--ipv4",
+        "--ipv6",
+        "--http1.1",
+        "--http2",
+        "--http2-prior-knowledge",
+        "--proxy-basic",
+        "--tlsv1.2",
+        "--tlsv1.3",
+    }
+    proxy_values = {"-x", "--proxy"}
+    transport_values = {"-A", "--user-agent", "--tls-max", "--noproxy"} | proxy_values
+    origin_values = {"-H", "--header", "-b", "--cookie", "-c", "--cookie-jar", "-u", "--user", "--oauth2-bearer"}
+    proxy_auth_values = {"-U", "--proxy-user"}
+    value_options = transport_values | origin_values | proxy_auth_values
+    result = []
+    proxy_auth = []
+    proxy = ""
+    args = iter(args)
+    for arg in args:
+        option = arg[:2] if arg[:2] in value_options else arg.partition("=")[0]
+        if option in flags:
+            result.append(arg)
+        elif option in value_options:
+            value = arg[len(option) :]
+            option_args = [arg]
+            if not value:
+                value = next(args, None)
+                if value is None:
+                    break
+                option_args.append(value)
+            elif option.startswith("--"):
+                value = value[1:]
+            if option in proxy_auth_values:
+                proxy_auth.extend(option_args)
+            elif option in transport_values:
+                result.extend(option_args)
+                if option in proxy_values:
+                    proxy = value
+        elif option not in {"-L", "--location", "--compressed", "-s", "--silent"}:
+            # An unknown option can change how curl interprets the remaining arguments.
+            break
     else:
-        yield response
+        # Keep credentials with an explicit proxy, independent of the target origin.
+        if proxy:
+            result.extend(proxy_auth)
+    return result
 
 
-def read_response(response):
-    with get_response_buffer(response) as buf:
-        return buf.read()
+def _curl_origin(parts):
+    port = parts.port
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return parts.scheme, parts.hostname, port
 
 
-def curl_response(url, headers=None, cookie_file=None, curl_args=None, post=None):
-    args = ["curl", "--include", url, "--location", "--compressed"]
+def _curl_transfer(args, url, budget, header_bytes):
+    with ExitStack() as stack:
+        header_read, header_write = os.pipe()
+        header_stream = stack.enter_context(os.fdopen(header_read, "rb"))
+        header_writer = stack.enter_context(os.fdopen(header_write, "wb"))
+        metadata_read, metadata_write = os.pipe()
+        metadata_stream = stack.enter_context(os.fdopen(metadata_read, "rb"))
+        metadata_writer = stack.enter_context(os.fdopen(metadata_write, "wb"))
+        args.extend([
+            "--no-location",
+            "--globoff",
+            "--max-time",
+            f"{max(0.001, budget.remaining()):.3f}",
+            "--max-filesize",
+            str(max(1, budget.wire_bytes)),
+            "--suppress-connect-headers",
+            "--dump-header",
+            f"/dev/fd/{header_write}",
+            "--write-out",
+            f"%output{{/dev/fd/{metadata_write}}}%{{http_connect}} %{{redirect_url}}",
+            "--url",
+            url,
+        ])
+        with subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(header_write, metadata_write),
+        ) as process:
+            header_writer.close()
+            metadata_writer.close()
+            try:
+                wire, headers_raw, metadata = _capture_curl(
+                    process, header_stream, metadata_stream, budget, header_bytes
+                )
+                code = process.wait(timeout=budget.remaining())
+            except subprocess.TimeoutExpired as error:
+                raise ResponseLimitError("curl timed out") from error
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    connect_status, _, redirect_url = metadata.partition(b" ")
+    if len(connect_status) != 3 or not connect_status.isdigit():
+        return wire, headers_raw, code, 0, ""
+    return wire, headers_raw, code, int(connect_status), os.fsdecode(redirect_url)
+
+
+def curl_response(url, headers=None, cookie_file=None, curl_args=None, post=None, *, budget=None):
+    budget = budget or RequestBudget()
+    header_bytes = _CURL_HEADER_BYTES
+    base_args = ["curl", "--disable"]
     if cookie_file:
-        args.extend(["--cookie", cookie_file, "--cookie-jar", cookie_file])
-    if curl_args:
-        args.extend(shlex.split(curl_args))
-    if headers:
-        for k, v in headers.items():
-            args.extend(["--header", f"{k}: {v}"])
-    if post:
-        args.extend(["--data-raw", post])
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    stdout, _stderr = process.communicate()
+        base_args.extend(["--cookie", cookie_file, "--cookie-jar", cookie_file])
+    extra_args = shlex.split(curl_args or "")
+    redirect_args = _curl_redirect_args(extra_args)
+    headers = dict(headers or {})
+    if not any(key.lower() == "accept-encoding" for key in headers):
+        headers["Accept-Encoding"] = "gzip, deflate, br, zstd"
 
-    output = stdout.decode("utf-8")
-    headers_raw, body = output.split("\r\n\r\n", 1)
-    headers_lines = headers_raw.split("\r\n")
+    origin = _curl_origin(urllib.parse.urlsplit(url))
+    same_origin = True
+    target_url = url
+    # A separate transfer lets curl enforce the remaining budget on every body.
+    for _ in range(51):
+        args = base_args.copy()
+        options = extra_args if same_origin else redirect_args
+        if options:
+            args.extend(options)
+            args.extend(["--no-compressed", "--output", "-", "--silent"])
+        for key, value in headers.items():
+            if same_origin or key.strip().lower() not in {"authorization", "cookie", "host", "proxy-authorization"}:
+                args.extend(["--header", f"{key}: {value}"])
+        if post:
+            args.extend(["--data-raw", post])
 
-    response = Response()
-    response._content = body.encode("utf-8")
+        wire, headers_raw, code, connect_code, redirect_url = _curl_transfer(args, target_url, budget, header_bytes)
+        header_bytes -= len(headers_raw)
+        remaining_wire_bytes = budget.wire_bytes - len(wire)
+        try:
+            if code in {28, 63}:
+                raise ResponseLimitError(f"curl reached a transfer limit (exit {code})")
+            final_headers = next(
+                (block for block in reversed(headers_raw.split(b"\r\n\r\n")) if block.startswith(b"HTTP/")),
+                b"",
+            )
+            status_line, _, header_data = final_headers.partition(b"\r\n")
+            match = re.fullmatch(rb"HTTP/\S+ (101|[2-9][0-9]{2})(?: (.*))?", status_line)
+            if match is not None:
+                status = int(match[1])
+                reason = (match[2] or b"").decode("iso-8859-1")
+            elif code and connect_code >= 300:
+                status = connect_code
+                reason = ""
+            else:
+                raise urllib.error.URLError(f"curl returned no final HTTP status (exit {code})")
 
-    for header in headers_lines[1:]:
-        key, value = header.split(": ", 1)
-        if key.lower() == "content-encoding":
-            continue
-        response.headers[key] = value
-
-    status_line = headers_lines[0].split(" ")
-    response.code = int(status_line[1])
-    response.reason = " ".join(status_line[2:])
-    response.url = url
-    response.info = lambda *args, **kwargs: response.headers
-    response.read = lambda: response._content
-    return response
+            response_headers = HeaderParser(_class=http.client.HTTPMessage).parsestr(header_data.decode("iso-8859-1"))
+            with CachedResponse(wire, url, code=status, reason=reason) as encoded:
+                encoded.headers = response_headers
+                try:
+                    if code:
+                        raise http.client.HTTPException(f"Incomplete curl response (exit {code})")
+                    if 300 <= encoded.code < 400 and redirect_url:
+                        target = urllib.parse.urlsplit(redirect_url)
+                        if target.scheme not in {"http", "https"} or not target.hostname:
+                            raise http.client.HTTPException("Unsupported HTTP redirect target")
+                        same_origin = _curl_origin(target) == origin
+                        target_url = redirect_url
+                        if encoded.code in {301, 302, 303}:
+                            post = None
+                        continue
+                    body = read_body(encoded, budget)
+                except (http.client.HTTPException, ValueError) as error:
+                    encoded.bounded_body = None
+                    raise CurlFailedResponse(encoded) from error
+                del encoded.headers["Content-Encoding"]
+                response = CachedResponse(body, url, code=encoded.code, reason=encoded.reason)
+                response.headers = encoded.headers
+                return response
+        finally:
+            # The entire transfer counts even when its status or encoding is invalid.
+            budget.wire_bytes = remaining_wire_bytes
+    raise ResponseLimitError("curl exceeds the redirect limit")
 
 
 _DEFAULT_PROXY = environ.get("REQUESTER_PROXY")
@@ -589,6 +767,9 @@ class requester:
     cache_errors = False
     assert_on_fail = True
     time_out = 4
+    request_timeout = DEFAULT_TIMEOUT
+    max_wire_bytes = DEFAULT_WIRE_BYTES
+    max_body_bytes = DEFAULT_BODY_BYTES
     debug_output = True
     dir_cache = path.dirname(path.abspath(__file__)) + "/cache/"
     cookie_filename = path.join(path.dirname(path.abspath(__file__)), ".cookie")
@@ -652,14 +833,12 @@ class requester:
         else:
             self.cookiejar = MozillaCookieJar()
 
-        http_cookie_processor = urllib.request.HTTPCookieProcessor(self.cookiejar)
         context = ssl.create_default_context()
         context.set_ciphers("DEFAULT")
         if self.insecure:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
-        https_handler = urllib.request.HTTPSHandler(context=context)
-        self.opener = urllib.request.build_opener(http_cookie_processor, https_handler)
+        self.opener = build_bounded_opener(self.cookiejar, context=context)
         self.proxer = None
         self.proxy = None
 
@@ -947,11 +1126,12 @@ class requester:
                 return last_url
             page = decode_response_page(page, response_content_type)
         else:
+            budget = RequestBudget(self.request_timeout, self.max_wire_bytes, self.max_body_bytes)
             if self.proxer and not self.proxer.is_alive():
                 raise ProxyLimitReached()
             if self.time_sleep:
                 v_time_sleep = min(1, abs(gauss(0, 1)) * self.time_sleep)
-                sleep(v_time_sleep)
+                budget.wait(v_time_sleep)
             if not headers:
                 headers = {}
             if self.last_url:
@@ -1014,42 +1194,54 @@ class requester:
                             cookie_file=curl_cookie_file,
                             curl_args=curl_args,
                             post=post_urlencoded if post else None,
+                            budget=budget,
                         )
-                        if response.code != 200:
-                            raise CurlFailedResponse(response)
+                        with response:
+                            page = response.read()
+                            if response.code != 200:
+                                response.bounded_body = page
+                                raise CurlFailedResponse(response)
                         last_url = url
                     else:
-                        response = self.opener.open(
+                        with open_response(
+                            self.opener,
                             request,
-                            post_urlencoded if post else None,
+                            budget,
+                            data=post_urlencoded if post else None,
                             timeout=time_out,
-                        )
-                        last_url = response.geturl() if response else url
+                        ) as response:
+                            if isinstance(response, urllib.error.HTTPError):
+                                response.bounded_body = _read_error_body(response, budget)
+                                raise response
+                            last_url = response.geturl()
+                            if not return_last_url:
+                                page = read_body(response, budget)
 
                     if return_last_url:
                         return last_url
-                    page = read_response(response)
-                except AssertionError:
+                except AssertionError, ResponseLimitError:
                     raise
                 except Exception as err:
                     with_error_code = isinstance(err, (urllib.error.HTTPError, CurlFailedResponse))
                     error_code = err.code if with_error_code else None
-                    if ignore_codes and error_code in ignore_codes:
+                    if ignore_codes and error_code in ignore_codes and err.bounded_body is not None:
                         force_json = False
                         response = err
-                        page = read_response(response)
+                        page = err.bounded_body
                     elif raise_codes and error_code in raise_codes:
                         error_exception = FailOnGetResponse(err)
+                        if self.proxer:
+                            with budget.activate():
+                                self.proxer.ok(proxy=str(proxy), time_response=datetime.utcnow() - time_start)
                         if self.cache_errors and error_exception.response is not None:
                             response_content_type = err.info().get("Content-Type") if hasattr(err, "info") else None
                             write_cache(error_exception.response, err, response_content_type, failed=True)
-                        if self.proxer:
-                            self.proxer.ok(proxy=str(proxy), time_response=datetime.utcnow() - time_start)
                         raise_fail(err, error_exception)
                     else:
                         self.print(f"[error] code = {error_code}, response = {str(err)[:200]}")
                         self.error = err
-                        proxy_failed = self.proxy_fail(proxy)
+                        with budget.activate():
+                            proxy_failed = self.proxy_fail(proxy)
 
                         error_exception = FailOnGetResponse(err)
 
@@ -1060,14 +1252,14 @@ class requester:
                             ):
                                 additional_attempt["count"] -= 1
                                 attempt -= 1
-                                with self.additional_lock:
-                                    sleep(additional_delay)
+                                with budget.activate(), deadline_lock(self.additional_lock):
+                                    budget.wait(additional_delay)
                         elif proxy_failed:
                             attempt -= 1
 
                         attempt += 1
                         if attempt < n_attempts:
-                            sleep(attempt_delay)
+                            budget.wait(attempt_delay)
                             continue
                         if (fp := os.environ.get("REQUESTER_PAGE_ON_FAIL")) and error_exception.response:
                             with open(fp, "w") as fo:
@@ -1097,11 +1289,11 @@ class requester:
                     f"elapsed={self.time_response.total_seconds():.3f}s",
                     force=True,
                 )
-            write_cache(page, response, response_content_type)
-
             if self.proxer and not self.error:
-                self.proxer.ok(proxy=str(proxy), time_response=self.time_response)
+                with budget.activate():
+                    self.proxer.ok(proxy=str(proxy), time_response=self.time_response)
 
+            write_cache(page, response, response_content_type)
             page = decode_response_page(page, response_content_type)
 
         self.file_cache_clear()
@@ -1133,16 +1325,19 @@ class requester:
         return self.last_url
 
     def head(self, url):
-        try:
-            self.opener.open(url).getheaders()
-        except urllib.error.HTTPError as e:
-            raise FailOnGetResponse(e) from e
+        budget = RequestBudget(self.request_timeout, self.max_wire_bytes, self.max_body_bytes)
+        with open_response(self.opener, url, budget) as response:
+            if isinstance(response, urllib.error.HTTPError):
+                response.bounded_body = _read_error_body(response, budget)
+                raise FailOnGetResponse(response) from response
+            response.getheaders()
 
     def geturl(self, url, time_out=None):
         try:
-            if time_out is None:
-                return self.opener.open(url).geturl()
-            return self.opener.open(url, timeout=time_out).geturl()
+            budget = RequestBudget(self.request_timeout, self.max_wire_bytes, self.max_body_bytes)
+            with open_response(self.opener, url, budget, timeout=time_out) as response:
+                if not isinstance(response, urllib.error.HTTPError):
+                    return response.geturl()
         except urllib.error.URLError, http.client.RemoteDisconnected:
             return None
 
