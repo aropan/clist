@@ -27,6 +27,10 @@ function create_chart_config(resource_info, dates, y_field = "new_rating", is_ad
     return value == undefined ? other : value;
   }
 
+  function tooltip_text(value) {
+    return escape_html(String(value));
+  }
+
   var colors = get_or_default(resource_info["colors"], []);
   var datasets_infos = get_or_default(resource_info["datasets"], {});
   var datasets_colors = get_or_default(datasets_infos["colors"], []);
@@ -321,12 +325,22 @@ function create_chart_config(resource_info, dates, y_field = "new_rating", is_ad
                   continue;
                 }
                 var hist = dataset.history[tooltipItem.dataIndex];
-                var ret = '<div style="font-weight: bold">' + hist["name"] + "</div>";
+                var ret = '<div style="font-weight: bold">' + tooltip_text(hist["name"]) + "</div>";
                 if (resource_info["data"].length > 1) {
-                  ret = '<div style="font-weight: bold">' + datasets_labels[dataset.labelIndex_] + "</div>" + ret;
+                  ret =
+                    '<div style="font-weight: bold">' +
+                    tooltip_text(datasets_labels[dataset.labelIndex_]) +
+                    "</div>" +
+                    ret;
                 }
                 if (is_addition) {
-                  ret = '<div style="font-weight: bold">' + y_field + " = " + hist["values"][y_field] + "</div>" + ret;
+                  ret =
+                    '<div style="font-weight: bold">' +
+                    tooltip_text(y_field) +
+                    " = " +
+                    tooltip_text(hist["values"][y_field]) +
+                    "</div>" +
+                    ret;
                 }
                 return ret;
               }
@@ -338,7 +352,8 @@ function create_chart_config(resource_info, dates, y_field = "new_rating", is_ad
               }
               var hist = dataset.history[tooltipItem.dataIndex];
               var color = get_color(hist, "hsl");
-              var rating = '<span style="font-weight: bold; color: ' + color + '">' + hist["new_rating"] + "</span>";
+              var rating =
+                '<span style="font-weight: bold; color: ' + color + '">' + tooltip_text(hist["new_rating"]) + "</span>";
               if (hist["old_rating"] || hist["rating_change"]) {
                 var change = hist["old_rating"] ? hist["new_rating"] - hist["old_rating"] : hist["rating_change"];
                 if (change > 0) {
@@ -356,20 +371,25 @@ function create_chart_config(resource_info, dates, y_field = "new_rating", is_ad
                 }
               }
               var label = "";
-              label += "<div>" + hist["when"] + "</div>";
+              label += "<div>" + tooltip_text(hist["when"]) + "</div>";
               label += "<div>" + rating + "</div>";
               if (hist["place"]) {
-                label += '<div class="small">Rank: ' + hist["place"];
+                label += '<div class="small">Rank: ' + tooltip_text(hist["place"]);
                 if (hist["total"]) {
-                  label += " of " + hist["total"];
+                  label += " of " + tooltip_text(hist["total"]);
                 }
                 label += "</div>";
               }
               if (typeof hist["score"] != "undefined") {
-                label += '<div class="small">Score: ' + hist["score"] + "</div>";
+                label += '<div class="small">Score: ' + tooltip_text(hist["score"]) + "</div>";
               }
               if (hist["solved"] != null) {
-                label += '<div class="small">Solved: ' + hist["solved"] + " of " + hist["n_problems"] + "</div>";
+                label +=
+                  '<div class="small">Solved: ' +
+                  tooltip_text(hist["solved"]) +
+                  " of " +
+                  tooltip_text(hist["n_problems"]) +
+                  "</div>";
               }
               return label;
             },
@@ -425,7 +445,7 @@ function create_chart_config(resource_info, dates, y_field = "new_rating", is_ad
                 var style = "background:" + colors.backgroundColor;
                 style += "; border-color:" + colors.borderColor;
                 style += "; border-width: 2px";
-                var span = '<span style="' + style + '"></span>';
+                var span = '<span style="' + escape_html(style) + '"></span>';
                 innerHtml += "<tr><td>" + span + body + "</td></tr>";
               });
               innerHtml += "</tbody>";

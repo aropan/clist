@@ -16,6 +16,7 @@ from clist.models import Contest, Resource
 from clist.templatetags.extras import as_number
 from logify.live import tqdm
 from notification.models import NotificationMessage
+from notification.rendering import format_inbox_link
 from ranking.management.modules.common import LOG, REQ, BaseModule, parsed_table
 from ranking.management.modules.excepts import ExceptionParseAccounts, ExceptionParseStandings, FailOnGetResponse
 from true_coders.models import Coder
@@ -437,7 +438,7 @@ class Statistic(BaseModule):
 
             if added_accounts:
                 profile_url = cphof_resource.profile_url.format(**cphof_account.dict_with_info())
-                msg = f'Account data taken from <a href="{profile_url}" class="alert-link">cphof.org</a>.'
+                msg = format_inbox_link("Account data taken from", "cphof.org", profile_url)
                 NotificationMessage.link_accounts(to=coder, accounts=added_accounts, message=msg)
 
         cphof_resource = resource

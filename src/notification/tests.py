@@ -7,24 +7,89 @@ from multiprocessing import get_context
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
+from bs4 import BeautifulSoup
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.db import transaction
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
 from django.utils.timezone import now
 from filelock import FileLock, Timeout
 from telegram.error import BadRequest, ChatMigrated, Forbidden
 
 from clist.models import Contest, Resource
 from clist.templatetags.extras import md_url
+from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from notification.management.commands.sendout_tasks import Command
-from notification.models import Notification, Subscription, Task
+from notification.models import Notification, NotificationMessage, Subscription, Task
+from notification.rendering import format_inbox_link
 from notification.utils import (
     CUSTOM_MESSAGE_PLACEHOLDERS,
     compose_message_by_custom_messages,
     render_custom_message,
 )
 from ranking.models import Account, Statistics
+from true_coders.models import Coder
+
+
+@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
+class InboxRenderingTest(TestCase):
+    def test_retained_and_new_messages_share_the_safe_rendering_boundary(self):
+        user = User.objects.create_user("inbox-reader")
+        coder = Coder.objects.create(user=user, username=user.username)
+        resource = Resource.objects.create(
+            host="inbox.example",
+            enable=True,
+            url="https://inbox.example/",
+            profile_url="https://inbox.example/user/{account}",
+            icon_file="resources/test.png",
+            icon_updated_at=now(),
+        )
+        account = Account.objects.create(resource=resource, key="player")
+        NotificationMessage.objects.create(
+            to=coder,
+            text=(
+                '<div><b>Old notice &lt;Final&gt;</b> <a href="/coder/" class="alert-link" data-extra="old">Profile</a>'
+                ' <a href="https://inbox.example/contest?a=1&amp;b=2" target="_blank">Contest</a>'
+                ' <a href="mailto:fixture@example.com">Old source</a>'
+                ' <span style="color: red" data-html="true">Old description</span></div>'
+            ),
+        )
+        new_title = 'New contest <Final> & "Co"'
+        new_url = "https://inbox.example/contest/new?a=1&b=2"
+        assert "<a " not in format_inbox_link("Source", new_title, "mailto:fixture@example.com")
+        NotificationMessage.link_accounts(
+            to=coder,
+            accounts=[account],
+            message=format_inbox_link("Source", new_title, new_url),
+        )
+
+        self.client.force_login(user)
+        response = self.client.get(reverse("notification:messages"))
+
+        assert response.status_code == 200
+        soup = BeautifulSoup(response.content, "html.parser")
+        current, historical = soup.select(".alert .text")
+        assert historical.b.string == "Old notice <Final>"
+        assert {link["href"] for link in historical.select("a[href]")} == {
+            "/coder/",
+            "https://inbox.example/contest?a=1&b=2",
+        }
+        assert historical.find("a", string="Contest")["rel"] == ["noopener", "noreferrer"]
+        assert "Old source" in historical.get_text()
+        assert not historical.select("[data-extra], [data-html], [style]")
+        assert new_title in current.get_text()
+        assert not current.find("final")
+        links = {link["href"] for link in current.select("a[href]")}
+        assert links == {
+            "/coder/",
+            reverse("coder:account", args=[account.key, resource.host]),
+            "https://inbox.example/user/player",
+            new_url,
+        }, links
+        assert current.find("img", title=resource.host)
+        assert "player" in current.get_text()
 
 
 class UpdateGoogleCalendarsTest(SimpleTestCase):

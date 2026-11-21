@@ -52,39 +52,44 @@ class StandingsVersusColumnsTemplateTest(SimpleTestCase):
 class VersusRatingTest(TestCase):
     @classmethod
     def setUpTestData(cls):
+        cls.resource, cls.accounts = cls.make_rating_resource("versus-rating.example.com")
+
+    @staticmethod
+    def make_rating_resource(host, keys=("first", "second")):
         now = timezone.now()
-        cls.resource = Resource.objects.create(
-            host="versus-rating.example.com",
+        resource = Resource.objects.create(
+            host=host,
             enable=True,
-            url="https://versus-rating.example.com/",
+            url=f"https://{host}/",
             has_rating_history=True,
             color="#336699",
             icon_file="resources/test.png",
             icon_updated_at=now,
         )
-        cls.contest = Contest.objects.create(
-            resource=cls.resource,
+        contest = Contest.objects.create(
+            resource=resource,
             title="Versus rating",
             start_time=now - timedelta(hours=2),
             end_time=now - timedelta(hours=1),
             duration_in_secs=3600,
-            url="https://versus-rating.example.com/contest",
+            url=f"https://{host}/contest",
             key="versus-rating",
-            host=cls.resource.host,
+            host=host,
             parsed_time=now,
             is_rated=True,
         )
-        cls.accounts = [Account.objects.create(resource=cls.resource, key=key) for key in ("first", "second")]
-        for place, account in enumerate(cls.accounts, start=1):
+        accounts = [Account.objects.create(resource=resource, key=key) for key in keys]
+        for place, account in enumerate(accounts, start=1):
             Statistics.objects.create(
                 account=account,
-                contest=cls.contest,
-                resource=cls.resource,
+                contest=contest,
+                resource=resource,
                 place=str(place),
                 place_as_int=place,
                 solving=3 - place,
                 addition={"old_rating": 1500, "rating_change": place * 10, "new_rating": 1500 + place * 10},
             )
+        return resource, accounts
 
     def test_different_accounts_share_resource_rating_chart(self):
         query = "/vs/".join(f"{self.resource.host}:{account.key}" for account in self.accounts)
@@ -96,6 +101,36 @@ class VersusRatingTest(TestCase):
         assert set(ratings["resources"]) == {self.resource.host}
         assert len(ratings["resources"][self.resource.host]["data"]) == 2
         assert response.content.count(b'class="rating_history"') == 1
+
+    def test_chart_labels_round_trip_in_separate_resource_payloads(self):
+        label = 'First <final> & "Co"'
+        other, accounts = self.make_rating_resource("versus-other.example.com", (label, "second"))
+        groups = [
+            f"{self.resource.host}:{primary.key},{other.host}:{secondary.key}"
+            for primary, secondary in zip(self.accounts, accounts)
+        ]
+        response = self.client.get(reverse("ranking:versus", args=["/vs/".join(groups)]))
+
+        assert response.status_code == 200
+        soup = BeautifulSoup(response.content, "html.parser")
+        ratings = response.context["versus_data"]["ratings"]
+        dates = soup.find_all("script", id="versus-rating-dates", type="application/json")
+        assert len(dates) == 1
+        assert json.loads(dates[0].string) == ratings["dates"]
+        hosts = []
+        canvases = soup.select("canvas[data-versus-rating]")
+        assert len({canvas["id"] for canvas in canvases}) == len(canvases) == 2
+        for canvas in canvases:
+            sources = soup.find_all("script", id=canvas["data-versus-rating"], type="application/json")
+            assert len(sources) == 1
+            source = sources[0].string
+            info = json.loads(source)
+            assert info == ratings["resources"][info["host"]]
+            assert info["datasets"]["labels"] == [[group] for group in groups]
+            assert "<final>" not in source
+            assert len(soup.find_all("select", id=canvas["id"] + "-fields")) == 1
+            hosts.append(info["host"])
+        assert set(hosts) == {self.resource.host, other.host}
 
 
 class StandingsFieldsTest(SimpleTestCase):

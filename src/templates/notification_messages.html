@@ -15,7 +15,7 @@
     {% if forloop.counter0 %}<hr/>{% endif %}
   {% endifchanged %}
   <div class="text-center alert alert-{{ message.level|default:"info" }}{% if message.is_read %} read{% endif %}">
-    <span class="text{% if message.is_read %} text-muted small{% endif %}">{{ message.text|safe }}<span>
+    <div class="text{% if message.is_read %} text-muted small{% endif %}">{{ message.rendered_text }}</div>
     <div class="created_at text-muted pull-right">
       <span title="{{ message.created|timezone:timezone|format_time:timeformat }}" data-toggle="tooltip">
         <small>{{ message.created|timezone:timezone|naturaltime }}</small>

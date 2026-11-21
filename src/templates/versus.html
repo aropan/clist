@@ -67,29 +67,39 @@
 </h3>
 
 {% with ratings=versus_data.ratings %}
+{% if ratings.resources %}
+{{ ratings.dates|json_script:"versus-rating-dates" }}
 {% for resource, resource_info in ratings.resources.items %}
+{% with index=forloop.counter|stringformat:"s" %}
+{% with data_id="versus-rating-data-"|add:index %}
 <div>
   <div class="resource_fields">
     <a href="{% url 'clist:resource' resource_info.host %}" title="{{ resource_info.host }}" data-toggle="tooltip" data-placement="right"><img src="{{ resource_info.icon|media_size:'32x32' }}" width="16" height="16"/></a>
     <div class="input-group input-group-sm invisible">
-      <select id="resource_{{ resource_info.pk }}_fields">
+      <select id="versus-rating-{{ index }}-fields">
         <option></option>
       </select>
     </div>
   </div>
 
-  <canvas class="rating_history" id="resource_{{ resource_info.pk }}_rating">{{ resource }}</canvas>
+  <canvas class="rating_history" id="versus-rating-{{ index }}" data-versus-rating="{{ data_id }}">{{ resource }}</canvas>
+  {{ resource_info|json_script:data_id }}
 </div>
-<script>
-  var resource_info = {{ resource_info|to_json }}
-  var resource_dates = {{ ratings.dates|to_json }}
-  config = create_chart_config(resource_info, resource_dates)
-  var resource_rating_id = 'resource_{{ resource_info.pk }}_rating'
-  var ctx = new Chart(resource_rating_id, config)
-  add_selection_chart_range(resource_rating_id, ctx)
-  add_selection_chart_fields(resource_info, resource_rating_id, 'resource_{{ resource_info.pk }}_fields', resource_dates)
-</script>
+{% endwith %}
+{% endwith %}
 {% endfor %}
+<script>
+  (() => {
+    const dates = JSON.parse(document.getElementById('versus-rating-dates').textContent)
+    document.querySelectorAll('canvas[data-versus-rating]').forEach((canvas) => {
+      const info = JSON.parse(document.getElementById(canvas.dataset.versusRating).textContent)
+      const chart = new Chart(canvas.id, create_chart_config(info, dates))
+      add_selection_chart_range(canvas.id, chart)
+      add_selection_chart_fields(info, canvas.id, canvas.id + '-fields', dates)
+    })
+  })()
+</script>
+{% endif %}
 {% endwith %}
 
 <hr/>

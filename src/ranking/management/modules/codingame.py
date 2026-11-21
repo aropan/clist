@@ -18,7 +18,7 @@ from urllib.parse import urljoin
 
 import pytz
 from django.core.cache import cache
-from django.utils.safestring import mark_safe
+from django.utils.html import format_html, format_html_join
 from django.utils.timezone import now
 
 from clist.templatetags.extras import md_escape
@@ -642,7 +642,7 @@ class Statistic(BaseModule):
         user_id = statistic.addition.get("user_id")
 
         if use_cache:
-            cache_key = f"codingame__versus_data__{statistic.pk}"
+            cache_key = f"codingame__versus_data_v2__{statistic.pk}"
             if cache_key in cache:
                 return True, cache.get(cache_key)
 
@@ -676,21 +676,18 @@ class Statistic(BaseModule):
                     players = sorted(deepcopy(game["players"]), key=lambda p: p["position"])
                     players_info = []
                     for player in players:
-                        player_info = f"{player.get('nickname', '')}#{player['position'] + 1}"
+                        player_info = format_html("{}#{}", player.get("nickname", ""), player["position"] + 1)
                         if player["userId"] == user_id:
-                            player_info = f"<strong>{player_info}</strong>"
-                        elif player["userId"] == opponent["userId"]:
-                            pass
-                        else:
-                            player_info = f'<small class="text-muted">{player_info}</small>'
+                            player_info = format_html("<strong>{}</strong>", player_info)
+                        elif player["userId"] != opponent["userId"]:
+                            player_info = format_html('<small class="text-muted">{}</small>', player_info)
                         players_info.append(player_info)
-                    players_info = " vs ".join(players_info)
 
                     game_info = {
                         "url": self.host + f"/replay/{game['gameId']}",
                         "index": gidx + 1,
                         "game_id": game["gameId"],
-                        "players": mark_safe(players_info),
+                        "players": format_html_join(" vs ", "{}", ((player,) for player in players_info)),
                     }
 
                     stat["total"] += 1

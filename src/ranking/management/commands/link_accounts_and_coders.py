@@ -14,6 +14,7 @@ from clist.models import Contest
 from logify.models import EventLog, EventStatus
 from logify.utils import failed_on_exception
 from notification.models import NotificationMessage
+from notification.rendering import format_inbox_link
 from ranking.models import Account, AccountMatching, MatchingStatus, Statistics
 from true_coders.models import Coder
 from utils.attrdict import AttrDict
@@ -114,7 +115,7 @@ class Command(BaseCommand):
                             updates["status"] = MatchingStatus.ALREADY
                         else:
                             account.coders.add(coder)
-                            message = f'Source <a href="{contest.actual_url}">{contest.title}</a>.'
+                            message = format_inbox_link("Source", contest.title, contest.actual_url)
                             NotificationMessage.link_accounts(to=coder, accounts=[account], message=message)
                             updates["status"] = MatchingStatus.DONE
 

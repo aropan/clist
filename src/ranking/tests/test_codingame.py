@@ -5,11 +5,53 @@ from math import isclose
 from types import SimpleNamespace
 from unittest import mock
 
+from django.core.cache.backends.locmem import LocMemCache
+from django.template.loader import render_to_string
 from django.test import SimpleTestCase
 from django.utils.timezone import now
 
 from notification.utils import CUSTOM_MESSAGE_PLACEHOLDERS
 from ranking.management.modules.codingame import Statistic
+
+
+class CodingameVersusTest(SimpleTestCase):
+    def test_modal_escapes_nicknames_and_rebuilds_the_old_cache(self):
+        statistic = SimpleNamespace(pk=68, addition={"agent_id": 10, "user_id": 1})
+        parser = Statistic(url="https://www.codingame.com/")
+        fixture_cache = LocMemCache("codingame-versus-modal", {})
+        fixture_cache.set("codingame__versus_data__68", {"old": "cached"})
+        battles = [
+            {
+                "done": True,
+                "gameId": 42,
+                "players": [
+                    {"userId": 2, "position": 1, "nickname": "Rival"},
+                    {"userId": 3, "position": 2, "nickname": "Other"},
+                    {"userId": 1, "position": 0, "nickname": 'Player <final> & "Co"'},
+                ],
+            }
+        ]
+        with (
+            mock.patch("ranking.management.modules.codingame.cache", fixture_cache),
+            mock.patch("ranking.management.modules.codingame.REQ.get", return_value=json.dumps(battles)) as request,
+        ):
+            for _ in range(2):
+                success, data = parser.get_versus(statistic)
+                assert success
+                rendered = render_to_string(
+                    "standings_versus_games.html",
+                    {
+                        "statistic": statistic,
+                        "versus_data": data,
+                        "versus_data_row": data["stats"]["2"],
+                    },
+                )
+                assert (
+                    "<strong>Player &lt;final&gt; &amp; &quot;Co&quot;#1</strong> vs Rival#2"
+                    ' vs <small class="text-muted">Other#3</small>' in rendered
+                )
+                assert f'href="{parser.host}/replay/42"' in rendered
+            request.assert_called_once()
 
 
 class CodingameSelectedUsersTest(SimpleTestCase):

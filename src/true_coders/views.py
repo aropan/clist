@@ -89,6 +89,7 @@ from my_oauth.models import Service
 from notes.models import Note
 from notification.forms import Notification, NotificationForm
 from notification.models import Calendar, NotificationMessage, Subscription
+from notification.rendering import format_inbox_link
 from notification.utils import compose_message_by_problems, compose_message_by_submissions, send_messages
 from pyclist.decorators import context_pagination
 from pyclist.middleware import RedirectException
@@ -3100,7 +3101,7 @@ def accounts(request, template="accounts.html"):
             linked_accounts = list(Account.objects.filter(pk__in=link_accounts).exclude(coders__pk=link_coder.pk))
             link_coder.account_set.add(*linked_accounts)
             coder_url = reverse("coder:profile", args=[coder.username])
-            message = f'Added by <a href="{coder_url}">{coder.display_name}</a>.'
+            message = format_inbox_link("Added by", coder.display_name, coder_url)
             NotificationMessage.link_accounts(link_coder, linked_accounts, message=message, sender=coder)
             request.logger.success(f"Linked {len(linked_accounts)} account(s) to {link_coder.username}")
         return allowed_redirect(url_transform(request, with_remove=True, accounts=None, action=None))

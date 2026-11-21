@@ -18,6 +18,7 @@ from django.template.loader import render_to_string
 from django.utils import timezone
 
 from clist.models import Contest, Resource
+from notification.rendering import render_inbox_text
 from pyclist.models import BaseManager, BaseModel
 from ranking.models import Account
 from tg.models import Chat as CoderChat
@@ -336,6 +337,10 @@ class NotificationMessage(BaseModel):
         ]
         verbose_name = "Message"
 
+    @property
+    def rendered_text(self):
+        return render_inbox_text(self.text)
+
     @staticmethod
     def link_accounts(to, accounts, message=None, sender=None):
         if to.is_virtual or not accounts:
@@ -351,6 +356,7 @@ class NotificationMessage(BaseModel):
                 "account": account,
                 "resource": account.resource,
                 "with_resource": True,
+                "without_circle": True,
                 "without_country": True,
                 "with_account_default_url": True,
             }
