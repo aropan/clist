@@ -87,11 +87,13 @@ class OAuth20Authentication(Authentication):
         # Check if key is in AccessToken key
         try:
             token_checksum = hashlib.sha256(key.encode("utf-8")).hexdigest()
-            token = AccessToken.objects.get(token_checksum=token_checksum)
+            token = AccessToken.objects.select_related("user").get(token_checksum=token_checksum)
 
             # Check if token has expired
             if token.expires < timezone.now():
                 raise OAuthError("AccessToken has expired.")
+            if token.user_id is not None and not token.user.is_active:
+                raise OAuthError("AccessToken owner is inactive.")
         except AccessToken.DoesNotExist as e:
             raise OAuthError("AccessToken not found at all.") from e
 

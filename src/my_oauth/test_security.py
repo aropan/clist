@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 
 import jwt
 import pytest
+from django.conf import settings
 from django.contrib.auth.models import AnonymousUser, User
 from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
@@ -15,10 +16,12 @@ from oauth2_provider.oauth2_validators import OAuth2Validator
 from oauth2_provider.views import RevokeTokenView, TokenView
 from oauth2_provider.views.device import DeviceAuthorizationView
 from oauthlib.oauth2 import Server
+from tastypie.models import ApiKey
 
 from clist.api.authentication import OAuth2ScopedAuthentication
 from my_oauth.models import Service
 from my_oauth.utils import access_token_from_response
+from true_coders.models import Coder
 
 
 class SignedOAuthResponseTest(SimpleTestCase):
@@ -134,6 +137,12 @@ class OAuthProviderCompatibilityTest(TestCase):
         token = json.loads(response.content)["access_token"]
         assert self.authenticate(token)[0]
 
+        user.is_active = False
+        user.save(update_fields=["is_active"])
+        assert self.authenticate(token)[0] is False
+        user.is_active = True
+        user.save(update_fields=["is_active"])
+
         response = post(RevokeTokenView, "/o/revoke_token/", token=token, callback="untrustedCallback")
         assert response.status_code == 200
         assert self.authenticate(token)[0] is False
@@ -150,6 +159,52 @@ class OAuthProviderCompatibilityTest(TestCase):
         authenticated, token_user = self.authenticate(token.token)
         assert authenticated
         assert token_user.pk == user.pk
+
+    def test_coder_api_revokes_bearer_on_deactivation(self):
+        user = User.objects.create_user(username="api-coder", email="api-coder@example.test")
+        Coder.objects.create(user=user, username=user.username, country="US")
+        key, _ = ApiKey.objects.get_or_create(user=user)
+        token = AccessToken.objects.create(
+            user=user, token="api-coder-bearer", expires=timezone.now() + timedelta(minutes=5), scope="read"
+        )
+        expired = AccessToken.objects.create(
+            user=user, token="expired-coder-bearer", expires=timezone.now() - timedelta(minutes=5), scope="read"
+        )
+        application = Application.objects.create(
+            user=user,
+            client_type=Application.CLIENT_CONFIDENTIAL,
+            authorization_grant_type=Application.GRANT_CLIENT_CREDENTIALS,
+        )
+        app_token = AccessToken.objects.create(
+            application=application, token="app-bearer", expires=token.expires, scope="read"
+        )
+        authenticated, principal = self.authenticate(app_token.token)
+        assert authenticated
+        assert principal.is_anonymous
+
+        url = "/api/v4/coder/me/"
+        middleware = [m for m in settings.MIDDLEWARE if m != "pyclist.middleware.DebugPermissionOnlyMiddleware"]
+        caches = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+        with self.settings(MIDDLEWARE=middleware, CACHES=caches):
+            bearer = {"HTTP_AUTHORIZATION": f"Bearer {token.token}"}
+            response = self.client.get(url, **bearer)
+            assert response.status_code == 200, response.content
+            assert response.json()["email"] == user.email
+            assert self.client.get(url, HTTP_AUTHORIZATION=f"Bearer {expired.token}").status_code == 401
+            response = self.client.get(url, HTTP_AUTHORIZATION=f"ApiKey {user.username}:{key.key}")
+            assert response.status_code == 200
+            assert response.json()["email"] == user.email
+            self.client.force_login(user)
+            response = self.client.get(url)
+            assert response.status_code == 200
+            assert response.json()["email"] == user.email
+            self.client.logout()
+
+            user.is_active = False
+            user.save(update_fields=["is_active"])
+            response = self.client.get(url, **bearer)
+            assert response.status_code == 401
+            assert user.email.encode() not in response.content
 
 
 class DeviceFlowCompatibilityTest(TestCase):
