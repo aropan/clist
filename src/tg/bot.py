@@ -8,7 +8,6 @@ import random
 import re
 import shlex
 from itertools import chain
-from traceback import format_exc
 
 import pytz
 import telegram
@@ -26,17 +25,22 @@ from clist.templatetags.extras import as_number, hr_timedelta, md_escape, md_url
 from notification.models import Subscription
 from notification.utils import compose_message_by_problems
 from ranking.models import ParseStatistics, Statistics
+from tg.constants import CHAT_NOT_FOUND_ERROR, TELEGRAM_LOGGER_NAME, TELEGRAM_UPDATE_FAILURE_MESSAGE
 from tg.models import Chat, History
 from tg.transport import telegram_transport
 
 MAX_MESSAGE_LENGTH = int(MessageLimit.MAX_TEXT_LENGTH)
+GROUP_CHAT_TYPES = ("group", "supergroup", "channel")
+
+START_COMMAND = "/start"
+PREVIOUS_PAGE_COMMAND = "/prev"
+NEXT_PAGE_COMMAND = "/next"
+REPEAT_COMMAND = "/repeat"
+REPLAY_COMMANDS = (PREVIOUS_PAGE_COMMAND, NEXT_PAGE_COMMAND, REPEAT_COMMAND)
+FRESH_LINK_MESSAGE = "Open a fresh Telegram link from your CLIST settings."
 
 
 class ArgumentParserError(Exception):
-    pass
-
-
-class ArgumentCommandError(Exception):
     pass
 
 
@@ -53,8 +57,6 @@ class ThrowingArgumentParser(argparse.ArgumentParser):
         raise NeedHelpError(self.format_help())
 
     def error(self, message):
-        if "argument command: invalid choice" in message:
-            raise ArgumentCommandError(message)
         raise ArgumentParserError(message)
 
 
@@ -69,7 +71,7 @@ class Bot:
 
     def __init__(self, transport=None):
         self._transport = transport or telegram_transport
-        self.logger = logging.getLogger("telegrambot")
+        self.logger = logging.getLogger(TELEGRAM_LOGGER_NAME)
 
     def _request(self, method, *args, **kwargs):
         return self._transport.request(method, *args, **kwargs)
@@ -136,30 +138,21 @@ class Bot:
             chat.save(update_fields=["name"])
 
     def start(self, args):
-        success = False
+        chat = None
         if args.key:
-            chat = Chat.objects.filter(secret_key=args.key).first()
-            if not chat:
-                if self.coder:
-                    yield "Hmm, you are already connected."
-                else:
-                    yield f'We having problems. Key "{escape(args.key)}" can not be found.'
-            else:
-                qs = Chat.objects.filter(chat_id=self.from_id).filter(~Q(secret_key=args.key))
-                if qs.count():
-                    chat.delete()
-                    yield f"Oops, chat id are already connected to {qs[0].coder.user.username}."
-                    return
-                chat.chat_id = self.from_id
+            if self.is_private and self.chat_id == self.from_id:
+                chat = Chat.claim_link(args.key, self.from_id)
+            if chat:
                 self.update_chat_info(chat, self.message)
-                chat.save()
-                self.chat_ = chat
-                self.coder_ = chat.coder
-                success = True
+                self.chat_, self.coder_ = chat, chat.coder
+            elif self.coder:
+                yield "You are already connected."
+            else:
+                yield FRESH_LINK_MESSAGE
 
         if self.coder:
             yield f"Hi, {escape(self.coder.user.username)}."
-        if success:
+        if chat:
             yield "Successfully connected. Now you can see /help."
 
     def help(self, args):
@@ -571,7 +564,7 @@ class Bot:
             self.parser_ = ThrowingArgumentParser(prog="ask me")
             command_p = self.parser_.add_subparsers(dest="command", help="Please to bot")
 
-            start_p = command_p.add_parser("/start", description="Start communication and connect your account")
+            start_p = command_p.add_parser(START_COMMAND, description="Start communication and connect your account")
             start_p.add_argument("key", nargs="?", help="Connect account using secret key")
 
             command_p.add_parser("/time", description="Show current time in your timezone")
@@ -648,9 +641,9 @@ class Bot:
                     d = str(a.default).replace("\n", r"\n")
                     a.help = a.help + '. Default: "{}"'.format(d.replace("%", "%%"))
 
-            command_p.add_parser("/prev", description="Show previous page in paging")
-            command_p.add_parser("/next", description="Show next page in paging")
-            command_p.add_parser("/repeat", description="Repeat last command")
+            command_p.add_parser(PREVIOUS_PAGE_COMMAND, description="Show previous page in paging")
+            command_p.add_parser(NEXT_PAGE_COMMAND, description="Show next page in paging")
+            command_p.add_parser(REPEAT_COMMAND, description="Repeat last command")
 
             command_p.add_parser("/help", description="Show what I can do")
 
@@ -662,7 +655,7 @@ class Bot:
 
     def execute_command(self, raw_query):
         try:
-            if self.chat or self.chat_type in ["group", "supergroup", "channel"]:
+            if self.chat or self.chat_type in GROUP_CHAT_TYPES:
                 self.delete_message_id(self.message["message_id"])
 
             query = raw_query.replace("\u2014", "--")
@@ -675,32 +668,30 @@ class Bot:
             regex = f"(^{regex})@{settings.TELEGRAM_NAME}"
             query = re.sub(regex, r"\1", query)
             args = self.parser.parse_args(shlex.split(query))
-            if args.command in ["/prev", "/next", "/repeat"]:
-                if not self.coder_chat or not self.coder_chat.last_command:
+            if args.command in REPLAY_COMMANDS:
+                last_command = self.coder_chat.last_command if self.coder_chat else {}
+                if not last_command or last_command.get("command") == START_COMMAND:
                     yield "Not found previous command"
                     return
                 c = args.command
                 dargs = vars(args)
-                dargs.update(self.coder_chat.last_command)
+                dargs.update(last_command)
 
                 self.chat_id = dargs.pop("chat_id__", self.coder_chat.chat_id)
                 if hasattr(self, "group_"):
                     del self.group_
 
-                if c != "/repeat":
+                if c != REPEAT_COMMAND:
                     if "offset" not in dargs or "limit" not in args:
                         yield "Command does not support paging."
                         return
-                    if c == "/prev":
+                    if c == PREVIOUS_PAGE_COMMAND:
                         args.offset = max(args.offset - args.limit, 0)
-                    elif c == "/next":
+                    elif c == NEXT_PAGE_COMMAND:
                         args.offset = args.offset + args.limit
 
-            self.logger.info(f"args = {args}")
-            if self.coder_chat:
-                dargs = vars(args)
-                dargs["chat_id__"] = self.chat_id
-                self.coder_chat.last_command = dargs
+            if self.coder_chat and args.command != START_COMMAND:
+                self.coder_chat.last_command = {**vars(args), "chat_id__": self.chat_id}
                 self.coder_chat.save(update_fields=["last_command"])
 
             command_attr = args.command[1:]
@@ -710,25 +701,25 @@ class Bot:
                     buttons = []
                     no_page = paging.get("no_page", None)
                     if no_page != 1:
-                        buttons.append("/prev")
+                        buttons.append(PREVIOUS_PAGE_COMMAND)
                     if no_page != paging.get("num_pages", 0):
-                        buttons.append("/next")
+                        buttons.append(NEXT_PAGE_COMMAND)
                     yield {
                         "text": msg,
                         "reply_markup": telegram.ReplyKeyboardMarkup([buttons], resize_keyboard=True),
                     }
                 else:
                     yield msg
-        except (ArgumentParserError, ArgumentCommandError) as e:
-            yield "Could you please clarify:\n" + escape(str(e))
+        except ArgumentParserError as e:
+            if query.split(maxsplit=1)[:1] == [START_COMMAND]:
+                yield FRESH_LINK_MESSAGE
+            else:
+                yield "Could you please clarify:\n" + escape(str(e))
         except NeedHelpError as e:
             yield "If you need help, please:\n```help\n" + str(e) + "\n```"
-        except Exception as e:
-            self._send_telegram_message(
-                chat_id=self.ADMIN_CHAT_ID,
-                text=f"Query: {raw_query}\n\n{format_exc()}",
-            )
-            yield "Oops, I'm having a little trouble:\n" + escape(str(e))
+        except Exception as error:
+            self.logger.error("Telegram command failed (%s)", type(error).__name__)
+            yield "Oops, I'm having a little trouble."
 
     def process_message(self, text):
         chat = self.current_chat
@@ -774,16 +765,15 @@ class Bot:
             msg["reply_parameters"] = telegram.ReplyParameters(message_id=self.message["message_id"])
 
         chat_type = getattr(self, "chat_type", None)
-        if reply_markup is False or chat_type is None or chat_type in ["group", "supergroup", "channel"]:
+        if reply_markup is False or chat_type is None or chat_type in GROUP_CHAT_TYPES:
             msg.pop("reply_markup", None)
 
         try:
             ret = self._send_telegram_message(parse_mode="Markdown", **msg)
         except Exception as e:
-            self.logger.warning(f"message = {msg}")
-            self.logger.error(f"Exception send message {e}")
+            self.logger.warning("Telegram message delivery failed (%s)", type(e).__name__)
             error_message = str(e).lower()
-            if "chat not found" in error_message:
+            if CHAT_NOT_FOUND_ERROR in error_message:
                 delete_info = Chat.objects.filter(chat_id=chat_id).delete()
                 self.logger.warning(f"Chat {chat_id} not found. Deleted {delete_info}")
                 raise e
@@ -804,7 +794,6 @@ class Bot:
     def incoming(self, raw_data):
         try:
             data = json.loads(raw_data)
-            self.logger.info(f"incoming = \n{json.dumps(data, indent=2)}")
 
             if "from" in data.get("message", {}):
                 self.message = data["message"]
@@ -867,21 +856,18 @@ class Bot:
                 self.coder.settings.setdefault("telegram", {})["unauthorized"] = False
                 self.coder.save(update_fields=["settings"])
             if self.current_chat:
-                History.objects.create(chat=self.current_chat, message=data).save()
-        except Exception as e:
-            self.logger.info(f"Exception incoming message:\n{format_exc()}\n{raw_data}")
-            self.logger.error(f"Exception incoming message: {e}")
+                History.objects.create(
+                    chat=self.current_chat,
+                    message={"update_id": data.get("update_id"), "message_id": self.message.get("message_id")},
+                )
+        except Exception as error:
+            self.logger.error(TELEGRAM_UPDATE_FAILURE_MESSAGE, type(error).__name__)
             with contextlib.suppress(Exception):
-                self._send_telegram_message(
-                    chat_id=self.ADMIN_CHAT_ID,
-                    text="What need from me?",
-                    reply_parameters=telegram.ReplyParameters(message_id=self.message["message_id"]),
-                )
-            if hasattr(self, "from_id"):
-                self._send_telegram_message(
-                    chat_id=self.from_id,
-                    text="Thanks, but I do not know what I should do about it.",
-                )
+                if hasattr(self, "from_id"):
+                    self._send_telegram_message(
+                        chat_id=self.from_id,
+                        text="Thanks, but I do not know what I should do about it.",
+                    )
 
     def get_commands(self):
         return "\n".join(
@@ -912,9 +898,12 @@ class Bot:
         return self._request("get_webhook_info")
 
     def webhook(self):
-        url = self.webhook_url
-        self.logger.info(f"webhook url = {url}")
-        return self._request("set_webhook", url=url)
+        return self._request(
+            "set_webhook",
+            url=self.webhook_url,
+            secret_token=settings.TELEGRAM_WEBHOOK_SECRET,
+            drop_pending_updates=False,
+        )
 
     def unwebhook(self):
         self.logger.info("unwebhook")

@@ -28,10 +28,12 @@ from clist.models import Contest
 from clist.templatetags.extras import media_size
 from notification.models import Task
 from tg.bot import Bot
+from tg.constants import CHAT_NOT_FOUND_ERROR
 from tg.models import Chat
 from utils.traceback_with_vars import colored_format_exc
 
 logger = getLogger("notification.sendout.tasks")
+TELEGRAM_CHAT_UNAVAILABLE_ERRORS = (CHAT_NOT_FOUND_ERROR, "bot was kicked from")
 
 
 class Command(BaseCommand):
@@ -101,14 +103,14 @@ class Command(BaseCommand):
                     response = response.to_dict()
                 except (Forbidden, BadRequest) as e:
                     error_message = str(e).lower()
-                    to_delete = any(msg in error_message for msg in ["chat not found", "bot was kicked from"])
-                    if to_delete and delete_notification(e):
+                    to_delete = any(msg in error_message for msg in TELEGRAM_CHAT_UNAVAILABLE_ERRORS)
+                    if to_delete and delete_notification(type(e).__name__):
                         return "removed"
                     raise e
                 except ChatMigrated as e:
                     new_chat_id = e.new_chat_id
                     notification = kwargs["notification"]
-                    notification.method = f"telegram:{new_chat_id}"
+                    notification.method = f"{method}:{new_chat_id}"
                     notification.save()
             elif coder.chat and coder.chat.chat_id:
                 try:
@@ -232,11 +234,13 @@ class Command(BaseCommand):
         deleted = 0
         for is_email_iteration in range(2):
             for task in tqdm.tqdm(qs, "sending"):
-                if task.notification is None:
+                notification = task.notification
+                if notification is None:
                     if task.id:
                         task.delete()
                     continue
-                is_email = task.notification.method == settings.NOTIFICATION_CONF.EMAIL
+                method = notification.method
+                is_email = method == settings.NOTIFICATION_CONF.EMAIL
                 if is_email_iteration != is_email:
                     continue
 
@@ -249,12 +253,8 @@ class Command(BaseCommand):
                     continue
 
                 try:
-                    notification = task.notification
-                    coder = notification.coder
-                    method = notification.method
-
                     status = self.send_message(
-                        coder,
+                        notification.coder,
                         method,
                         task.addition,
                         subject=task.subject,
@@ -268,9 +268,12 @@ class Command(BaseCommand):
                     task.is_sent = True
                     task.save()
                 except Exception as e:
-                    logger.debug(colored_format_exc())
-                    logger.warning(f"task = {task}")
-                    logger.error(f"Exception sendout task: {e}")
+                    if notification.method_type == settings.NOTIFICATION_CONF.TELEGRAM:
+                        logger.error("Telegram sendout failed for task %s (%s)", task.pk, type(e).__name__)
+                    else:
+                        logger.debug(colored_format_exc())
+                        logger.warning(f"task = {task}")
+                        logger.error(f"Exception sendout task: {e}")
                     task.is_sent = False
                     task.save()
                     if isinstance(e, (SMTPResponseException, SMTPDataError)):

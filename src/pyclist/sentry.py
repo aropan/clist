@@ -1,9 +1,39 @@
 import sys
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 from requests.exceptions import HTTPError as RequestsHTTPError
+from sentry_sdk.utils import iter_event_frames
+
+from utils.logger import credential_log_path
 
 PARSER_COMMANDS = ("parse_statistic", "parse_accounts_infos")
+
+
+def prepare_event(event, hint):
+    if request := event.get("request"):
+        url = urlsplit(request.get("url", ""))
+        if path := credential_log_path(url.path):
+            event["request"] = {
+                "method": request.get("method"),
+                "url": url._replace(path=path, query="", fragment="").geturl(),
+            }
+            for frame in iter_event_frames(event):
+                frame.pop("vars", None)
+            for error in event.get("exception", {}).get("values", []):
+                error.pop("value", None)
+            if "logentry" in event:
+                event["logentry"] = {"message": f"Request failed on {path}"}
+            if "transaction" in event:
+                event["transaction"] = path
+            event.pop("extra", None)
+            event.pop("breadcrumbs", None)
+        else:
+            headers = request.get("headers", {})
+            for header in list(headers):
+                if header.lower() == "referer":
+                    del headers[header]
+    return tag_parser_event(event, hint)
 
 
 def tag_parser_event(event, hint):

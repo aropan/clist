@@ -267,7 +267,8 @@ services:
   alloy:
     image: grafana/alloy:v1.20.0
     networks:
-      - clist_network
+      clist_network:
+        ipv4_address: 10.42.0.106
     command:
       - run
       - "--server.http.listen-addr=0.0.0.0:12345"

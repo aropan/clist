@@ -28,7 +28,9 @@ from sentry_sdk.integrations.logging import LoggingIntegration
 from stringcolor import cs
 
 from pyclist import conf
-from pyclist.sentry import tag_parser_event
+from pyclist.paths import LOGIN_PATH
+from pyclist.sentry import prepare_event
+from tg.constants import TELEGRAM_LOGGER_NAME
 
 # disable UnorderedObjectListWarning when using autocomplete_fields
 warnings.filterwarnings("ignore", category=UnorderedObjectListWarning)
@@ -359,7 +361,7 @@ for style in os.listdir(HIGHLIGHT_STYLES_FOLDER):
         HIGHLIGHT_STYLES.append(style[: -len(HIGHLIGHT_STYLE_SUFFIX)])
 HIGHLIGHT_STYLES.sort()
 
-LOGIN_URL = "/login/"
+LOGIN_URL = LOGIN_PATH
 
 APPEND_SLASH = True
 
@@ -376,6 +378,7 @@ LOGGING = {
     },
     "formatters": {
         "verbose": {
+            "class": "utils.logger.CredentialRequestFormatter",
             "format": "[%(asctime)s] %(levelname)s [%(name)s.%(funcName)s:%(lineno)d] %(message)s",
             "datefmt": "%Y-%m-%d %H:%M:%S",
         },
@@ -431,7 +434,7 @@ LOGGING = {
             "formatter": "verbose",
             "delay": True,
         },
-        "telegrambot": {
+        TELEGRAM_LOGGER_NAME: {
             "level": "DEBUG",
             "class": "logging.FileHandler",
             "filename": os.path.join(BASE_DIR, "logs", "telegram.log"),
@@ -447,6 +450,7 @@ LOGGING = {
             }
             for k in (
                 "django.security.DisallowedHost",
+                "django.server",
                 "parso.python.diff",
                 "PIL",
                 "googleapiclient.discovery",
@@ -460,9 +464,13 @@ LOGGING = {
             "level": "ERROR",
             "propagate": True,
         },
-        "telegrambot": {
-            "handlers": ["telegrambot"],
+        TELEGRAM_LOGGER_NAME: {
+            "handlers": [TELEGRAM_LOGGER_NAME],
             "level": "DEBUG",
+        },
+        # The client logs Bot API parameters and responses, including webhook credentials.
+        "telegram": {
+            "level": "CRITICAL",
         },
         "httpx": {
             "level": "WARNING",
@@ -489,6 +497,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
 
 
 TELEGRAM_TOKEN = env("TELEGRAM_TOKEN", default=conf.TELEGRAM_TOKEN)
+TELEGRAM_WEBHOOK_SECRET = env("TELEGRAM_WEBHOOK_SECRET", default="")
 TELEGRAM_NAME = env("TELEGRAM_NAME", default=conf.TELEGRAM_NAME)
 TELEGRAM_ADMIN_CHAT_ID = conf.TELEGRAM_ADMIN_CHAT_ID
 
@@ -1145,7 +1154,7 @@ FORM_LOGOUT_DELAY_IN_MINUTES = 10
 if not DEBUG:
     sentry_sdk.init(
         dsn=env("SENTRY_DSN"),
-        before_send=tag_parser_event,
+        before_send=prepare_event,
         integrations=[
             DjangoIntegration(),
             LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),

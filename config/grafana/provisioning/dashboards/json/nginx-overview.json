@@ -336,7 +336,7 @@
         "type": "loki",
         "uid": "P8E80F9AEF21F6940"
       },
-      "description": "Rate of Nginx error-log entries (upstream timeouts, refused connections). Rises before users see 5xx responses.",
+      "description": "Rate of Nginx diagnostic entries for the selected environment.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -395,7 +395,7 @@
         {
           "direction": "backward",
           "editorMode": "code",
-          "expr": "sum(\n  rate({service=\"nginx\", env=\"$env\", log_type=\"error\"}[$__interval])\n) * 60",
+          "expr": "sum(\n  rate({service=\"nginx\", env=\"$env\", log_type=\"error\", source=\"syslog\"}[$__interval])\n) * 60",
           "legendFormat": "Errors/minute",
           "queryType": "range",
           "refId": "A"
@@ -1970,7 +1970,7 @@
         "type": "loki",
         "uid": "P8E80F9AEF21F6940"
       },
-      "description": "Error-log entries grouped by message. Upstream timeouts and refused connections show up here before they become visible as 5xx responses. Not filtered by host: error-log lines do not always carry one.",
+      "description": "Most frequent Nginx diagnostic reasons in the selected environment.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2056,13 +2056,13 @@
         {
           "direction": "backward",
           "editorMode": "code",
-          "expr": "topk(\n  8,\n  sum by (message) (\n    rate({service=\"nginx\", env=\"$env\", log_type=\"error\"}[$__interval])\n  )\n) * 60",
-          "legendFormat": "{{message}}",
+          "expr": "topk(\n  8,\n  sum by (reason) (\n    rate({service=\"nginx\", env=\"$env\", log_type=\"error\", source=\"syslog\"}[$__interval])\n  )\n) * 60",
+          "legendFormat": "{{reason}}",
           "queryType": "range",
           "refId": "A"
         }
       ],
-      "title": "Nginx Error Log Rate",
+      "title": "Nginx Errors by Reason",
       "type": "timeseries"
     },
     {
@@ -2070,7 +2070,7 @@
         "type": "loki",
         "uid": "P8E80F9AEF21F6940"
       },
-      "description": "Recent HTTP 5xx access-log entries for the selected host.",
+      "description": "Recent HTTP 5xx requests with filtered query arguments and referrer origins. Use the connection number to find related Nginx errors.",
       "fieldConfig": {
         "defaults": {},
         "overrides": []
@@ -2109,7 +2109,7 @@
         "type": "loki",
         "uid": "P8E80F9AEF21F6940"
       },
-      "description": "Recent entries from the Nginx error log for the selected environment.",
+      "description": "Recent Nginx diagnostic entries for the selected environment and shared listener. The connection number can be matched to access logs.",
       "fieldConfig": {
         "defaults": {},
         "overrides": []
@@ -2135,7 +2135,7 @@
         {
           "direction": "backward",
           "editorMode": "code",
-          "expr": "{service=\"nginx\", env=\"$env\", log_type=\"error\"}",
+          "expr": "{service=\"nginx\", env=~\"$env|edge\", log_type=\"error\", source=\"syslog\"}",
           "queryType": "range",
           "refId": "A"
         }

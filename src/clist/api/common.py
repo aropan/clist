@@ -3,10 +3,10 @@ from typing import ClassVar
 from django.conf import settings
 from django.http import HttpResponse
 from tastypie import fields, http
-from tastypie.authentication import ApiKeyAuthentication, MultiAuthentication, SessionAuthentication
+from tastypie.authentication import MultiAuthentication, SessionAuthentication
 from tastypie.resources import NamespacedModelResource as ModelResource
 
-from clist.api.authentication import OAuth2ScopedAuthentication
+from clist.api.authentication import ApiKeyAuthentication, OAuth2ScopedAuthentication
 from clist.api.throttle import CustomCacheThrottle
 
 

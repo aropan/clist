@@ -1,12 +1,18 @@
+import json
+import logging
+from urllib.parse import quote, urlencode
+
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.http import HttpResponse
 from django.test import Client, RequestFactory, SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.log import log_response
 
 from events.models import Event, Participant
 from pyclist.middleware import LocalhostCookieMiddleware
+from pyclist.sentry import prepare_event
 from true_coders.models import Coder
 
 COOKIE_NAMES = (settings.SESSION_COOKIE_NAME, settings.CSRF_COOKIE_NAME, "_skip_promotion_id")
@@ -42,6 +48,82 @@ class LocalhostCookieMiddlewareTest(SimpleTestCase):
             cookie = response.cookies[cookie_name]
             assert cookie["domain"] == ".clist.by"
             assert cookie["secure"]
+
+
+class CredentialErrorEventTest(SimpleTestCase):
+    def test_redacts_credentials_from_request_errors(self):
+        key = "synthetic-credential"
+        incoming = reverse("telegram:incoming")
+        unsubscribe = reverse("coder:unsubscribe")
+        join_party = reverse("coder:party-action", args=(key, "join"))
+        leave_party = reverse("coder:party-action", args=(key, "leave"))
+        login = reverse("auth:login")
+        login_query = urlencode({"next": join_party})
+        for target, expected in (
+            (f"{incoming}{key}/", incoming),
+            (f"{unsubscribe}?pk=1&secret={key}", unsubscribe),
+            (join_party, "/party/[key]/join/"),
+            (leave_party.removesuffix("/"), "/party/[key]/leave/"),
+            (f"{login}?{login_query}", login),
+        ):
+            with self.subTest(target=target):
+                path, _, query = target.partition("?")
+                event = {
+                    "request": {
+                        "method": "GET",
+                        "url": f"https://clist.invalid{path}",
+                        "query_string": query,
+                    },
+                    "transaction": target,
+                    "logentry": {"message": "Internal Server Error: %s", "params": [target], "formatted": target},
+                    "extra": {"request": target},
+                    "breadcrumbs": {"values": [{"message": target}]},
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "ValueError",
+                                "value": target,
+                                "stacktrace": {"frames": [{"filename": "views.py", "vars": {"key": key}}]},
+                            },
+                        ],
+                    },
+                }
+
+                result = prepare_event(event, {})
+                assert key not in json.dumps(result)
+                assert result["request"] == {"method": "GET", "url": f"https://clist.invalid{expected}"}
+                assert result["exception"]["values"] == [
+                    {"type": "ValueError", "stacktrace": {"frames": [{"filename": "views.py"}]}},
+                ]
+
+    def test_django_request_log_redacts_party_key(self):
+        key = "synthetic-party-key"
+        request = RequestFactory().get(reverse("coder:party-action", args=(key, "join")))
+        response = HttpResponse(status=500)
+        with self.assertLogs("django.request", "ERROR") as logs:
+            try:
+                raise ValueError(request.path)
+            except ValueError as error:
+                log_response(
+                    "%s: %s", response.reason_phrase, request.path, response=response, request=request, exception=error
+                )
+
+        (record,) = logs.records
+        formatter = next(handler.formatter for handler in logging.getLogger().handlers if handler.name == "production")
+        output = formatter.format(record)
+        assert key not in output
+        assert "GET /party/[key]/join/ returned 500 (ValueError)" in output
+        assert "in test_django_request_log_redacts_party_key" in output
+
+    def test_django_request_log_escapes_control_characters(self):
+        request = RequestFactory().get(quote("/api/v4/coder/label\r\n\t\u0085\u2028/"))
+        response = HttpResponse(status=500)
+        with self.assertLogs("django.request", "ERROR") as logs:
+            log_response("%s: %s", response.reason_phrase, request.path, response=response, request=request)
+
+        (record,) = logs.records
+        formatter = next(handler.formatter for handler in logging.getLogger().handlers if handler.name == "production")
+        assert formatter.format(record).endswith(r"GET /api/v4/coder/label\r\n\t\x85\u2028/ returned 500")
 
 
 class ChartDeleteTest(TransactionTestCase):

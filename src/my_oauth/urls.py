@@ -1,11 +1,12 @@
 from django.urls import path, re_path
 
 from my_oauth import views
+from pyclist.paths import LOGIN_PATH
 
 app_name = "auth"
 
 urlpatterns = [
-    re_path(r"^login/$", views.login, name="login"),
+    path(LOGIN_PATH.lstrip("/"), views.login, name="login"),
     re_path(r"^signup/$", views.signup, name="signup"),
     re_path(r"^logout/$", views.logout, name="logout"),
     re_path(r"^auth/services/dumpdata/$", views.services_dumpdata, name="services_dumpdata"),

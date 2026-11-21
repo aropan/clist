@@ -109,11 +109,26 @@ container gets via a read-only bind mount (`./src/scripts` → `/usr/src/legacy/
 On failure they post the tail of the command log as the ping body, so the traceback is
 visible on the check page (capped by `PING_BODY_LIMIT`).
 
-The Django cron schedules `ensure_telegram_webhook`; see
-[`config/cron`](../config/cron) for the current schedule. The command is idempotent
-and restores the production webhook when it is missing or points at the URL derived
-from an old Telegram token. Run it manually after rotating the token when waiting
-for the next cron interval is undesirable.
+The Django cron runs `ensure_telegram_webhook` from [`config/cron`](../config/cron).
+It restores a missing or mismatched registration for `/telegram/incoming/`.
+
+Apply pending `tg` migrations from the new build (`./manage.py migrate tg`)
+before starting the new web workers. Set `TELEGRAM_WEBHOOK_SECRET` to an
+independent random URL-safe value. Once the workers have loaded it, run
+`docker compose exec prod ./manage.py ensure_telegram_webhook --force` and verify
+a bot command. Registration keeps pending updates. Old pairing links expire on
+upgrade and users can get a new link in settings.
+
+API clients should use `Authorization: Bearer <token>` or
+`Authorization: ApiKey <username>:<key>`. Requests that supply credentials only
+in the URL receive HTTP 401 on authenticated routes. Review the retention of
+previously collected logs and backups, and coordinate rotation for credentials
+that may have been recorded.
+
+Nginx access logs keep ordinary `args` and the `Referer` origin, with credential
+parameters and sensitive paths redacted. Start Alloy before reloading Nginx so
+the **Nginx Overview** dashboard receives error reasons and codes. Use
+`connection` to match an error to its access entry in Loki.
 
 Google Calendar event synchronization and the separate
 `ensure_google_calendars_public` job are also scheduled in

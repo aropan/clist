@@ -1,7 +1,8 @@
 from django.conf.urls import include
-from django.urls import re_path
+from django.urls import path, re_path
 
 from clist import views
+from pyclist.paths import API_ROUTE_PREFIX
 
 app_name = "clist"
 
@@ -16,5 +17,5 @@ urlpatterns = [
     re_path(r"^get/events/$", views.get_events),
     re_path(r"^problems/$", views.problems, name="problems"),
     re_path(r"^links/$", views.promo_links, name="links"),
-    re_path(r"^api/", include("clist.api.urls", namespace="api")),
+    path(API_ROUTE_PREFIX, include("clist.api.urls", namespace="api")),
 ]

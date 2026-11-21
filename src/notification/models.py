@@ -1,5 +1,5 @@
+import logging
 import re
-import traceback
 import uuid
 from datetime import timedelta
 from typing import ClassVar
@@ -25,6 +25,8 @@ from tg.models import Chat as CoderChat
 from true_coders.models import Coder, CoderList
 from utils.signals import update_n_field_on_change, update_n_field_on_delete
 from utils.strings import generate_secret, markdown_to_html, markdown_to_text
+
+logger = logging.getLogger(__name__)
 
 
 class TaskNotification(BaseModel):
@@ -287,13 +289,14 @@ def delete_task(sender, instance, using, **kwargs):
     ):
         from tg.bot import Bot
 
+        task_id = instance.pk
         response = instance.response
 
         def delete_message():
             try:
                 Bot().delete_message(response["chat"]["id"], response["message_id"])
-            except Exception:
-                traceback.print_exc()
+            except Exception as error:
+                logger.error("Telegram message removal failed for task %s (%s)", task_id, type(error).__name__)
 
         transaction.on_commit(delete_message, using=using)
 

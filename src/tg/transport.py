@@ -67,8 +67,8 @@ class TelegramTransport:
         if self._initialized:
             try:
                 loop.run_until_complete(self._client.shutdown())
-            except Exception:
-                self._logger.exception("Failed to shut down Telegram client")
+            except Exception as error:
+                self._logger.error("Telegram client shutdown failed (%s)", type(error).__name__)
         loop.close()
 
     def _ensure_started(self):

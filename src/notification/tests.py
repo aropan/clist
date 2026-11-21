@@ -1,5 +1,5 @@
 import re
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 from importlib import import_module
 from io import StringIO
@@ -16,7 +16,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils.timezone import now
 from filelock import FileLock, Timeout
-from telegram.error import BadRequest, ChatMigrated, Forbidden
+from telegram.error import BadRequest, ChatMigrated, Forbidden, InvalidToken, NetworkError
 
 from clist.models import Contest, Resource
 from clist.templatetags.extras import md_url
@@ -278,6 +278,24 @@ class TaskDeletionTest(TestCase):
             assert len(callbacks) == 1
             bot.return_value.delete_message.assert_called_once_with(12345, 67890)
 
+    def test_telegram_cleanup_failure_logs_safe_details(self):
+        task_id = self.task.pk
+        marker = "synthetic-bot-credential"
+        with (
+            patch("tg.bot.Bot") as bot,
+            redirect_stderr(StringIO()) as stderr,
+            self.assertLogs("notification.models", level="ERROR") as logs,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            bot.return_value.delete_message.side_effect = InvalidToken(f"Rejected credential {marker}")
+            self.task.delete()
+
+        bot.return_value.delete_message.assert_called_once_with(12345, 67890)
+        assert not Task.objects.filter(pk=task_id).exists()
+        output = "\n".join(logs.output)
+        assert marker not in output + stderr.getvalue()
+        assert f"task {task_id} (InvalidToken)" in output
+
     def test_rollback_does_not_delete_telegram_message(self):
         task_id = self.task.pk
         with (
@@ -310,6 +328,30 @@ class SendoutTasksCleanupTest(TestCase):
             call_command("sendout_tasks", "--dryrun")
 
         assert not Task._base_manager.filter(pk=task.pk).exists()
+
+
+class TelegramSendoutFailureTest(TestCase):
+    def test_failed_send_remains_pending_and_logs_safe_details(self):
+        coder = Coder.objects.create(username="telegram-subscriber")
+        subscription = Subscription.objects.create(coder=coder, method=f"{settings.NOTIFICATION_CONF.TELEGRAM}:100")
+        task = Task.objects.create(notification=subscription, message="Test message")
+        marker = "synthetic-bot-credential"
+        error = NetworkError(f"Connection failed at https://api.telegram.org/bot{marker}/sendMessage")
+
+        with (
+            TemporaryDirectory() as temp_dir,
+            patch.object(Command, "CONFIG_FILE", f"{temp_dir}/config.yaml"),
+            patch.object(Command.TELEGRAM_BOT, "send_message", side_effect=error) as send,
+            self.assertLogs("notification.sendout.tasks", level="DEBUG") as logs,
+        ):
+            call_command("sendout_tasks")
+
+        send.assert_called_once()
+        task.refresh_from_db()
+        assert not task.is_sent
+        output = "\n".join(logs.output)
+        assert marker not in output
+        assert f"task {task.pk} (NetworkError)" in output
 
 
 class TelegramSendoutTest(SimpleTestCase):

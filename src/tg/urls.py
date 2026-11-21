@@ -1,23 +1,13 @@
-import hashlib
-
-from django.conf import settings
-from django.urls import re_path
+from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
 
+from pyclist.paths import TELEGRAM_INCOMING_ROUTE
 from tg import views
 
 app_name = "telegram"
 
 urlpatterns = [
-    re_path(r"^me/$", views.me, name="me"),
-    re_path(r"^unlink/$", views.unlink, name="unlink"),
+    path("me/", views.me, name="me"),
+    path("unlink/", views.unlink, name="unlink"),
+    path(TELEGRAM_INCOMING_ROUTE, csrf_exempt(views.Incoming.as_view()), name="incoming"),
 ]
-
-if settings.TELEGRAM_TOKEN is not None:
-    urlpatterns += [
-        re_path(
-            r"^incoming/{}/$".format(hashlib.md5(settings.TELEGRAM_TOKEN.encode("utf8")).hexdigest()),
-            csrf_exempt(views.Incoming.as_view()),
-            name="incoming",
-        ),
-    ]

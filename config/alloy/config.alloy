@@ -11,6 +11,7 @@ loki.process "nginx_access" {
 			cf_ray                 = "cf_ray",
 			cf_verified_bot        = "cf_verified_bot",
 			cf_visitor             = "cf_visitor",
+			connection             = "connection",
 			fwd_for                = "http_x_forwarded_for",
 			host                   = "host",
 			ip                     = "remote_addr",
@@ -75,6 +76,7 @@ loki.process "nginx_access" {
 			cf_ray                 = null,
 			cf_verified_bot        = null,
 			cf_visitor             = null,
+			connection             = null,
 			fwd_for                = null,
 			ip                     = null,
 			limit_req_key          = null,
@@ -96,15 +98,15 @@ loki.process "nginx_access" {
 discovery.relabel "nginx_access" {
 	targets = [{
 		__address__ = "localhost",
-		__path__    = "/var/log/nginx/*clist-prod-access*.json",
+		__path__    = "/var/log/nginx/clist-prod-requests.json",
 		env         = "prod",
 	}, {
 		__address__ = "localhost",
-		__path__    = "/var/log/nginx/*clist-dev-access*.json",
+		__path__    = "/var/log/nginx/clist-dev-requests.json",
 		env         = "dev",
 	}, {
 		__address__ = "localhost",
-		__path__    = "/var/log/nginx/*clist-legacy-access*.json",
+		__path__    = "/var/log/nginx/clist-legacy-requests.json",
 		env         = "legacy",
 	}]
 
@@ -129,77 +131,47 @@ loki.source.file "nginx_access" {
 	legacy_positions_file = "/var/lib/alloy/data/positions.yaml"
 }
 
+loki.source.syslog "nginx_error" {
+	listener {
+		address       = "0.0.0.0:1514"
+		protocol      = "udp"
+		syslog_format = "rfc3164"
+		labels        = {service = "nginx", log_type = "error", source = "syslog"}
+	}
+	forward_to = [loki.process.nginx_error.receiver]
+}
+
 loki.process "nginx_error" {
 	forward_to = [loki.write.default.receiver]
 
+	// Keep known diagnostic phrases and numeric identifiers from the native message.
 	stage.regex {
-		expression = "(?P<ts>\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2}) \\[(?P<level>\\w+)] (?P<pid>\\d+#\\d+): \\*(?P<conn>\\d+) (?P<message>.*?), client: (?P<client>[0-9.]+)(, server: (?P<server>[^,]+))?(, request: \"(?P<request>[^\"]+)\")?(, upstream: \"(?P<upstream>[^\"]+)\")?(, host: \"(?P<host>[^\"]+)\")?"
+		expression = `^[0-9/]+ [0-9:]+ \[(?P<level>info|notice|warn|error|crit|alert|emerg)\] [0-9]+#[0-9]+: (?:\*(?P<connection>[0-9]+) )?(?P<detail>.*)`
 	}
-
-	stage.timestamp {
-		source            = "ts"
-		format            = "2006/01/02 15:04:05"
-		action_on_failure = "skip"
+	stage.regex {
+		source     = "detail"
+		expression = `^(?P<reason>connect\(\) failed|recv\(\) failed|send\(\) failed|upstream (?:timed out|prematurely closed connection|sent (?:too big header|invalid header|no valid HTTP/1\.0 header))|no live upstreams|SSL_do_handshake\(\) failed|client (?:intended to send too large body|sent duplicate host header|sent invalid header))(?: \((?P<errno>[0-9]+):)?`
 	}
-
+	stage.regex {
+		expression = `, client: [0-9a-fA-F.:]+, server: (?P<host>(?:(?:dev|legacy|grafana|healthchecks|bugsink|netdata|pgadmin)\.)?clist\.by)(?:,|$)`
+	}
+	stage.template {
+		source   = "env"
+		template = `{{ default "edge" (get (dict "clist.by" "prod" "dev.clist.by" "dev" "legacy.clist.by" "legacy") (default "" .host)) }}`
+	}
+	stage.template {
+		source   = "reason"
+		template = `{{ default "Other Nginx error" .Value }}`
+	}
 	stage.labels {
-		values = {
-			host  = null,
-			level = null,
-		}
+		values = {env = null, host = null, level = null}
 	}
-
 	stage.structured_metadata {
-		values = {
-			client   = null,
-			conn     = null,
-			message  = null,
-			pid      = null,
-			request  = null,
-			server   = null,
-			upstream = null,
-		}
+		values = {connection = null, errno = null, reason = null}
 	}
-
 	stage.output {
-		source = "message"
+		source = "reason"
 	}
-}
-
-discovery.relabel "nginx_error" {
-	targets = [{
-		__address__ = "localhost",
-		__path__    = "/var/log/nginx/*clist-prod-error*.log",
-		env         = "prod",
-	}, {
-		__address__ = "localhost",
-		__path__    = "/var/log/nginx/*clist-dev-error*.log",
-		env         = "dev",
-	}, {
-		__address__ = "localhost",
-		__path__    = "/var/log/nginx/*clist-legacy-error*.log",
-		env         = "legacy",
-	}]
-
-	rule {
-		target_label = "service"
-		replacement  = "nginx"
-	}
-
-	rule {
-		target_label = "log_type"
-		replacement  = "error"
-	}
-}
-
-loki.source.file "nginx_error" {
-	targets    = discovery.relabel.nginx_error.output
-	forward_to = [loki.process.nginx_error.receiver]
-
-	file_match {
-		enabled = true
-	}
-	legacy_positions_file = "/var/lib/alloy/data/positions.yaml"
 }
 
 loki.write "default" {

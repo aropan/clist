@@ -8,6 +8,7 @@ from django.templatetags.static import static
 from django.urls import path, re_path
 from django.views.generic import RedirectView, TemplateView
 
+from pyclist.paths import TELEGRAM_ROUTE_PREFIX
 from pyclist.sitemaps import sitemaps
 from pyclist.views import change_debug_toolbar, change_environment, charts
 
@@ -26,7 +27,7 @@ urlpatterns = [
     re_path(r"charts/", charts, name="charts"),
     re_path(r"change-environment/", change_environment, name="change_environment"),
     re_path(r"change-debug-toolbar/", change_debug_toolbar, name="change_debug_toolbar"),
-    re_path(r"^telegram/", include("tg.urls")),
+    path(TELEGRAM_ROUTE_PREFIX, include("tg.urls")),
     re_path(r"^admin/doc/", include("django.contrib.admindocs.urls")),
     re_path(r"^admin/", admin.site.urls),
     re_path(r"^robots\.txt$", TemplateView.as_view(template_name="robots.txt", content_type="text/plain")),

@@ -1,7 +1,11 @@
+import base64
+import hashlib
+
 from django.contrib.contenttypes.fields import GenericRelation
-from django.db import models
+from django.db import connection, models, transaction
 from django.db.models.signals import m2m_changed
 from django.dispatch import receiver
+from django.utils.timezone import now
 
 from pyclist.models import BaseModel
 from ranking.models import Account
@@ -16,6 +20,7 @@ class Chat(BaseModel):
     title = models.CharField(max_length=100, blank=True, null=True)  # ruff: ignore[django-nullable-model-string-field]
     name = models.TextField(blank=True, null=True)  # ruff: ignore[django-nullable-model-string-field]
     secret_key = models.CharField(max_length=20, blank=True, null=True)  # ruff: ignore[django-nullable-model-string-field]
+    secret_key_expires_at = models.DateTimeField(blank=True, null=True)
     last_command = models.JSONField(default=dict, blank=True)
     is_group = models.BooleanField(default=False)
     coders = models.ManyToManyField(Coder, blank=True, related_name="chats")
@@ -46,6 +51,34 @@ class Chat(BaseModel):
         if self.thread_id:
             ret += f":{self.thread_id}"
         return ret
+
+    @staticmethod
+    def link_key_digest(key):
+        # A 120-bit fingerprint fits in the existing 20-character column.
+        return base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()[:15]).decode()
+
+    @classmethod
+    @transaction.atomic
+    def claim_link(cls, key, chat_id):
+        # Serialize claims for a Telegram chat even before a binding exists for it.
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"telegram:{chat_id}"])
+        if cls.objects.filter(chat_id=chat_id).exists():
+            return None
+
+        chat = (
+            cls.objects
+            .select_for_update()
+            .filter(secret_key=cls.link_key_digest(key), chat_id__isnull=True, is_group=False)
+            .first()
+        )
+        if not chat or not chat.secret_key_expires_at or chat.secret_key_expires_at <= now():
+            return None
+
+        chat.chat_id = chat_id
+        chat.secret_key = chat.secret_key_expires_at = None
+        chat.save(update_fields=["chat_id", "secret_key", "secret_key_expires_at"])
+        return chat
 
     class Meta:
         # Django Meta consumes this value directly; an annotation adds an invalid Meta attribute.

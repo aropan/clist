@@ -194,6 +194,15 @@ class OAuthProviderCompatibilityTest(TestCase):
             response = self.client.get(url, HTTP_AUTHORIZATION=f"ApiKey {user.username}:{key.key}")
             assert response.status_code == 200
             assert response.json()["email"] == user.email
+
+            for query, secret in (
+                ({"oauth_consumer_key": token.token}, token.token),
+                ({"username": user.username, "api_key": key.key}, key.key),
+            ):
+                response = self.client.get(url, query)
+                assert response.status_code == 401
+                assert secret.encode() not in response.content
+
             self.client.force_login(user)
             response = self.client.get(url)
             assert response.status_code == 200

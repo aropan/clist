@@ -26,7 +26,6 @@
         $(function () {
             window.swaggerUi = new SwaggerUi({
                 url:"{{ discovery_url }}",
-                apiKey:"special-key",
                 dom_id:"swagger-ui-container",
                 supportHeaderParams: false,
                 supportedSubmitMethods: ['get'],
@@ -55,9 +54,9 @@
     <div class="text">
         {% if not user.is_authenticated %}<a href="{% url 'auth:login' %}" class="pull-right" id="show-api-key">Log in for API key access</a>{% endif %}
         <ul>
-            <li>Accessing the API requires an API key, available to authenticated users <a href="{% url 'auth:login' %}" id="show-api-key">here</a>.</li>
-            <li>Non-key access is also available through website sessions.</li>
-            <li><a href="{% url 'oauth2_provider:list' %}">OAuth</a> allows for the use of user-specific filters and manages API request limits among multiple users.</li>
+            <li>Send <code>Authorization: ApiKey username:api_key</code> with the API key available <a href="{% url 'auth:login' %}" id="show-api-key">here</a>.</li>
+            <li>Send <code>Authorization: Bearer access_token</code> for <a href="{% url 'oauth2_provider:list' %}">OAuth</a> access and user-specific filters.</li>
+            <li>Signed-in browsers can use their website session.</li>
         </ul>
     </div>
 </div>
@@ -102,17 +101,16 @@
                 type: 'POST',
                 url: '{% url "coder:api-key" %}',
                 success: function (api_key) {
-                    $this.html(api_key)
+                    $this.text(api_key)
                     $this.removeAttr('href').unbind('click')
                     $this.popover({
                         placement: 'bottom',
                         container: 'body',
-                        html: true,
                         delay: {
                             'show': 300,
                             'hide': 100,
                         },
-content: '<div class="info"><div class="title">Request header</div><div class="text">Authorization: ApiKey {{user.username}}:' + api_key + '</div></div><div class="or text-center">or</div><div class="info"><div class="title">Param query</div><div class="text">/?username={{user.username}}&api_key=' + api_key + '</div></div>',
+                        content: 'Authorization: ApiKey {{ user.username|escapejs }}:' + api_key,
                         title: 'How to use?',
                     }).popover('show')
                     $this.append('&nbsp;<a id="remove-api-key" class="btn btn-xs btn-danger"><i class="far fa-trash-alt"></i></a>')
