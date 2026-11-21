@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 
-import conf
+import argparse
+import grp
 
-if __package__:
-    from .auth import CODE_FILE, consume_authorization_code, create_flow, save_credentials
-else:
-    from auth import CODE_FILE, consume_authorization_code, create_flow, save_credentials
+from auth import enroll
 
 
 def main():
-    flow = create_flow(conf.client_id, conf.client_secret)
-    auth_uri, _ = flow.authorization_url(access_type="offline", prompt="consent")
+    parser = argparse.ArgumentParser(description="Enroll Google Calendar from the legacy container.")
+    parser.add_argument("--restart", action="store_true", help="Replace the pending consent attempt.")
+    args = parser.parse_args()
+    import conf
 
-    code = consume_authorization_code(CODE_FILE)
-
-    if code:
-        flow.fetch_token(code=code)
-        save_credentials(flow.credentials)
-    else:
+    try:
+        group = grp.getgrnam("www-data").gr_gid
+        auth_uri = enroll(conf.client_id, conf.client_secret, group=group, restart=args.restart)
+    except RuntimeError as exc:
+        parser.exit(1, f"{exc}\n")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+    ):
+        parser.exit(1, "Google Calendar enrollment storage is unavailable or invalid. Check it and retry.\n")
+    if auth_uri:
         print(auth_uri)
 
 

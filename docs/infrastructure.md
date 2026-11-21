@@ -122,6 +122,11 @@ calendars referenced by `Resource.uid` publicly readable without spending ACL qu
 on every synchronization pass. New resource calendars are made public immediately.
 Use `--dryrun` to audit access without changing Google ACLs.
 
+To enroll Google Calendar, run `docker compose exec legacy python api/google_calendar/create-token.py`.
+Open the consent URL and run the same command again once the callback confirms receipt.
+The URL is valid for 15 minutes. Use `--restart` to replace a pending attempt.
+The next CLI run replaces an expired attempt and removes abandoned temporary files.
+
 Resource Activity is recalculated daily at 03:30 UTC by
 `update_resource_activity` through [`config/cron`](../config/cron) and
 `src/run-manage.bash`. It reads recent contests and linked active CLIST coders,
