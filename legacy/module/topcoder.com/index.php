@@ -69,7 +69,7 @@ $proxy_file = dirname(__FILE__) . '/../../logs/topcoder.proxy';
 $proxy = file_exists($proxy_file) ? json_decode(file_get_contents($proxy_file)) : false;
 if ($proxy) {
     echo ' (proxy)';
-    curl_setopt($CID, CURLOPT_PROXY, $proxy->addr . ':' . $proxy->port);
+    set_schedule_proxy($proxy->addr . ':' . $proxy->port);
 }
 
 $debug_ = $RID == -1 || DEBUG;
@@ -435,5 +435,5 @@ if ($RID === -1) {
 }
 
 if ($proxy) {
-    curl_setopt($CID, CURLOPT_PROXY, null);
+    set_schedule_proxy(null);
 }

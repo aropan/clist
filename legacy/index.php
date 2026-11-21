@@ -19,8 +19,28 @@ function resolveDocumentRoot()
     return realpath($adjusted_path);
 }
 
+function contest_link($url): ?string
+{
+    if (!is_string($url) || str_contains($url, '\\') || preg_match('/[\x00-\x20\x7f]/', $url)) {
+        return null;
+    }
+    $parts = parse_url($url);
+    return !empty($parts['host']) && in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true) ? $url : null;
+}
+
 if (!isset($_SERVER['DOCUMENT_ROOT'])) {
     $_SERVER['DOCUMENT_ROOT'] = resolveDocumentRoot();
+}
+
+$preferences = ['timezone', 'durationlimit', 'view', 'mode', 'tabs'];
+foreach ($preferences as $key) {
+    if ((isset($_GET[$key]) && !is_string($_GET[$key])) || (isset($_POST[$key]) && !is_string($_POST[$key]))) {
+        http_response_code(400);
+        exit('Invalid preference');
+    }
+    if (isset($_COOKIE[$key]) && !is_string($_COOKIE[$key])) {
+        unset($_COOKIE[$key]);
+    }
 }
 
 require_once 'config.php';
@@ -76,7 +96,7 @@ foreach ($_POST as $key => $value) {
     $_GET[$key] = $value;
 }
 
-foreach (['timezone', 'durationlimit', 'view', 'mode', 'tabs'] as $key) {
+foreach ($preferences as $key) {
     if (isset($_GET[$key])) {
         setcookie($key, $_GET[$key], time() + 365 * 24 * 60 * 60, '/');
     } elseif (isset($_COOKIE[$key])) {
@@ -345,7 +365,12 @@ switch ($view) {
             $resource = $contest['host'];
             $resource = "<a itemprop='location' href='" . htmlspecialchars("http://$resource") . "'" . ($tabs == 'new' ? " target='_blank'" : '') . ">$resource</a>";
 
-            $title = "<a itemprop='url' href='" . htmlspecialchars($contest['url']) . "'" . ($tabs == 'new' ? " target='_blank'" : '') . "><span itemprop='summary'>" . htmlspecialchars($contest['title']) . "</span></a><a href='#' class='alarm'></a>";
+            $url = contest_link($contest['url'] ?? null);
+            $title = "<span itemprop='summary'>" . htmlspecialchars($contest['title']) . '</span>';
+            if ($url !== null) {
+                $title = "<a itemprop='url' href='" . htmlspecialchars($url) . "'" . ($tabs == 'new' ? " target='_blank'" : '') . ">$title</a>";
+            }
+            $title .= "<a href='#' class='alarm'></a>";
             $title .= "<div class='resource'>$resource</div>";
 
             if ($contest['end_time'] < date('Y-m-d H:i:s', time())) {
@@ -384,8 +409,8 @@ switch ($view) {
             $data_contest['date']['end'] = ['time' => date('d.m.y H:i', $end_time), 'url' => $url_end_time];
             $data_contest['date']['timeLeft'] = $time_left;
             $data_contest['title'] = $contest['title'];
-            $data_contest['url'] = $contest['url'];
-            $data_contest['standings_url'] = $contest['n_statistics'] ? 'https://clist.by/standings/' . $contest['id'] . '/' : $contest['standings_url'];
+            $data_contest['url'] = $url;
+            $data_contest['standings_url'] = $contest['n_statistics'] ? 'https://clist.by/standings/' . $contest['id'] . '/' : contest_link($contest['standings_url'] ?? null);
             $data_contest['resource'] = $contest['host'];
             $data_contest['status'] = $state;
             $data_contest['guid'] = md5($contest['key']);

@@ -6,12 +6,15 @@ $proxy_file = dirname(__FILE__) . '/../../logs/hackerearth.proxy';
 $proxy = file_exists($proxy_file) ? json_decode(file_get_contents($proxy_file)) : false;
 if ($proxy) {
     echo ' (proxy)';
-    curl_setopt($CID, CURLOPT_PROXY, $proxy->addr . ':' . $proxy->port);
+    set_schedule_proxy($proxy->addr . ':' . $proxy->port);
 }
 
 $data = curlexec($URL, null, ['json_output' => 1]);
 if (!isset($data['response'])) {
     echo 'No response, data = ' . debug_content($data);
+    if ($proxy) {
+        set_schedule_proxy(null);
+    }
     return;
 }
 $data = $data['response'];
@@ -113,5 +116,5 @@ if ($RID === -1) {
 }
 
 if ($proxy) {
-    curl_setopt($CID, CURLOPT_PROXY, null);
+    set_schedule_proxy(null);
 }

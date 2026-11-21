@@ -11,8 +11,10 @@
     <atom:link href="https://{$smarty.server.HTTP_HOST}{$smarty.server.REQUEST_URI|escape}" rel="self" type="application/rss+xml" />
 {foreach from=$data.contests item=contest}
     <item>
-      <title>{$contest.title}</title>
+      <title>{$contest.title|escape}</title>
+      {if $contest.url}
       <link>{$contest.url|escape}</link>
+      {/if}
       <description><![CDATA[
         {if $contest.standings_url}
         <a href="{$contest.standings_url|escape}">Standings</a><br>

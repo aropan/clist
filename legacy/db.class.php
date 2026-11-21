@@ -2,7 +2,6 @@
 
 require_once 'helper.php';
 
-$is_debug = true;
 class db
 {
     private string $host;
@@ -15,21 +14,34 @@ class db
 
     public function __construct()
     {
-        $db_conf = parse_ini_file('/run/secrets/db_conf');
+        $db_conf = @parse_ini_file('/run/secrets/db_conf');
+        if ($db_conf === false) {
+            $this->fail('Legacy database configuration is unavailable');
+        }
         $this->host = getenv('POSTGRES_HOST') ?: $db_conf['POSTGRES_HOST'];
         $this->dbname = $db_conf['POSTGRES_DB'];
         $this->port = $db_conf['POSTGRES_PORT'];
         $this->username = $db_conf['POSTGRES_USER'];
         $this->password = $db_conf['POSTGRES_PASSWORD'];
 
-        $this->link = pg_connect(
+        $this->link = @pg_connect(
             "host={$this->host} port={$this->port} user={$this->username} password={$this->password} dbname={$this->dbname} options='--client_encoding=UTF8'",
         );
 
-        $this->link || die('Connection error');
-
-        pg_client_encoding($this->link) == 'UTF8' || die('Encoding is not UTF8');
+        if (!$this->link || pg_client_encoding($this->link) !== 'UTF8') {
+            $this->fail('Could not connect to the legacy database with UTF-8');
+        }
         $this->query("SET TIME ZONE 'UTC';");
+    }
+
+    private function fail(string $message): never
+    {
+        error_log($message);
+        if (PHP_SAPI !== 'cli') {
+            http_response_code(500);
+            exit('Database error');
+        }
+        exit(1);
     }
 
     /**
@@ -40,16 +52,11 @@ class db
      */
     public function query($sql, $ignore_error = false, ?array $params = null): mixed
     {
-        global $is_debug;
-        $this->result = $params === null ? pg_query($this->link, $sql) : pg_query_params($this->link, $sql, $params);
-        if (!$this->result && $is_debug && !$ignore_error) {
-            print "
-                    <span style=\"color:#555555;font-size:12pt;font-family:'Arial';font-weight:bold;\">SQL query error:<br>&nbsp;&nbsp;&nbsp;Query: </span>
-                    <span style=\"color:#000000;font-size:12pt;font-family:'Arial';\">" .
-                $sql .
-                '<br></span>
-                ';
-            exit(1);
+        $this->result = $params === null ? @pg_query($this->link, $sql) : @pg_query_params($this->link, $sql, $params);
+        if (!$this->result && !$ignore_error) {
+            $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 2);
+            $caller = end($trace);
+            $this->fail('Legacy database query failed at ' . basename($caller['file']) . ":{$caller['line']}");
         }
         return $this->result;
     }

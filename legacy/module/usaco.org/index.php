@@ -2,9 +2,12 @@
 
 require_once dirname(__FILE__) . '/../../config.php';
 
-$url = 'http://usaco.org/index.php?page=contests';
-$curl_params = ['with_curl' => true, 'curl_args_file' => '/sharedfiles/resource/usaco/curl.args'];
+$url = 'https://usaco.org/?page=training';
+$curl_params = ['with_curl' => true, 'https_only' => true, 'curl_args_file' => '/sharedfiles/resource/usaco/curl.args'];
 $page = curlexec($url, null, $curl_params);
+if ($page === false || response_code() !== 200) {
+    return;
+}
 
 $results = [];
 preg_match_all('#<a[^>]*href="(?<url>[^"]*result[^"]*)"[^>]*>[^<]*(?<name>[0-9]{4}[^<]*Results)</a>#', $page, $matches, PREG_SET_ORDER);
@@ -18,9 +21,10 @@ foreach ($matches as $match) {
     $results[strtolower($k)] = url_merge($url, $match['url']);
 }
 
-$page = curlexec($URL, null, $curl_params);
+$schedule_url = preg_replace('#^https?://(?:www\.)?usaco\.org(?=[/?]|$)#i', 'https://usaco.org', $URL);
+$page = curlexec($schedule_url, null, $curl_params);
 
-if (!preg_match('#>\s*(\d{4})-(\d{4})[^<]*Schedule#', $page, $match)) {
+if ($page === false || response_code() !== 200 || !preg_match('#>\s*(\d{4})-(\d{4})[^<]*Schedule#', $page, $match)) {
     return;
 }
 list(, $start_year, $end_year) = $match;
@@ -52,7 +56,7 @@ foreach ($matches as $match) {
         'duration_in_secs' => 4 * 60 * 60,
         'title' => $title,
         'host' => $HOST,
-        'url' => $URL,
+        'url' => $schedule_url,
         'timezone' => $TIMEZONE,
         'key' => $key,
         'rid' => $RID,

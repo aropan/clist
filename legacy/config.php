@@ -1,12 +1,11 @@
 <?php
 
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-ini_set('error_reporting', E_ALL);
-//    ini_set("max_execution_time", 0);
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+error_reporting(E_ALL);
 
-define('ISCLI', isset($_SERVER['argv']));
-define('DEBUG', isset($_GET['debug']) && isset($_SERVER['argv']));
+define('ISCLI', PHP_SAPI === 'cli');
+define('DEBUG', ISCLI && isset($_GET['debug']));
 define('CACHE', DEBUG);
 define('CACHEDIR', dirname(__FILE__) . '/cache');
 define('CURLEXEC_CACHE_MODE', getenv('CURLEXEC_CACHE_MODE') ?: '');  // "" | "record" | "replay"

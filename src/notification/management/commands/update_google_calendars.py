@@ -1,7 +1,10 @@
 from datetime import datetime, timedelta
 
+from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand
+from django.core.validators import URLValidator
 from django.utils import timezone
+from django.utils.html import escape
 from pytz import UTC
 from traceback_with_variables import prints_exc
 
@@ -9,6 +12,8 @@ from clist.models import Contest, Resource
 from legacy.api.google_calendar.acl import ensure_calendar_public
 from legacy.api.google_calendar.common import service
 from utils.attrdict import AttrDict
+
+validate_contest_url = URLValidator(schemes=["http", "https"])
 
 
 def get_all_calendars():
@@ -28,7 +33,7 @@ def get_all_events(**kwargs):
     page_token = None
     while True:
         events = service.events().list(pageToken=page_token, **kwargs).execute()
-        ret += events["items"]
+        ret += events.get("items", [])
         page_token = events.get("nextPageToken")
         if not page_token:
             break
@@ -54,14 +59,22 @@ def create_resource_calendar(resource, calendarId=None):
         ensure_calendar_public(service, resource.uid)
 
 
+def contest_event_link(url):
+    if not url or "\\" in url:
+        return ""
+    try:
+        validate_contest_url(url)
+    except ValidationError:
+        return ""
+    return f"Link: {escape(url)}\n"
+
+
 def create_contest_event(calendarId, contest, eventId=None):
     body = {
         "summary": contest.title,
         "start": {"dateTime": contest.start_time.isoformat()},
         "end": {"dateTime": contest.end_time.isoformat()},
-        "description": "Link: {}\nUpdated: {}\n".format(
-            contest.url, contest.modified.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        ),
+        "description": f"{contest_event_link(contest.url)}Updated: {contest.modified:%Y-%m-%dT%H:%M:%S.%fZ}\n",
         "visibility": "public",
         "status": "confirmed",
         "transparency": "transparent",
@@ -90,12 +103,46 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("-r", "--resources", metavar="HOST", nargs="*", help="host name for update")
         parser.add_argument("-d", "--days", type=int, default=8, help="number of days to update")
+        parser.add_argument(
+            "--clean-old-links",
+            action="store_true",
+            help="remove unsupported links from previously published contest descriptions",
+        )
+
+    def clean_old_links(self, resources):
+        for resource in resources:
+            if not resource.uid:
+                continue
+            events = get_all_events(calendarId=resource.uid, fields="nextPageToken,items(id,etag,description)")
+            cleaned = 0
+            for event in events:
+                description = event.get("description") or ""
+                link, separator, updated = description.rpartition("\nUpdated: ")
+                if not separator or not link.startswith("Link: ") or contest_event_link(link.removeprefix("Link: ")):
+                    continue
+                try:
+                    get_time_with_tz(updated.removesuffix("\n"))
+                except ValueError:
+                    continue
+                request = service.events().patch(
+                    calendarId=resource.uid,
+                    eventId=event["id"],
+                    body={"description": f"Updated: {updated}"},
+                    sendUpdates="none",
+                )
+                request.headers["If-Match"] = event["etag"]
+                request.execute()
+                cleaned += 1
+            self.stdout.write(f"Cleaned {cleaned} event description(s) for {resource.host}")
 
     @prints_exc
     def handle(self, *args, **options):
         args = AttrDict(options)
 
         resources = Resource.get(args.resources) if args.resources else Resource.objects.all()
+        if options.get("clean_old_links"):
+            self.clean_old_links(resources)
+            return
 
         now = timezone.now()
         print(now)
@@ -138,11 +185,14 @@ class Command(BaseCommand):
                 if not c.uid or c.uid not in events:
                     create_contest_event(r.uid, c)
                     print(f"+   {c}")
-                elif get_time_with_tz(events[c.uid]["updated"]) < c.modified - timedelta(minutes=1):
-                    entry = create_contest_event(r.uid, c, c.uid)
-                    updated = get_time_with_tz(entry["updated"])
-                    if c.modified - updated > timedelta(minutes=1):
-                        print(f"!   {c}")
+                else:
+                    entry = events[c.uid]
+                    stale_link = (entry.get("description") or "").startswith("Link: ") and not contest_event_link(c.url)
+                    if stale_link or get_time_with_tz(entry["updated"]) < c.modified - timedelta(minutes=1):
+                        entry = create_contest_event(r.uid, c, c.uid)
+                        updated = get_time_with_tz(entry["updated"])
+                        if c.modified - updated > timedelta(minutes=1):
+                            print(f"!   {c}")
 
             for e in list(events.values()):
                 if not Contest.visible.filter(resource=r, uid=e["id"]):

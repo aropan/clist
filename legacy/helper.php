@@ -118,21 +118,145 @@ if (ISCLI) {
     filter_cookies($cookiefile);
 }
 
-$CID = curl_init();
 $USER_AGENT = 'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:43.0) Gecko/20100101 Firefox/43.0';
-curl_setopt($CID, CURLOPT_RETURNTRANSFER, true);
-curl_setopt($CID, CURLOPT_FOLLOWLOCATION, true);
-curl_setopt($CID, CURLOPT_AUTOREFERER, true);
-curl_setopt($CID, CURLOPT_TIMEOUT, 15);
-curl_setopt($CID, CURLOPT_USERAGENT, $USER_AGENT);
+
+function schedule_curl_handle(): CurlHandle
+{
+    global $USER_AGENT;
+    global $SCHEDULE_PROXY;
+    $handle = curl_init();
+    curl_setopt_array($handle, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_PROTOCOLS_STR => 'http,https',
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_TIMEOUT => 15,
+        CURLOPT_USERAGENT => $USER_AGENT,
+        CURLOPT_ENCODING => 'gzip',
+    ]);
+    if (isset($SCHEDULE_PROXY)) {
+        curl_setopt($handle, CURLOPT_PROXY, $SCHEDULE_PROXY);
+    }
+    return $handle;
+}
+
+$CID = schedule_curl_handle();
 curl_setopt($CID, CURLOPT_COOKIEJAR, $cookiefile);
 curl_setopt($CID, CURLOPT_COOKIEFILE, $cookiefile);
-curl_setopt($CID, CURLOPT_SSL_VERIFYPEER, false);
-curl_setopt($CID, CURLOPT_ENCODING, 'gzip');
-curl_setopt($CID, CURLINFO_HEADER_OUT, true);
-curl_setopt($CID, CURLOPT_VERBOSE, true);
+
+function set_schedule_proxy(?string $proxy): void
+{
+    global $CID;
+    global $SCHEDULE_PROXY;
+    $SCHEDULE_PROXY = $proxy ?? '';
+    curl_setopt($CID, CURLOPT_PROXY, $SCHEDULE_PROXY);
+}
 
 $COOKIE = [];
+
+const SCHEDULE_REDIRECT_CODES = [301, 302, 303, 307, 308];
+
+function schedule_http_origin($url): ?array
+{
+    $parts = parse_url($url);
+    $scheme = strtolower($parts['scheme'] ?? '');
+    if (!in_array($scheme, ['http', 'https'], true) || empty($parts['host'])) {
+        return null;
+    }
+    return [$scheme, strtolower($parts['host']), $parts['port'] ?? ($scheme === 'https' ? 443 : 80)];
+}
+
+function schedule_curl_cli($url, $postfields, $headers, $params): array
+{
+    $command = 'curl -q -s --globoff';
+    $command .= isset($params['no_header']) ? '' : ' -i';
+    if (isset($params['no_body'])) {
+        $command .= ' --head';
+    }
+    foreach ($headers as $header) {
+        $command .= ' -H ' . escapeshellarg($header);
+    }
+    if ($postfields !== null) {
+        $command .= ' --data ' . escapeshellarg(is_array($postfields) ? http_build_query($postfields) : $postfields);
+    }
+    if (isset($params['cookie_file'])) {
+        $cookie_path = escapeshellarg($params['cookie_file']);
+        $command .= " -b $cookie_path -c $cookie_path";
+    }
+    if (isset($params['curl_args_file']) && is_file($params['curl_args_file'])) {
+        $command .= ' ' . trim(file_get_contents($params['curl_args_file']));
+    }
+    $command .= ' --no-location --no-insecure --proto =http,https --url ' . escapeshellarg($url);
+    $command .= ' --write-out ' . escapeshellarg("\n%{exitcode} %{http_code} %{redirect_url}");
+    $output = shell_exec($command) ?? '';
+    $offset = strrpos($output, "\n");
+    if ($offset === false || !preg_match('/^(\d+) (\d{3}) (.*)$/D', substr($output, $offset + 1), $meta)) {
+        logmsg('Could not read the cURL CLI transfer status');
+        return [false, 0, ''];
+    }
+    [, $error, $status, $redirect] = $meta;
+    if ((int) $error !== 0) {
+        logmsg("cURL CLI transfer failed with exit code $error");
+        return [false, (int) $status, ''];
+    }
+    return [substr($output, 0, $offset), (int) $status, $redirect];
+}
+
+function schedule_http_fetch($url, $postfields, $params): array
+{
+    global $CID;
+    $initial_origin = schedule_http_origin($url);
+    $pinned = isset($params['credential_origin']);
+    $credential_origin = $pinned ? schedule_http_origin($params['credential_origin']) : null;
+    $https_only = $pinned || !empty($params['https_only']);
+    $target = $url;
+    for ($hop = 0; $hop <= 30; $hop++) {
+        $origin = schedule_http_origin($target);
+        $same_origin = $origin === $initial_origin;
+        if (!$origin || ($https_only && $origin[0] !== 'https') || ($pinned && $origin !== $credential_origin)
+            || (!$same_origin && $postfields !== null)) {
+            logmsg('Schedule request or redirect origin rejected');
+            return [false, 0, $url];
+        }
+        $https_only = $origin[0] === 'https';
+        $headers = ['Accept-Language: en;q=0.8, ru;q=0.2'];
+        if ($same_origin) {
+            $headers = array_merge($headers, $params['http_header'] ?? []);
+        }
+        if (!empty($params['with_curl'])) {
+            $cli_params = $same_origin ? $params : array_intersect_key($params, ['no_body' => true, 'no_header' => true]);
+            [$page, $status, $redirect] = schedule_curl_cli($target, $postfields, $headers, $cli_params);
+        } else {
+            // The shared handle carries the cookie jar. Use a fresh handle when leaving the origin.
+            $handle = $same_origin ? $CID : schedule_curl_handle();
+            curl_setopt_array($handle, [
+                CURLOPT_URL => $target,
+                CURLOPT_HTTPHEADER => $headers,
+                CURLOPT_HEADER => !isset($params['no_header']),
+                CURLOPT_POST => $postfields !== null,
+                CURLOPT_NOBODY => isset($params['no_body']),
+            ]);
+            if ($postfields !== null) {
+                curl_setopt($handle, CURLOPT_POSTFIELDS, $postfields);
+            }
+            $page = curl_exec($handle);
+            $status = curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+            $redirect = curl_getinfo($handle, CURLINFO_REDIRECT_URL);
+            if ($page === false) {
+                logmsg('cURL transfer failed: ' . curl_strerror(curl_errno($handle)));
+            }
+        }
+        if ($page === false || !$redirect || !in_array($status, SCHEDULE_REDIRECT_CODES, true)) {
+            return [$page, $status, $target];
+        }
+        if ($status <= 303) {
+            $postfields = null;
+        }
+        $target = $redirect;
+    }
+    logmsg('Schedule redirect limit reached');
+    return [false, 0, $url];
+}
 
 function redirect_url($url)
 {
@@ -140,16 +264,38 @@ function redirect_url($url)
     return $url;
 }
 
+function schedule_cached_status(string $page): int
+{
+    $status = 0;
+    $offset = 0;
+    while (preg_match('/\GHTTP\/[\d.]+ (\d{3})\b([^\r\n]*)\r\n/', $page, $line, 0, $offset)) {
+        $end = strpos($page, "\r\n\r\n", $offset);
+        if ($end === false) {
+            break;
+        }
+        $offset = $end + 4;
+        $code = (int) $line[1];
+        if ($code < 200 || ($code === 200 && strcasecmp(trim($line[2]), 'Connection established') === 0)) {
+            continue;
+        }
+        $status = $code;
+        if (!in_array($status, SCHEDULE_REDIRECT_CODES, true)) {
+            break;
+        }
+    }
+    return $status;
+}
+
 function curlexec(&$url, $postfields = null, $params = [])
 {
-    global $CID;
     global $COOKIE;
-    global $CURLEXEC_REPLAY_RESPONSE_CODE;
-    $prev_url = curl_getinfo($CID, CURLINFO_EFFECTIVE_URL);
-    if (!parse_url($url, PHP_URL_HOST) && isset($prev_url) && $prev_url) {
-        $url = url_merge($prev_url, $url);
+    global $CURLEXEC_RESPONSE_CODE;
+    global $CURLEXEC_EFFECTIVE_URL;
+    if (!parse_url($url, PHP_URL_HOST) && $CURLEXEC_EFFECTIVE_URL) {
+        $url = url_merge($CURLEXEC_EFFECTIVE_URL, $url);
     }
 
+    $CURLEXEC_RESPONSE_CODE = 0;
     $curlexec_cache_file = false;
     if (CURLEXEC_CACHE_MODE) {
         $curlexec_requested_url = $url;
@@ -164,37 +310,8 @@ function curlexec(&$url, $postfields = null, $params = [])
         echo "url = $url\n";
     }
 
-    empty($url) && die('Empty URL on ' . __FILE__ . ':' . __LINE__);
-    curl_setopt($CID, CURLOPT_URL, $url);
-
-    $header = [];
-    $header[] = 'Accept-Language: en;q=0.8, ru;q=0.2';
-    if (isset($params['http_header'])) {
-        $header = array_merge($header, $params['http_header']);
-    }
-    curl_setopt($CID, CURLOPT_HTTPHEADER, $header);
-
-    if (isset($params['no_header'])) {
-        curl_setopt($CID, CURLOPT_HEADER, false);
-    } else {
-        curl_setopt($CID, CURLOPT_HEADER, true);
-    }
-
-    if (isset($params['no_body'])) {
-        curl_setopt($CID, CURLOPT_NOBODY, true);
-    } else {
-        curl_setopt($CID, CURLOPT_NOBODY, false);
-    }
-
     $cachefile = CACHEDIR . '/' . parse_url($url, PHP_URL_HOST) . '-' . md5(preg_replace('#/?timeMin=[^&]*#', '', $url)) . '.html';
-    if ($postfields !== null) {
-        curl_setopt($CID, CURLOPT_POST, true);
-        curl_setopt($CID, CURLOPT_POSTFIELDS, $postfields);
-    } else {
-        curl_setopt($CID, CURLOPT_POST, false);
-    }
-
-    $with_curl = isset($params['with_curl']) && $params['with_curl'];
+    $effective_url = $url;
 
     if (CURLEXEC_CACHE_MODE === 'replay') {
         $curlexec_replay_cache_file = file_exists($curlexec_cache_file) ? $curlexec_cache_file : $curlexec_cache_file . '.gz';
@@ -211,28 +328,20 @@ function curlexec(&$url, $postfields = null, $params = [])
             fwrite(STDERR, "curlexec replay corrupted cache: `$url` ($curlexec_cache_file)\n");
             exit(1);
         }
-        $CURLEXEC_REPLAY_RESPONSE_CODE = $curlexec_meta['response_code'];
+        $CURLEXEC_RESPONSE_CODE = $curlexec_meta['response_code'];
+        $effective_url = $curlexec_meta['effective_url'];
     } elseif (CACHE && $postfields === null && file_exists($cachefile)) {
         $page = file_get_contents($cachefile);
+        if ($page === false) {
+            return false;
+        }
+        if (!isset($params['no_header'])) {
+            $CURLEXEC_RESPONSE_CODE = schedule_cached_status($page);
+        }
     } else {
-        if ($with_curl) {
-            $command = 'curl -i -L --silent --url ' . escapeshellarg($url);
-            foreach ($header as $h) {
-                $command .= ' -H ' . escapeshellarg($h);
-            }
-            if ($postfields !== null) {
-                $postfields = http_build_query($postfields);
-                $command .= ' --data ' . escapeshellarg($postfields);
-            }
-            if (isset($params['cookie_file'])) {
-                $command .= ' -b ' . escapeshellarg($params['cookie_file']) . ' -c ' . escapeshellarg($params['cookie_file']);
-            }
-            if (isset($params['curl_args_file'])) {
-                $command .= ' ' . file_get_contents($params['curl_args_file']);
-            }
-            $page = shell_exec($command);
-        } else {
-            $page = curl_exec($CID);
+        [$page, $CURLEXEC_RESPONSE_CODE, $effective_url] = schedule_http_fetch($url, $postfields, $params);
+        if ($page === false) {
+            return false;
         }
         if (preg_match('#charset=["\']?([-a-z0-9]+)#i', $page, $match) && !isset($params['no_convert_charset'])) {
             $charset = $match[1];
@@ -257,10 +366,6 @@ function curlexec(&$url, $postfields = null, $params = [])
     if (!isset($params['no_logmsg'])) {
         logmsg('URL: ' . (CURLEXEC_CACHE_MODE === 'replay' ? '[replay] ' : (CACHE ? '[cached] ' : '')) . "`$url`");
     }
-    if (curl_errno($CID)) {
-        logmsg('ERROR ' . curl_errno($CID) . ': ' . curl_error($CID));
-    }
-
     $sep = strrpos($page, "\r\n\r\n");
     $header = substr($page, 0, $sep);
     $header = http_parse_headers($header);
@@ -287,18 +392,7 @@ function curlexec(&$url, $postfields = null, $params = [])
             $COOKIE[$k] = $v;
         }
     }
-    if (CURLEXEC_CACHE_MODE === 'replay') {
-        $url = $curlexec_meta['effective_url'];
-    } elseif ($with_curl) {
-        if (isset($header['location'])) {
-            $url = $header['location'];
-            if (is_array($url)) {
-                $url = end($url);
-            }
-        }
-    } else {
-        $url = curl_getinfo($CID, CURLINFO_EFFECTIVE_URL);
-    }
+    $url = $CURLEXEC_EFFECTIVE_URL = $effective_url;
     if (CURLEXEC_CACHE_MODE === 'record') {
         // Preserve cookie names for parsers that need them, but never record values.
         $curlexec_raw_page = preg_replace_callback(
@@ -326,12 +420,8 @@ function curlexec(&$url, $postfields = null, $params = [])
 
 function response_code()
 {
-    global $CID;
-    global $CURLEXEC_REPLAY_RESPONSE_CODE;
-    if (CURLEXEC_CACHE_MODE === 'replay') {
-        return $CURLEXEC_REPLAY_RESPONSE_CODE;
-    }
-    return curl_getinfo($CID, CURLINFO_RESPONSE_CODE);
+    global $CURLEXEC_RESPONSE_CODE;
+    return $CURLEXEC_RESPONSE_CODE ?? 0;
 }
 
 function HSVtoRGB(array $hsv)

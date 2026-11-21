@@ -19,7 +19,7 @@ $fetch = function (&$url) use ($CID, $proxy, &$with_proxy) {
     if ($proxy && !$with_proxy && (curl_errno($CID) || response_code() != 200)) {
         echo ' (proxy)';
         $with_proxy = true;
-        curl_setopt($CID, CURLOPT_PROXY, $proxy->addr . ':' . $proxy->port);
+        set_schedule_proxy($proxy->addr . ':' . $proxy->port);
         $page = curlexec($url);
     }
     return $page;
@@ -122,6 +122,6 @@ if ($RID == -1) {
 }
 
 if ($with_proxy) {
-    curl_setopt($CID, CURLOPT_PROXY, null);
+    set_schedule_proxy(null);
 }
 curl_setopt($CID, CURLOPT_USERAGENT, $USER_AGENT);

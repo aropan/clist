@@ -93,6 +93,81 @@ class InboxRenderingTest(TestCase):
 
 
 class UpdateGoogleCalendarsTest(SimpleTestCase):
+    def test_cleanup_patches_only_unsupported_links_in_published_descriptions(self):
+        service = Mock()
+        with patch.dict("sys.modules", {"legacy.api.google_calendar.common": Mock(service=service)}):
+            command = import_module("notification.management.commands.update_google_calendars")
+        resource = Resource(host="example.com", uid="calendar-id")
+        timestamp = (now() - timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        updated = f"Updated: {timestamp}\n"
+        calendar_events = service.events.return_value
+        calendar_events.list.return_value.execute.side_effect = [
+            {
+                "items": [{"id": "valid", "description": f"Link: https://example.com/?part=1&round=2\n{updated}"}],
+                "nextPageToken": "archive-page",
+            },
+            {
+                "items": [
+                    {"id": "old", "etag": '"v1"', "description": f"Link: ftp://example.com/contest\n{updated}"},
+                    {"id": "clean", "description": updated},
+                    {"id": "manual", "description": "Link: ftp://example.com/notes\nUpdated: yesterday"},
+                ],
+            },
+        ]
+        request = calendar_events.patch.return_value
+        request.headers = {}
+        with patch.object(command.Resource, "get", return_value=[resource]), patch.object(command, "service", service):
+            call_command(command.Command(stdout=StringIO()), "--clean-old-links", "--resources", resource.host)
+
+        fields = "nextPageToken,items(id,etag,description)"
+        assert calendar_events.list.call_args_list == [
+            call(calendarId=resource.uid, pageToken=None, fields=fields),
+            call(calendarId=resource.uid, pageToken="archive-page", fields=fields),
+        ]
+        calendar_events.patch.assert_called_once_with(
+            calendarId=resource.uid, eventId="old", body={"description": updated}, sendUpdates="none"
+        )
+        assert request.headers["If-Match"] == '"v1"'
+        request.execute.assert_called_once()
+        calendar_events.delete.assert_not_called()
+
+    def test_sync_keeps_valid_link_and_refreshes_event_with_unsupported_link(self):
+        service = Mock()
+        with patch.dict("sys.modules", {"legacy.api.google_calendar.common": Mock(service=service)}):
+            command = import_module("notification.management.commands.update_google_calendars")
+        current = now()
+        resource = Resource(host="example.com", uid="calendar-id")
+        valid = Contest(uid="valid", title="Normal contest", url="https://example.com/?a=1&b=2", modified=current)
+        unsupported = Contest(uid="old", title="Historical contest", url="ftp://example.com/schedule", modified=current)
+        for contest in (valid, unsupported):
+            contest.start_time = current
+            contest.end_time = current + timedelta(hours=1)
+        updated = current.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        stale = (current - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        events = [
+            {"id": valid.uid, "updated": stale},
+            {"id": unsupported.uid, "updated": updated, "description": f"Link: {unsupported.url}\n"},
+        ]
+        update = service.events.return_value.update
+        update.side_effect = [
+            Mock(execute=Mock(return_value={"id": c.uid, "updated": updated})) for c in (valid, unsupported)
+        ]
+        with (
+            patch.object(command.Resource, "get", return_value=[resource]),
+            patch.object(command.Contest, "visible") as contests,
+            patch.object(command, "service", service),
+            patch.object(command, "get_all_calendars", return_value=[{"id": resource.uid, "summary": resource.host}]),
+            patch.object(command, "get_all_events", return_value=events),
+            redirect_stdout(StringIO()),
+        ):
+            contests.filter.side_effect = [[valid, unsupported], [valid], [unsupported]]
+            command.Command().handle(resources=[resource.host], days=8)
+
+        bodies = {call.kwargs["eventId"]: call.kwargs["body"] for call in update.call_args_list}
+        assert bodies[valid.uid]["description"].startswith("Link: https://example.com/?a=1&amp;b=2\n")
+        assert bodies[unsupported.uid]["description"] == f"Updated: {updated}\n"
+        assert bodies[unsupported.uid]["summary"] == unsupported.title
+
     def test_removes_unnamed_orphan_events_and_continues_cleanup(self):
         for summary in ({}, {"summary": ""}, {"summary": None}):
             with self.subTest(summary=summary):

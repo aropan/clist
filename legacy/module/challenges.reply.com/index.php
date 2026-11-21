@@ -3,9 +3,15 @@
 require_once dirname(__FILE__) . '/../../config.php';
 require_once dirname(__FILE__) . '/secret.php';
 
-$url = 'https://challenges.reply.com/tamtamy/api/user-in-session.json';
-$session = curlexec($url, null, ['json_output' => true]);
-if (is_string($session) && str_ends_with($session, 'null')) {
+$reply_params = ['credential_origin' => 'https://challenges.reply.com'];
+$reply_json_params = $reply_params + ['json_output' => true];
+$session_url = 'https://challenges.reply.com/tamtamy/api/user-in-session.json';
+$url = $session_url;
+$session = curlexec($url, null, $reply_json_params);
+if ($session === false) {
+    return;
+}
+if (is_string($session) && str_ends_with(rtrim($session), 'null')) {
     $url = 'https://challenges.reply.com/tamtamy/user/signIn.action';
     $data = [
         'username' => $CHALLENGE_REPLY_EMAIL,
@@ -13,16 +19,16 @@ if (is_string($session) && str_ends_with($session, 'null')) {
         'remember' => 'on',
         'pageSourceType' => 'MODAL',
     ];
-    $data = curlexec($url, $data, ['json_output' => true]);
-    if (!isset($data['message'])) {
-        trigger_error("Invalid singin: $data", E_USER_WARNING);
-        return;
-    } elseif (!isset($data['message']) || strpos(strtolower($data['message']), 'success') === false) {
-        trigger_error("Invalid singin: {$data['message']}", E_USER_WARNING);
+    $data = curlexec($url, $data, $reply_json_params);
+    if (!is_string($data['message'] ?? null) || stripos($data['message'], 'success') === false) {
+        trigger_error('Reply sign-in failed', E_USER_WARNING);
         return;
     }
-    $url = 'https://challenges.reply.com/tamtamy/api/user-in-session.json';
-    $session = curlexec($url, null, ['json_output' => true]);
+    $url = $session_url;
+    $session = curlexec($url, null, $reply_json_params);
+    if ($session === false) {
+        return;
+    }
 }
 unset($CHALLENGE_REPLY_EMAIL);
 unset($CHALLENGE_REPLY_PASSWORD);
@@ -36,12 +42,19 @@ if (isset($session['roles'])) {
     }
 }
 
-$page = curlexec($URL);
+$page = curlexec($URL, null, $reply_params);
+if ($page === false) {
+    return;
+}
 preg_match_all('#<a[^>]*href="(?P<url>[^"]*/challenges/[^"]*/home/?)"[^>]*>#', $page, $matches);
 $challenges_urls = array_unique($matches['url']);
+$reply_contests = [];
 foreach ($challenges_urls as $url) {
     $url = url_merge($URL, $url);
-    $page = curlexec($url);
+    $page = curlexec($url, null, $reply_params);
+    if ($page === false) {
+        return;
+    }
 
     if (!preg_match('#/challenges/(?P<category>[^/]*)/#', $url, $match)) {
         continue;
@@ -91,7 +104,7 @@ foreach ($challenges_urls as $url) {
         $key = $keys[$category];
     }
 
-    $contests[] = [
+    $reply_contests[] = [
         'start_time' => $start_time,
         'end_time' => $end_time,
         'title' => $title,
@@ -102,4 +115,5 @@ foreach ($challenges_urls as $url) {
         'rid' => $RID,
         'timezone' => $TIMEZONE,
     ];
-};
+}
+array_push($contests, ...$reply_contests);

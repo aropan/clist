@@ -8,7 +8,11 @@ if (!$authorization) {
 }
 $calendar = 'ctftime@gmail.com';
 $url = 'https://www.googleapis.com/calendar/v3/calendars/' . urlencode($calendar) . '/events?timeMin=' . urlencode(date('c', time() - 3 * 24 * 60 * 60));
-$data = curlexec($url, null, ['http_header' => ["Authorization: $authorization"], 'json_output' => 1]);
+$data = curlexec($url, null, [
+    'credential_origin' => 'https://www.googleapis.com',
+    'http_header' => ["Authorization: $authorization"],
+    'json_output' => 1,
+]);
 if (!isset($data['items'])) {
     print_r($data);
     return;
