@@ -191,22 +191,12 @@ function confirm_action() {
       message = $("<div>").text(message);
 
       var pre_action = $(this).attr("data-pre-action");
-      if (pre_action) {
-        var action_info = $('<pre><i class="fas fa-circle-notch fa-spin"></i></pre>');
-        message.append(action_info);
-        var url = new URL(window.location.href);
-        url.searchParams.set("action", pre_action);
-        $.ajax({
-          type: "GET",
-          url: url,
-          success: (response) => {
-            action_info.text(response.data);
-          },
-          error: log_ajax_error_callback,
-        });
-      }
+      var form = this.form;
+      var confirmation = null;
+      var action_info = $('<pre><i class="fas fa-circle-notch fa-spin"></i></pre>');
+      if (pre_action) message.append(action_info);
 
-      bootbox.confirm({
+      var dialog = bootbox.confirm({
         size: "small",
         message: message,
         buttons: {
@@ -216,12 +206,34 @@ function confirm_action() {
           },
         },
         callback: (result) => {
-          if (result) {
-            btn.addClass("confirmed");
-            btn.click();
+          if (!result) return;
+          if (pre_action) {
+            if (!confirmation) return false;
+            form.elements.confirmation.value = confirmation;
+            form.requestSubmit();
+            return;
           }
+          btn.addClass("confirmed");
+          btn.click();
         },
       });
+      if (pre_action) {
+        var confirm_button = dialog
+          .find("button")
+          .filter((_, button) => $(button).data("bb-handler") === "confirm")
+          .prop("disabled", true);
+        var url = new URL(form.action);
+        url.searchParams.set("action", pre_action);
+        $.getJSON(url.href)
+          .done((response) => {
+            action_info.text(response.data);
+            confirmation = response.confirmation;
+            confirm_button.prop("disabled", !confirmation);
+          })
+          .fail((response) => {
+            action_info.text(response.responseJSON?.message || "Could not preview deletion.");
+          });
+      }
     });
 }
 

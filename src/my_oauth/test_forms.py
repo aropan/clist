@@ -218,6 +218,7 @@ class OAuthFormSettingsTest(OAuthFormSetup, TestCase):
                     access_token={"access_token": "test-old-access", "refresh_token": "test-old-refresh"},
                 )
                 request = self.pending_form_request()
+                request.method = "POST"
                 if service == self.other:
                     request.COOKIES[LAST_OAUTH_PROVIDER_COOKIE] = "google"
                 new_tokens = {"access_token": "test-new-access", "refresh_token": "test-new-refresh"}

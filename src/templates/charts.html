@@ -49,9 +49,9 @@
   </div>
   {% endif %}
 
-  {% if entities is not None and entities.exists %}
+  {% if model.can_delete and entities is not None and entities.query.has_filters and entities.exists %}
   <div class="input-group{% if not nosmall %} input-group-sm{% endif %}">
-    <button type="submit" class="btn btn-default btn-sm confirm-action" data-confirm-class="btn-danger" data-pre-action="pre-delete" data-action="Delete" name="action" value="delete">{% icon_to 'delete' %}</button>
+    <button type="submit" form="chart-delete" class="btn btn-default btn-sm confirm-action" data-confirm-class="btn-danger" data-pre-action="pre-delete" data-action="Delete">{% icon_to 'delete' %}</button>
   </div>
   {% endif %}
 
@@ -59,6 +59,13 @@
   {% include "fulltable_filter.html" %}
   {% endif %}
 </form>
+
+{% if model.can_delete %}
+<form id="chart-delete" method="post" action="{% url_transform request action=None with_remove=True %}">
+  {% csrf_token %}
+  <input type="hidden" name="confirmation">
+</form>
+{% endif %}
 
 <script>configure_pagination()</script>
 

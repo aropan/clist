@@ -86,7 +86,11 @@
             {% for join_request in join_requests %}
             {% with join_request.team as team %}
             <p>Wait for your confirmation in <strong>{{ team.name }}</strong> team by <strong>{{ team.author.first_name }} {{ team.author.last_name }}</strong></p>
-            <p>Please submit a repeat request after {{ join_request.repeat_request_timedelta|hr_timedelta }} or you can <a class="label label-danger" href="?query=cancel-request&request_id={{ join_request.id }}">cancel request</a></p>
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="request_id" value="{{ join_request.id }}">
+                <p>Please submit a repeat request after {{ join_request.repeat_request_timedelta|hr_timedelta }} or you can <button class="label label-danger" type="submit" name="query" value="cancel-request">cancel request</button></p>
+            </form>
             {% endwith %}
             <hr/>
             {% endfor %}

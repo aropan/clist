@@ -1,20 +1,29 @@
 import functools
 import operator
 from copy import deepcopy
+from hashlib import sha256
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from django.apps import apps
 from django.conf import settings
+from django.contrib import admin
+from django.core import signing
+from django.core.cache import cache
+from django.core.exceptions import FieldError, ValidationError
+from django.db import IntegrityError, OperationalError, connections, router, transaction
 from django.db.models import Q
+from django.db.models.deletion import Collector
 from django.http import HttpResponseBadRequest, HttpResponseRedirect, JsonResponse
 from django.urls import NoReverseMatch, reverse
 from django.utils.timezone import now
+from django.views.decorators.http import require_http_methods
 from el_pagination.decorators import page_templates
 
 from clist.templatetags.extras import allowed_redirect, is_yes, timestamp_to_datetime, url_transform
 from pyclist.decorators import context_pagination, extra_context_without_pagination, superuser_required
 from utils.chart import make_chart
-from utils.db import get_delete_info, get_order_by
+from utils.db import get_order_by
 from utils.timetools import parse_duration
 
 
@@ -40,7 +49,7 @@ def create_field_to_select(**kwargs):
     return ret
 
 
-def update_context_by_source(request, context):
+def update_context_by_source(request, context, *, selection_only=False):
     source = context["source"]
     if not source:
         return None
@@ -56,7 +65,6 @@ def update_context_by_source(request, context):
 
     models = context["models"]
     entities = models[source]["model"].objects.all()
-    entity_first = entities.first()
 
     fields = []
     for field, field_data in models[source]["fields"].items():
@@ -141,6 +149,10 @@ def update_context_by_source(request, context):
                 x_to = timestamp_to_datetime(x_to)
             entities = entities.filter(**{f"{x_axis}__gte": x_from}, **{f"{x_axis}__lte": x_to})
 
+    if selection_only:
+        return entities
+
+    entity_first = models[source]["model"].objects.first()
     sort_field = request.get_filtered_value("sort", sort_field_select["options"])
     if sort_field:
         sort_order = request.get_filtered_value("sort_order", ["asc", "desc"])
@@ -206,7 +218,89 @@ def update_context_by_source(request, context):
     return context
 
 
+def collect_chart_selection(request, context, using):
+    entities = update_context_by_source(request, context, selection_only=True).using(using).order_by()
+    if not entities.query.has_filters() or not entities.model.objects.using(using).exclude(pk__in=entities).exists():
+        return None
+    selected = list(entities)
+    if not selected:
+        return None
+
+    collector = Collector(using=using, origin=entities, force_collection=True)
+    collector.collect(selected)
+    ids = sorted(str(obj.pk) for obj in selected)
+    deleted = sorted(
+        (model._meta.label, sorted(str(obj.pk) for obj in instances)) for model, instances in collector.data.items()
+    )
+    updated = sorted(
+        (field.model._meta.label, field.name, str(value), sorted({str(obj.pk) for rows in groups for obj in rows}))
+        for (field, value), groups in collector.field_updates.items()
+    )
+    return collector, ids, deleted, updated
+
+
+def chart_delete(request, context):
+    preview = request.method == "GET"
+    source = context["source"]
+    model = context["model"]
+
+    def reject(message):
+        if preview:
+            return JsonResponse({"message": message}, status=400)
+        return HttpResponseBadRequest(message)
+
+    if not model or not model["can_delete"]:
+        return reject("Deletion is unavailable for this model.")
+
+    signer = signing.TimestampSigner(salt="charts.delete")
+    token = request.POST.get("confirmation", "")
+    max_age = 300
+    using = router.db_for_write(model["model"])
+    changed = "The selection has changed. Preview the deletion again."
+    try:
+        confirmation = None if preview else signer.unsign_object(token, max_age=max_age)
+        with transaction.atomic(using=using):
+            # Keep the filter and cascade reads on the same snapshot as the delete.
+            with connections[using].cursor() as cursor:
+                if preview:
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                else:
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            if not (collected := collect_chart_selection(request, context, using)):
+                return reject("Select a nonempty subset of rows and preview the deletion again.")
+            collector, ids, deleted, updated = collected
+            fingerprint = sha256(repr((ids, deleted, updated)).encode()).hexdigest()
+            selection = [request.user.pk, request.session.session_key, source, fingerprint]
+            if preview:
+                summary = [f"{source} IDs: {', '.join(ids)}"]
+                summary.extend(f"Delete {label}: {len(pks)}" for label, pks in deleted)
+                summary.extend(f"Update {label}.{field}: {len(pks)}" for label, field, _, pks in updated)
+                return JsonResponse(
+                    {"data": "\n".join(summary), "confirmation": signer.sign_object([*selection, uuid4().hex])},
+                    headers={"Cache-Control": "no-store"},
+                )
+            if confirmation[:-1] != selection:
+                return reject(changed)
+            key = "charts.delete:" + sha256(token.encode()).hexdigest()
+            if not cache.add(key, True, timeout=max_age):
+                return reject("This confirmation cannot be used. Preview the deletion again.")
+            deleted_info = collector.delete()
+    except signing.BadSignature:
+        return reject("Preview the deletion again before confirming.")
+    except FieldError, ValidationError, ValueError, OverflowError:
+        return reject("Invalid chart selection.")
+    except IntegrityError:
+        return reject("Related rows prevent deletion. Preview the deletion again.")
+    except OperationalError as exc:
+        if getattr(exc.__cause__, "sqlstate", None) != "40001":
+            raise
+        return reject(changed)
+    request.logger.info(f"Deleted: {deleted_info}")
+    return allowed_redirect(url_transform(request, action=None, with_remove=True))
+
+
 @superuser_required
+@require_http_methods(["GET", "HEAD", "POST"])
 @page_templates((("charts_paging.html", "entities_paging"),))
 @extra_context_without_pagination("clist.view_full_table")
 @context_pagination()
@@ -239,25 +333,27 @@ def charts(request, template="charts.html"):
 
     source = request.get_filtered_value("source", models)
     source_field_select = create_field_to_select(options=list(models.keys()))
+    model_data = models[source] if source else None
+    if model_data:
+        model = model_data["model"]
+        model_data["can_delete"] = (
+            model._meta.managed
+            and not model._meta.proxy
+            and admin.site.is_registered(model)
+            and admin.site.get_model_admin(model).has_delete_permission(request)
+        )
 
     context = {
         "source": source,
         "models": models,
-        "model": models[source] if source else None,
+        "model": model_data,
         "source_field_select": source_field_select,
     }
 
+    if request.method == "POST" or (request.method == "GET" and request.GET.get("action") == "pre-delete"):
+        return chart_delete(request, context)
+
     update_context_by_source(request, context)
-
-    if action := request.GET.get("action"):
-        if action == "pre-delete":
-            delete_info = get_delete_info(context["entities"])
-            return JsonResponse({"status": "ok", "data": delete_info})
-        if action == "delete":
-            deleted_info = context["entities"].delete()
-            request.logger.info(f"Deleted: {deleted_info}")
-        return allowed_redirect(url_transform(request, action=None, with_remove=True))
-
     return template, context
 
 

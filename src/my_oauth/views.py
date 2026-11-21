@@ -20,6 +20,7 @@ from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.views.decorators.http import require_POST
 from flatten_dict import flatten
 from guardian.decorators import permission_required_or_403
 
@@ -70,16 +71,19 @@ def query(request, name):
 
 
 @login_required
+@require_POST
 def unlink(request, name):
-    coder = request.user.coder
-    if coder.token_set.count() < 2:
-        messages.error(request, "Not enough services")
-    else:
-        coder.token_set.filter(service__name=name).delete()
+    with transaction.atomic():
+        coder = Coder.objects.select_for_update().get(user=request.user)
+        if coder.token_set.count() < 2:
+            messages.error(request, "Not enough services")
+        else:
+            coder.token_set.filter(service__name=name).delete()
     return allowed_redirect(reverse("coder:settings", kwargs={"tab": "social"}))
 
 
 @login_required
+@require_POST
 def refresh(request, name):
     token = get_object_or_404(
         request.user.coder.token_set,

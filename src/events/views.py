@@ -66,10 +66,11 @@ def event(request, slug, tab=None, template="event.html", extra_context=None):
         registration_timeleft = timedelta(minutes=42)
         end_registration = False
 
-    query = request.POST.get("query") or request.GET.get("query")
+    query = request.POST.get("query")
     if query is not None and not end_registration and coder:
         if not request.META.get("HTTP_REFERER"):
             return redirect(resolve_url("events:event-tab", slug=event.slug, tab="registration"))
+        JoinRequest.objects.delete_expired(event)
         if query == "skip-coach":
             if not team or team.author != participant:
                 messages.error(request, "First you need to create a team")
@@ -247,7 +248,7 @@ def event(request, slug, tab=None, template="event.html", extra_context=None):
             if not has_join_requests:
                 messages.error(request, "Join request not found")
             else:
-                join_request_id = int(request.GET.get("request_id"))
+                join_request_id = request.POST.get("request_id")
                 JoinRequest.objects.filter(pk=join_request_id, participant=participant).delete()
         elif query in ["accept-team", "reject-team"]:
             request_id = int(request.POST.get("request_id"))

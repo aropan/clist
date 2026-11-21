@@ -305,9 +305,10 @@ class JoinRequestManager(models.Manager):
     DELAY_BEFORE_DELETE = timedelta(hours=1)
 
     def get_queryset(self):
-        qs = super().get_queryset()
-        qs.filter(created__lte=now() - self.DELAY_BEFORE_DELETE).delete()
-        return qs
+        return super().get_queryset().filter(created__gt=now() - self.DELAY_BEFORE_DELETE)
+
+    def delete_expired(self, event):
+        return super().get_queryset().filter(team__event=event, created__lte=now() - self.DELAY_BEFORE_DELETE).delete()
 
 
 class JoinRequest(BaseModel):

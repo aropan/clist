@@ -104,7 +104,7 @@ from ranking.utils import rename_account
 from tg.bot import Bot
 from tg.models import Chat
 from true_coders.models import AccessLevel, Coder, CoderList, Filter, ListGroup, ListValue, Organization, Party
-from true_coders.utils import add_query_to_chat, add_query_to_list, get_or_set_upsolving_filter
+from true_coders.utils import add_query_to_chat, get_or_set_upsolving_filter
 from utils.chart import make_chart
 from utils.db import get_order_by
 from utils.json_field import JSONF, IntegerJSONF, JsonJSONF
@@ -656,7 +656,8 @@ def _get_data_mixed_profile(request, query, is_team=False):
         query = query[:20]
         request.logger.warning("The query is truncated to the first 20 records")
 
-    add_query_to_list(request, uuid=request.POST.get("list"), query=",".join(query))
+    if response := add_query_to_list(request, uuid=request.POST.get("list"), query=",".join(query)):
+        raise RedirectException(response)
 
     n_accounts = 0
     for v in query:
@@ -2740,16 +2741,24 @@ def party_contests(request, slug):
     return main(request, party=party)
 
 
-def view_list(request, uuid):
+def add_query_to_list(request, uuid, query):
+    if request.method == "POST" and request.user.is_authenticated and uuid and query:
+        get_object_or_404(CoderList, owner=request.user.coder, uuid=uuid)
+        return view_list(request, uuid, raw_query=query)
+    return None
+
+
+def view_list(request, uuid, *, raw_query=None):
     coder = request.user.coder if request.user.is_authenticated else None
-    coder = request.as_coder or coder
+    if raw_query is None:
+        coder = request.as_coder or coder
     qs = CoderList.filter_for_coder(coder=coder)
     qs = qs.prefetch_related("values__account__resource")
     qs = qs.prefetch_related("values__coder")
     coder_list = get_object_or_404(qs, uuid=uuid)
     can_modify = coder_list.can_manage(coder)
 
-    request_post = request.session.pop("view_list_request_post", None) or request.POST
+    request_post = {"raw": raw_query} if raw_query is not None else request.POST
     if request_post:
         if not can_modify:
             return HttpResponseBadRequest("Only the owner can change the list")
@@ -2907,11 +2916,12 @@ def view_list(request, uuid):
                 request.logger.warning("Nothing has been deleted")
         else:
             request.logger.warning("No action specified")
-        if request.is_ajax():
+        if raw_query is None and request.is_ajax():
             response_messages = [{"level": m.level_tag, "message": m.message} for m in messages.get_messages(request)]
             return JsonResponse({"status": "ok", "messages": response_messages})
         reset_group_id()
-        return allowed_redirect(request.get_full_path())
+        url = reverse("coder:list", args=(uuid,)) if raw_query is not None else request.get_full_path()
+        return allowed_redirect(url)
 
     coder_list_groups = coder_list.related_groups
     request_method = "GET" if can_modify else "EMPTY"
@@ -3073,7 +3083,27 @@ def accounts(request, template="accounts.html"):
         coder = None
     params = {}
 
-    action = request.GET.get("action")
+    action = request.POST.get("action")
+    if action == "link":
+        if not request.user.has_perm("ranking.link_account"):
+            return HttpResponseForbidden("You have no permission to link accounts")
+        link_accounts = request.POST.getlist("accounts")
+        if link_accounts and (link_coder_id := request.POST.get("coder")):
+            link_coder = get_object_or_404(Coder, pk=link_coder_id)
+            linked_accounts = list(Account.objects.filter(pk__in=link_accounts).exclude(coders__pk=link_coder.pk))
+            link_coder.account_set.add(*linked_accounts)
+            coder_url = reverse("coder:profile", args=[coder.username])
+            message = f'Added by <a href="{coder_url}">{coder.display_name}</a>.'
+            NotificationMessage.link_accounts(link_coder, linked_accounts, message=message, sender=coder)
+            request.logger.success(f"Linked {len(linked_accounts)} account(s) to {link_coder.username}")
+        return allowed_redirect(url_transform(request, with_remove=True, accounts=None, action=None))
+    if action == "add_to_list":
+        to_list_accounts = Account.objects.filter(pk__in=request.POST.getlist("to_list_accounts"))
+        query = "\n".join(f"{a.resource.host}:{a.key}" for a in to_list_accounts)
+        if response := add_query_to_list(request, uuid=request.POST.get("to_list"), query=query):
+            return response
+        return allowed_redirect(url_transform(request, with_remove=True, to_list_accounts=None, action=None))
+
     if request.user.has_perm("ranking.link_account"):
         link_coder = request.GET.get("coder")
         if link_coder:
@@ -3082,20 +3112,6 @@ def accounts(request, template="accounts.html"):
         link_accounts = request.GET.getlist("accounts")
         if link_accounts:
             params["link_accounts"] = set(link_accounts)
-        if action == "link":
-            if link_accounts and link_coder:
-                linked_accounts = list(Account.objects.filter(pk__in=link_accounts).exclude(coders__pk=link_coder.pk))
-                link_coder.account_set.add(*linked_accounts)
-                coder_url = reverse("coder:profile", args=[coder.username])
-                message = f'Added by <a href="{coder_url}">{coder.display_name}</a>.'
-                NotificationMessage.link_accounts(link_coder, linked_accounts, message=message, sender=coder)
-                request.logger.success(f"Linked {len(linked_accounts)} account(s) to {link_coder.username}")
-            return allowed_redirect(url_transform(request, with_remove=True, accounts=None, action=None))
-    if action == "add_to_list":
-        to_list_accounts = set(request.GET.getlist("to_list_accounts"))
-        to_list_accounts = Account.objects.filter(pk__in=to_list_accounts)
-        query = "\n".join(f"{a.resource.host}:{a.key}" for a in to_list_accounts)
-        add_query_to_list(request, uuid=request.GET.get("to_list"), query=query)
 
     search = request.GET.get("search")
     if search:

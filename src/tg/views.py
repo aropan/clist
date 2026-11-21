@@ -2,6 +2,7 @@ from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.http import HttpResponse, HttpResponseRedirect
 from django.urls import reverse
+from django.views.decorators.http import require_POST
 from django.views.generic.base import View
 
 from tg.bot import Bot
@@ -26,9 +27,11 @@ def me(request):
 
 
 @login_required
+@require_POST
 def unlink(request):
     coder = request.user.coder
-    coder.chat.delete()
+    if chat := coder.chat:
+        chat.delete()
     return HttpResponseRedirect(reverse("coder:settings", kwargs={"tab": "social"}))
 
 

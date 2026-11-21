@@ -1,3 +1,12 @@
+$(function () {
+  var form = document.getElementById("accounts-filter");
+  if (!form?.dataset.csrfToken) return;
+  form.addEventListener("formdata", ({ formData }) => {
+    // Only the POST buttons contribute an action to the submitted data.
+    if (formData.has("action")) formData.set("csrfmiddlewaretoken", form.dataset.csrfToken);
+  });
+});
+
 function init_account_buttons() {
   $("#accounts .add-account, #accounts .delete-account").click(function (e) {
     e.preventDefault();

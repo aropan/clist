@@ -118,7 +118,7 @@
         <button type="submit" name="query" class="btn btn-primary" value="join">Join the event</button>
     {% else %}
         <button type="submit" name="query" class="btn btn-primary" value="add-coach">Add coach</button>
-        <a href="?query=skip-coach" class="btn btn-primary">Skip</a>
+        <button type="submit" name="query" value="skip-coach" class="btn btn-primary" formnovalidate>Skip</button>
     {% endif %}
 {% endif %}
 </form>

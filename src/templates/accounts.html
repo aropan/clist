@@ -10,7 +10,7 @@
 
 {% block content %}
 <div class="col-xl-10 col-xl-offset-1">
-  <form class="form-inline" method="get" action="">
+  <form id="accounts-filter" class="form-inline" method="get" action=""{% if user.is_authenticated %} data-csrf-token="{{ csrf_token }}"{% endif %}>
 
   {% include "filter_collapse.html" with include_filter="accounts_filters.html" %}
 
