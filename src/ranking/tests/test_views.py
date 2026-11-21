@@ -1,7 +1,10 @@
+import json
 import re
 from datetime import timedelta
 from unittest import mock
+from urllib.parse import urlencode
 
+from bs4 import BeautifulSoup
 from django.db import connection
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
@@ -20,6 +23,7 @@ from ranking.views import (
     render_standings_paging,
     versus,
 )
+from submissions.models import Language, Submission, Testing, Verdict
 
 
 class VersusTest(SimpleTestCase):
@@ -405,6 +409,47 @@ class StandingsRowTest(TestCase):
                 )
             )
         cls.alice, cls.bob, cls.carol = statistics
+
+    @override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
+    def test_submission_identifiers_round_trip_as_data_and_link_text(self):
+        standings_url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+        response = self.client.get(standings_url)
+        self.assertContains(response, '<script id="standings-submissions" type="application/json">false</script>')
+
+        self.contest.has_submissions = self.contest.has_submissions_tests = True
+        self.contest.save(update_fields=["has_submissions", "has_submissions_tests"])
+        submission = Submission.objects.create(
+            contest=self.contest,
+            statistic=self.alice,
+            account=self.alice.account,
+            secondary_key="1",
+            problem_short='A<B>&"C"',
+            verdict=Verdict.objects.create(id="V<X>", name="Verdict"),
+            language=Language.objects.create(id="C<T>", name="Language"),
+            contest_time=timedelta(seconds=90),
+            current_result="+",
+            current_attempt=1,
+        )
+        Testing.objects.create(submission=submission, verdict=submission.verdict, secondary_key="1")
+
+        response = self.client.get(standings_url)
+        timeline = BeautifulSoup(response.content, "html.parser").select_one("body script#standings-submissions")
+        assert timeline["type"] == "application/json"
+        assert "standings-submissions" in timeline.find_next_sibling("script").string
+        assert "<" not in timeline.string
+        assert json.loads(timeline.string) == {str(self.alice.pk): {submission.problem_short: [[90, "+", 1]]}}
+
+        url = reverse("submissions:submissions_by_id", args=[self.contest.pk])
+        response = self.client.get(url)
+        row = BeautifulSoup(response.content, "html.parser").select_one("#submissions tbody tr")
+        for field, value in (
+            ("problem", submission.problem_short),
+            ("verdict", submission.verdict_id),
+            ("language", submission.language_id),
+        ):
+            link = row.find("a", string=value)
+            self.assertURLEqual(link["href"], f"{url}?{urlencode({field: value})}")
+        assert row.select_one(".testing-verdict-result .badge").string == submission.verdict_id
 
     def test_get_standings_row_sorts_only_required_columns(self):
         order = ["place_as_int", "-solving", "penalty", "pk"]

@@ -28,7 +28,7 @@ from django.template.base import Node
 from django.template.defaultfilters import floatformat, slugify, stringfilter
 from django.urls import NoReverseMatch, reverse
 from django.utils.functional import keep_lazy
-from django.utils.html import conditional_escape
+from django.utils.html import conditional_escape, format_html
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.safestring import mark_safe
 from django.utils.timezone import now
@@ -1943,17 +1943,19 @@ def tests_distribution(tests):
         badge_class = "success" if verdict.solved else "danger"
         ret += (
             f'''<span class="testing-verdict-result"{title}>'''
-            f"""<span class="badge progress-bar-{badge_class}">{verdict.id}</span>"""
+            f"""<span class="badge progress-bar-{badge_class}">{conditional_escape(verdict.id)}</span>"""
             f"""&times;<span>{test_counter["total"]}</span>"""
             f"""</span>"""
         )
     return mark_safe(ret)
 
 
-@register.simple_tag
-def contest_submissions_to_timeline_json(submissions):
+@register.filter
+def submissions_timeline(contest):
+    if not contest.has_submissions:
+        return False
     ret = {}
-    for submission in submissions.order_by("contest_time"):
+    for submission in contest.submissions.order_by("contest_time"):
         d = ret.setdefault(str(submission.statistic_id), {})
         d = d.setdefault(submission.problem_index, [])
         d.append([
@@ -1961,7 +1963,7 @@ def contest_submissions_to_timeline_json(submissions):
             submission.current_result,
             submission.current_attempt,
         ])
-    return mark_safe(json.dumps(ret))
+    return ret
 
 
 @register.simple_tag(takes_context=True)
@@ -1972,7 +1974,7 @@ def value_with_select(context, field, value, default=None):
     if any(values):
         return value
     url = url_transform(context["request"], field, value)
-    return mark_safe(f'<a href="{url}">{value}</a>')
+    return format_html('<a href="{}">{}</a>', url, value)
 
 
 @register.simple_tag

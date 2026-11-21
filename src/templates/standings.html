@@ -17,6 +17,11 @@
 
 <script src="{% static_ts 'js/jquery.timeago.js' %}"></script>
 <script src="{% static_ts 'js/countdown.js' %}"></script>
+{% endblock %}
+
+{% block content %}
+
+{{ contest|submissions_timeline|json_script:"standings-submissions" }}
 <script>
   contest_duration = {{ contest.duration_in_secs }}
   {% if with_virtual_start %}
@@ -41,11 +46,7 @@
   virtual_start_pk = {{ virtual_start.pk|default:-1 }}
   update_contest_time_percentage_multiplier = {{ request.GET|get_item:"_multiplier"|asfloat|default:1 }}
 
-  {% if contest.has_submissions %}
-  submissions = {% contest_submissions_to_timeline_json contest.submissions %}
-  {% else %}
-  submissions = false
-  {% endif %}
+  submissions = JSON.parse(document.getElementById('standings-submissions').textContent)
 
   score_precision = {{ contest.info.standings.score_precision|default:"undefined" }}
   unfreezing = false
@@ -54,13 +55,7 @@
   n_highlight = {{ standings_options.n_highlight|default:"undefined" }}
   problem_user_solution_size_limit = {{ problem_user_solution_size_limit|default:"undefined" }}
   with_autoreload = {{ with_autoreload|lower }}
-</script>
 
-{% endblock %}
-
-{% block content %}
-
-<script>
   $(function() {
 {% if not contest.resource.info.standings.no_change_problem_width %}
     var problem_selector = 'tr.header-row th.problem-cell:not(.header-score):not(.problem-cell-stat), tr.header-problems th.problem-cell:not(.header-score):not(.problem-cell-stat)'
