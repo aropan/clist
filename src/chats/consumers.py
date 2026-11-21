@@ -2,90 +2,91 @@ import json
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
-from django.shortcuts import get_object_or_404
+from django.db import transaction
+from django.db.models import Subquery
 from django.utils.timezone import now
 
 from chats.models import Chat, ChatLog
 
+GENERAL_ROOM_SLUG = "general"
+GENERAL_ROOM = f"room__{GENERAL_ROOM_SLUG}"
+
 
 @database_sync_to_async
 def get_coder(user):
-    return user.coder
+    return getattr(user, "coder", None)
 
 
-def get_chat(name):
-    chat_type, chat_slug = name.split("__")
-    ret = get_object_or_404(Chat, chat_type=chat_type.upper(), slug=chat_slug)
-    return ret
-
-
-@database_sync_to_async
-def add_chat_log(chat, coder, action, context):
-    if not isinstance(chat, Chat):
-        chat = get_chat(chat)
-    ChatLog.objects.create(chat=chat, coder=coder, action=action, context=context)
+def general_chat():
+    return Chat.objects.filter(chat_type=Chat.ChatType.ROOM, slug=GENERAL_ROOM_SLUG).order_by("pk")
 
 
 @database_sync_to_async
-def get_logs(chat, from_id):
-    if not isinstance(chat, Chat):
-        chat = get_chat(chat)
-    ret = ChatLog.objects.filter(chat=chat)
-    if from_id:
-        ret = ret.filter(pk__lt=int(from_id))
-    ret = ret.order_by("-created")[:20]
-    return list(ret)
+def add_chat_log(coder, context):
+    with transaction.atomic():
+        chat = general_chat().select_for_update().first()
+        if chat is None:
+            return False
+        ChatLog.objects.create(chat=chat, coder=coder, action=context["type"], context=context)
+    return True
+
+
+@database_sync_to_async
+def get_logs(from_id):
+    logs = ChatLog.objects.filter(chat_id=Subquery(general_chat().values("pk")[:1]))
+    if from_id is not None:
+        logs = logs.filter(pk__lt=from_id)
+    return list(logs.order_by("-created")[:20])
 
 
 class ChatConsumer(AsyncWebsocketConsumer):
     async def connect(self):
-        self.room_group_name = "room__general"
-        self.user = self.scope["user"]
-        if self.user.is_authenticated:
-            self.coder = await get_coder(self.user)
-
-        # Join room group
-        await self.channel_layer.group_add(self.room_group_name, self.channel_name)
-
+        user = self.scope["user"]
+        self.coder = await get_coder(user) if user.is_authenticated else None
+        await self.channel_layer.group_add(GENERAL_ROOM, self.channel_name)
         await self.accept()
 
     async def disconnect(self, close_code):
-        # Leave room group
-        await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
+        await self.channel_layer.group_discard(GENERAL_ROOM, self.channel_name)
 
-    # Receive message from WebSocket
-    async def receive(self, text_data):
-        data = json.loads(text_data)
-        action = data.pop("action")
-        context = {
-            "type": action,
-            "chat": data["chat"],
-            "when": str(now()),
-        }
-
-        if self.user.is_authenticated:
-            context["from"] = {"coder": self.coder.username}
-        elif action not in ["get_logs"]:
+    async def receive(self, text_data=None, bytes_data=None):
+        if text_data is None:
+            return
+        try:
+            data = json.loads(text_data)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(data, dict) or data.get("chat") != GENERAL_ROOM:
             return
 
-        if action == "new_message":
-            context["message"] = data["message"]
-            await self.channel_layer.group_send(self.room_group_name, context)
-        elif action == "get_logs":
-            logs = await get_logs(data["chat"], data["id"])
-            context = [{"data": d.context, "id": d.pk} for d in logs]
+        action = data.get("action")
+        if action == "get_logs":
+            cursor = data.get("id")
+            try:
+                from_id = None if cursor in (None, "") else int(str(cursor))
+            except ValueError:
+                return
+            logs = await get_logs(from_id)
             await self.send(
                 text_data=json.dumps({
                     "type": "history",
-                    "history": context,
+                    "history": [{"data": log.context, "id": log.pk} for log in logs],
                 })
             )
-            return
-        else:
-            return
-        await add_chat_log(data["chat"], self.coder, action, context)
+        elif action == "new_message" and self.coder:
+            message = data.get("message")
+            if not isinstance(message, str) or not message:
+                return
+            context = {
+                "type": action,
+                "chat": GENERAL_ROOM,
+                "when": str(now()),
+                "from": {"coder": self.coder.username},
+                "message": message,
+            }
+            if await add_chat_log(self.coder, context):
+                await self.channel_layer.group_send(GENERAL_ROOM, context)
 
-    # Receive message from room group
     async def new_message(self, event):
-        # Send message to WebSocket
-        await self.send(text_data=json.dumps(event))
+        if event.get("chat") == GENERAL_ROOM:
+            await self.send(text_data=json.dumps(event))

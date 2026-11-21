@@ -359,6 +359,32 @@ class SettingsViewTest(TestCase):
 
         self.assert_all_tabs(response, "notifications")
 
+    def test_notification_edit_is_scoped_to_the_effective_coder(self):
+        other = Coder.objects.create(user=User.objects.create_user("other-settings-coder"), username="other-settings")
+        method = django_settings.NOTIFICATION_CONF.WEBBROWSER
+        own = Notification.objects.create(coder=self.coder, method=method, period=Notification.EVENT, before=10)
+        foreign = Notification.objects.create(coder=other, method=method, period=Notification.EVENT, before=20)
+        task = Task.objects.create(notification=foreign, message="Pending reminder")
+        foreign_state = Notification.objects.filter(pk=foreign.pk).values().get()
+        task_state = Task.objects.filter(pk=task.pk).values().get()
+        url = reverse("coder:settings", kwargs={"tab": "notifications"})
+        data = {"action": "notification", "method": method, "period": Notification.EVENT, "before": 5, "enable": "on"}
+
+        for pk in (foreign.pk, 0, "invalid", "9" * 5000):
+            assert self.client.post(url, {**data, "pk": pk}).status_code == 404
+        assert Notification.objects.filter(pk=foreign.pk).values().get() == foreign_state
+        assert Task.objects.filter(pk=task.pk).values().get() == task_state
+
+        last_time = own.last_time
+        assert self.client.post(url, {**data, "pk": own.pk}).url == url
+        own.refresh_from_db()
+        assert own.coder_id == self.coder.pk
+        assert own.before == 5
+        assert own.last_time > last_time
+
+        assert self.client.post(url, {**data, "pk": ""}, query_params={"as_coder": other.pk}).url == url
+        assert other.notification_set.exclude(pk=foreign.pk).get().before == 5
+
 
 @override_settings(DEFAULT_COUNT_QUERY_=10, DEFAULT_COUNT_LIMIT_=100, THEMES_=["default"])
 class SearchPaginationTest(SimpleTestCase):
@@ -1370,6 +1396,38 @@ class AccountBindingTest(TestCase):
                 account.refresh_from_db()
                 assert account.need_verification
         assert self.lookup.call_count == 2
+
+    def test_unlink_schedules_only_when_the_coder_relationship_is_removed(self):
+        account = Account.objects.create(
+            resource=self.resource, key="shared", updated=timezone.now() - timedelta(days=1)
+        )
+        other = Coder.objects.create(username="other-account-coder")
+        account.coders.add(other)
+        identifiers = ({"id": account.pk}, {"resource": self.resource.host, "value": account.key})
+        for identifier in identifiers:
+            with self.subTest(identifier=identifier):
+                data = {"pk": self.coder.pk, "name": "delete-account", **identifier}
+                request = self.factory.post("/settings/change/", data)
+                request.user = self.user
+                account.refresh_from_db()
+                updated = account.updated
+
+                assert change(request).status_code == 400
+                account.refresh_from_db()
+                assert account.updated == updated
+                assert list(account.coders.all()) == [other]
+
+                account.coders.add(self.coder)
+                assert change(request).status_code == 200
+                account.refresh_from_db()
+                assert account.updated > updated
+                assert list(account.coders.all()) == [other]
+
+                updated = account.updated
+                assert change(request).status_code == 400
+                account.refresh_from_db()
+                assert account.updated == updated
+        self.usage.assert_not_called()
 
     def test_another_user_cannot_reuse_discovered_account_verification(self):
         self.add_account()

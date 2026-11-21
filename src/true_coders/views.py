@@ -38,6 +38,7 @@ from django.db.models.deletion import Collector
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django.http import (
+    Http404,
     HttpResponse,
     HttpResponseBadRequest,
     HttpResponseForbidden,
@@ -1087,18 +1088,23 @@ def settings(request, tab=None):
     coder = request.as_coder or request.user.coder
     if is_notification_action:
         pk = request.POST.get("pk")
-        instance = Notification.objects.get(pk=pk) if pk else None
-        notification_form = NotificationForm(coder, request.POST, instance=instance)
-        if notification_form.is_valid():
-            notification = notification_form.save(commit=False)
-            if pk:
-                notification.last_time = timezone.now()
-            if notification.method == django_settings.NOTIFICATION_CONF.TELEGRAM and not coder.chat:
-                return HttpResponseRedirect(django_settings.HTTPS_HOST_URL_ + reverse("telegram:me"))
-            notification.coder = coder
-            notification.save()
-            request.logger.success(f"{'Updated' if pk else 'Created'} notification")
-            return HttpResponseRedirect(reverse("coder:settings", kwargs={"tab": "notifications"}))
+        with transaction.atomic():
+            try:
+                instance = get_object_or_404(coder.notification_set.select_for_update(), pk=pk) if pk else None
+            except ValueError:
+                raise Http404 from None
+            notification_form = NotificationForm(coder, request.POST, instance=instance)
+            if notification_form.is_valid():
+                notification = notification_form.save(commit=False)
+                if notification.method == django_settings.NOTIFICATION_CONF.TELEGRAM and not coder.chat:
+                    return HttpResponseRedirect(django_settings.HTTPS_HOST_URL_ + reverse("telegram:me"))
+                if instance is None:
+                    notification.coder = coder
+                else:
+                    notification.last_time = timezone.now()
+                notification.save()
+                request.logger.success(f"{'Updated' if instance else 'Created'} notification")
+                return HttpResponseRedirect(reverse("coder:settings", kwargs={"tab": "notifications"}))
     else:
         notification_form = NotificationForm(coder)
 
@@ -1871,21 +1877,20 @@ def change(request):
             logger.error(f"Error while adding account: {e}")
             return account_message("Could not add account. Please try again later.", level="danger")
     elif name == "delete-account":
+        pk = request.POST.get("id")
+        if not pk and not value:
+            return HttpResponseBadRequest("empty account value")
         try:
-            pk = request.POST.get("id")
-            if pk:
-                account = Account.objects.get(pk=int(pk))
-            else:
-                if not value:
-                    return HttpResponseBadRequest("empty account value")
-                host = request.POST.get("resource")
-                resource = Resource.objects.get(host=host)
-                account = Account.objects.get(resource=resource, key=value)
-        except Exception:
+            lookup = {"pk": int(pk)} if pk else {"resource__host": request.POST.get("resource"), "key": value}
+            with transaction.atomic():
+                account = coder.account_set.get(**lookup)
+                if not Account.coders.through.objects.select_for_update().filter(account=account, coder=coder).exists():
+                    return HttpResponseBadRequest("Account not found")
+                account.coders.remove(coder)
+                account.updated = timezone.now()
+                account.save(update_fields=["updated"])
+        except Account.DoesNotExist, ValueError:
             return HttpResponseBadRequest("Account not found")
-        account.coders.remove(coder)
-        account.updated = timezone.now()
-        account.save()
     elif name == "update-account":
         try:
             pk = request.POST.get("id")
