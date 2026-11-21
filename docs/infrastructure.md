@@ -159,10 +159,10 @@ profile. Check active RQ jobs before intentionally recreating `prod`; interrupte
 can be restored from Redis but may need to be requeued if RQ marks them abandoned.
 
 Runtime services use a mix of version channels and pinned releases in
-[`docker-compose.yml`](../docker-compose.yml): Redis, Netdata, pgAdmin and
-Bugsink follow a major release; Grafana, Loki and Healthchecks follow a minor
-release; Certbot is pinned to a version and digest, and Alloy to an exact
-version tag. A routine `up` reuses locally available images and the build cache.
+[`docker-compose.yml`](../docker-compose.yml): Redis, Netdata and pgAdmin follow a
+major release; Grafana, Loki and Healthchecks follow a minor release; Certbot is
+pinned to a version and digest, and Bugsink and Alloy to exact version tags.
+A routine `up` reuses locally available images and the build cache.
 Refresh runtime and base images explicitly, then recreate affected containers:
 
 ```bash
@@ -176,6 +176,9 @@ including Alloy's exact version tag, can be republished; the `pull` command
 above may then fetch a different image without a Compose change. Certbot's
 digest keeps its image content fixed until the digest is updated in Compose.
 The Python application base remains pinned to its tested patch and digest.
+
+Provision the Bugsink dashboard's read-only PostgreSQL access with
+`docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d bugsink' < config/grafana/bugsink-reader.sql`.
 
 Grafana stores its SQLite database, users, plugins, and unified-storage data in
 `grafana_data`. Before a Grafana major upgrade, stop only Grafana and make a cold

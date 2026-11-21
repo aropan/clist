@@ -107,7 +107,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
   bugsink:
-    image: bugsink/bugsink:2
+    image: bugsink/bugsink:2.6.3
     networks:
       - clist_network
     volumes:

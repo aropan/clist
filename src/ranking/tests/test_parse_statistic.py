@@ -6,15 +6,19 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.error import HTTPError
 
+import sentry_sdk
 from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 from clist.models import Contest, Resource
 from clist.templatetags.extras import md_url_text
 from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from notification.models import Subscription, Task
+from pyclist.sentry import tag_parser_event
 from ranking.management.commands import parse_statistic
 from ranking.management.commands.calculate_rating_prediction import ELO_MMR_RATING_FIELDS
 from ranking.management.commands.parse_statistic import Command, get_standings_log_summary, log_long_operation
@@ -23,9 +27,24 @@ from ranking.models import Account, AccountRenaming, AccountType, Module, Statis
 from ranking.tests import test_calculate_rating_prediction
 from ranking.utils import rename_account
 from true_coders.models import Coder
+from utils.requester import FailOnGetResponse
 
 
 class ParseStatisticDiagnosticsTest(SimpleTestCase):
+    def test_uncaught_rq_failure_keeps_parser_tags_after_the_scope_exits(self):
+        job = {
+            "func": "django.core.management.call_command",
+            "args": ["parse_accounts_infos"],
+            "kwargs": {"resources": ["example.org"]},
+        }
+        error = RuntimeError("parser failed")
+        error.__cause__ = HTTPError("https://example.org", 429, "Too Many Requests", {}, None)
+        hint = {"exc_info": (RuntimeError, error, None)}
+        event = tag_parser_event({"extra": {"rq-job": job}}, hint)
+        assert event["tags"] == {"command": "parse_accounts_infos", "resource": "example.org", "http_status": "429"}
+        job["args"] = ["sendout_tasks"]
+        assert "tags" not in tag_parser_event({"extra": {"rq-job": job}}, hint)
+
     def test_legacy_channel_handler_and_tqdm_monkeypatch_are_removed(self):
         assert not hasattr(parse_statistic, "ChannelLayerHandler")
         assert not hasattr(parse_statistic, "_tqdm")
@@ -186,6 +205,38 @@ class ParseStatisticConcurrencyTest(TestCase):
         self.contest.refresh_from_db()
         assert self.contest.submissions_info == {}
         assert not Statistics.objects.filter(contest=self.contest).exists()
+
+    def test_bugsink_tags_follow_parser_errors_only(self):
+        events = []
+
+        def collect(event, hint):
+            events.append(tag_parser_event(event, hint).get("tags", {}))
+
+        class Statistic(BaseModule):
+            def get_standings(self, **kwargs):
+                raise FailOnGetResponse(HTTPError("https://example.org", 403, "Forbidden", {}, None))
+
+            @staticmethod
+            def get_users_infos(**kwargs):
+                raise ValueError("missing account")
+
+        client = sentry_sdk.Client(
+            dsn="http://public@localhost/1",
+            default_integrations=False,
+            integrations=[LoggingIntegration(event_level=logging.ERROR)],
+            before_send=collect,
+        )
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_client(client)
+            self.run_with_plugin(Statistic)
+            with mock.patch.object(Resource, "plugin", SimpleNamespace(Statistic=Statistic)):
+                call_command("parse_accounts_infos", resources=[self.resource.host], all=True, stdout=io.StringIO())
+            sentry_sdk.capture_message("outside the parser")
+        assert events == [
+            {"command": "parse_statistic", "resource": self.resource.host, "http_status": "403"},
+            {"command": "parse_accounts_infos", "resource": self.resource.host},
+            {},
+        ]
 
     def test_completed_result_does_not_append_applied_name_override(self):
         self.contest.info["additions"] = {

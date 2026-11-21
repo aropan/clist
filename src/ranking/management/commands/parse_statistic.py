@@ -23,6 +23,7 @@ from time import monotonic
 
 import arrow
 import django_rq
+import sentry_sdk
 from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
@@ -228,6 +229,7 @@ class Command(BaseCommand):
         parser.add_argument("--clear-submissions-info", action="store_true")
         parser.add_argument("--split-by-resource", action="store_true", help="Separately for each resource")
 
+    @sentry_sdk.isolation_scope()
     def parse_statistic(
         self,
         contests,
@@ -266,6 +268,7 @@ class Command(BaseCommand):
         split_by_resource=None,
         live_event_log=None,
     ) -> ParseStatisticResult | None:
+        sentry_sdk.set_tag("command", "parse_statistic")
         now = timezone_now()
         stage_delay = timedelta(days=1)
 
@@ -398,6 +401,7 @@ class Command(BaseCommand):
                 break
 
             resource = contest.resource
+            sentry_sdk.set_tag("resource", resource.host)
             if not hasattr(resource, "module"):
                 self.logger.warning(f"contest = {contest}")
                 self.logger.warning(f"resource = {resource}")
@@ -2266,6 +2270,7 @@ class Command(BaseCommand):
             if specific_users and not is_live_contest_event_log:
                 event_log.delete()
             self.logger.info(f"log_counter = {dict(contest_log_counter)}")
+        sentry_sdk.get_isolation_scope().remove_tag("resource")
         if error_counter:
             self.logger.info(f"error_counter = {dict(error_counter)}")
 

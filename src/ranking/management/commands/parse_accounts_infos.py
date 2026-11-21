@@ -7,6 +7,7 @@ from logging import getLogger
 
 import arrow
 import django_rq
+import sentry_sdk
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
 from django.db import transaction
@@ -144,7 +145,9 @@ class Command(BaseCommand):
                 parse_result.update_event_log(live_event_log)
                 live_session.status(parse_result.status, parse_result.message)
 
+    @sentry_sdk.isolation_scope()
     def _parse_accounts_infos(self, args, resources, live_event_log=None):
+        sentry_sdk.set_tag("command", "parse_accounts_infos")
         parse_result = ParseAccountsInfosResult()
         has_custom_params = args.query or args.limit or args.all
         regular_update = not has_custom_params
@@ -155,6 +158,7 @@ class Command(BaseCommand):
         n_resource = 0
         active_resources = []
         for resource in resources:
+            sentry_sdk.set_tag("resource", resource.host)
             resource_info = resource.info.get("accounts", {})
             if resource_info.get("skip"):
                 continue
@@ -489,6 +493,7 @@ class Command(BaseCommand):
             if update_submissions_info.get("n_subscriptions"):
                 send_messages()
 
+        sentry_sdk.get_isolation_scope().remove_tag("resource")
         if args.split_by_resource:
             queue = django_rq.get_queue("parse_accounts")
             for resource in active_resources:

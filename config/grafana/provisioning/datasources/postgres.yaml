@@ -21,3 +21,19 @@ datasources:
       connMaxLifetime: 14400
       postgresVersion: 1400
       timescaledb: false
+
+  - name: Bugsink PostgreSQL
+    uid: bugsink-postgres
+    type: postgres
+    access: proxy
+    url: db:5432
+    user: grafana_reader
+    editable: false
+    secureJsonData:
+      password: $GF_POSTGRES_READER_PASSWORD
+    jsonData:
+      database: bugsink
+      sslmode: disable
+      maxOpenConns: 2
+      maxIdleConns: 1
+      maxIdleConnsAuto: false

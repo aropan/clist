@@ -1,0 +1,117 @@
+{
+  "uid": "bugsink",
+  "title": "Bugsink",
+  "tags": ["bugsink", "provisioned"],
+  "schemaVersion": 39,
+  "editable": false,
+  "timezone": "browser",
+  "time": {"from": "now-7d", "to": "now"},
+  "refresh": "5m",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Events per hour",
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "bugsink-postgres"},
+      "gridPos": {"x": 0, "y": 0, "w": 24, "h": 8},
+      "fieldConfig": {"defaults": {"decimals": 0, "min": 0, "custom": {"drawStyle": "bars", "fillOpacity": 70}}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A", "format": "time_series", "rawQuery": true,
+          "rawSql": "SELECT $__timeGroupAlias(bucket, '1h', 0), sum(events)::bigint AS events FROM grafana.issue_hours WHERE $__timeFilter(bucket) GROUP BY 1 ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Most frequent open issues in this period",
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "bugsink-postgres"},
+      "gridPos": {"x": 0, "y": 18, "w": 12, "h": 10},
+      "fieldConfig": {
+        "defaults": {"custom": {"minWidth": 64, "wrapText": true}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "Issue"}, "properties": [
+            {"id": "custom.width", "value": 104},
+            {"id": "links", "value": [{"title": "Open in Bugsink", "url": "https://bugsink.clist.by/issues/issue/${__data.fields.ID}/event/last/", "targetBlank": true}]}
+          ]},
+          {"matcher": {"id": "byName", "options": "Events"}, "properties": [{"id": "custom.width", "value": 64}]},
+          {"matcher": {"id": "byName", "options": "ID"}, "properties": [{"id": "custom.hidden", "value": true}]}
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A", "format": "table", "rawQuery": true,
+          "rawSql": "SELECT 'CLIST-' || issue_number AS \"Issue\", error_type AS \"Type\", sum(events)::bigint AS \"Events\", id::text AS \"ID\" FROM grafana.issue_hours WHERE $__timeFilter(bucket) AND NOT is_resolved AND NOT is_muted GROUP BY id, issue_number, error_type ORDER BY \"Events\" DESC, issue_number LIMIT 20"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Standings parser errors by resource",
+      "description": "Retained parse_statistic events, grouped by resource and HTTP status.",
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "bugsink-postgres"},
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 10},
+      "fieldConfig": {
+        "defaults": {"custom": {"filterable": true, "minWidth": 64, "wrapText": true}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "HTTP"}, "properties": [{"id": "custom.width", "value": 68}]},
+          {"matcher": {"id": "byName", "options": "Count"}, "properties": [
+            {"id": "custom.width", "value": 52}, {"id": "custom.filterable", "value": false}
+          ]}
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A", "format": "table", "rawQuery": true,
+          "rawSql": "SELECT resource AS \"Resource\", http_status AS \"HTTP\", count(*) AS \"Count\" FROM grafana.parser_events WHERE $__timeFilter(digested_at) AND command = 'parse_statistic' GROUP BY resource, http_status ORDER BY \"Count\" DESC, resource, http_status"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Account parser errors by resource",
+      "description": "Retained parse_accounts_infos events, grouped by resource and HTTP status.",
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "bugsink-postgres"},
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 10},
+      "fieldConfig": {
+        "defaults": {"custom": {"filterable": true, "minWidth": 64, "wrapText": true}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "HTTP"}, "properties": [{"id": "custom.width", "value": 68}]},
+          {"matcher": {"id": "byName", "options": "Count"}, "properties": [
+            {"id": "custom.width", "value": 52}, {"id": "custom.filterable", "value": false}
+          ]}
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A", "format": "table", "rawQuery": true,
+          "rawSql": "SELECT resource AS \"Resource\", http_status AS \"HTTP\", count(*) AS \"Count\" FROM grafana.parser_events WHERE $__timeFilter(digested_at) AND command = 'parse_accounts_infos' GROUP BY resource, http_status ORDER BY \"Count\" DESC, resource, http_status"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "HTTP 403 by resource",
+      "description": "For 17 Sep–16 Nov 2026 UTC, Events uses Bugsink hourly totals reconciled with production parser logs. Outside this period it counts retained tagged events. Retained counts the events searchable in Bugsink. Time selection uses UTC hour buckets.",
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "bugsink-postgres"},
+      "gridPos": {"x": 12, "y": 18, "w": 12, "h": 10},
+      "fieldConfig": {
+        "defaults": {"custom": {"minWidth": 64, "wrapText": true}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "Events"}, "properties": [{"id": "custom.width", "value": 64}]},
+          {"matcher": {"id": "byName", "options": "Retained"}, "properties": [{"id": "custom.width", "value": 76}]}
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A", "format": "table", "rawQuery": true,
+          "rawSql": "WITH tagged AS (SELECT date_trunc('hour', digested_at) AS bucket, command, resource FROM grafana.parser_events WHERE http_status = '403'), retained AS (SELECT bucket, command, resource, count(*) AS n FROM tagged WHERE $__timeFilter(bucket) GROUP BY bucket, command, resource), history AS (SELECT * FROM grafana.parser_403_hours WHERE $__timeFilter(bucket)) SELECT resource AS \"Resource\", sum(coalesce(history.events, retained.n))::bigint AS \"Events\", coalesce(sum(retained.n), 0)::bigint AS \"Retained\" FROM history FULL JOIN retained USING (bucket, command, resource) GROUP BY resource ORDER BY \"Events\" DESC, resource"
+        }
+      ]
+    }
+  ]
+}

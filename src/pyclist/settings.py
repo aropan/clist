@@ -28,6 +28,7 @@ from sentry_sdk.integrations.logging import LoggingIntegration
 from stringcolor import cs
 
 from pyclist import conf
+from pyclist.sentry import tag_parser_event
 
 # disable UnorderedObjectListWarning when using autocomplete_fields
 warnings.filterwarnings("ignore", category=UnorderedObjectListWarning)
@@ -1144,6 +1145,7 @@ FORM_LOGOUT_DELAY_IN_MINUTES = 10
 if not DEBUG:
     sentry_sdk.init(
         dsn=env("SENTRY_DSN"),
+        before_send=tag_parser_event,
         integrations=[
             DjangoIntegration(),
             LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
