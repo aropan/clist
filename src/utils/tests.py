@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import requests
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.sessions.models import Session
@@ -30,6 +31,7 @@ from pyclist.decorators import analyze_db_queries
 from utils import is_interactive
 from utils.chart import make_chart
 from utils.db import get_order_by
+from utils.proxy_list import ProxyList
 from utils.requester import requester
 from utils.rq import get_resource_job_id, is_job_active, is_job_id_active
 from utils.strings import split_team_name_and_members
@@ -94,6 +96,67 @@ class RequesterGetUrlTest(SimpleTestCase):
                 self.requester.opener.open.reset_mock()
                 self.requester.opener.open.side_effect = error
                 assert self.requester.geturl("https://example.com") is None
+
+
+class ProxyListTest(SimpleTestCase):
+    def test_html_selects_proxy_table_and_supports_address_formats(self):
+        for headers, address in (
+            (("IP Address", "Port", "Https"), "<td>192.0.2.1</td><td>8080</td>"),
+            (("IP:Port", "Https"), "<td>192.0.2.1:8080</td>"),
+            (("IP Address", "Port", "Type"), "<td>192.0.2.1</td><td>8080</td>"),
+        ):
+            with self.subTest(headers=headers):
+                header = "".join(f"<th>{name}</th>" for name in headers)
+                page = f"""
+                    <table><tr><th>IP : Port</th><th>Country</th><th>Checked</th></tr>
+                        <tr><td>192.0.2.2:3128</td><td>NL</td><td>9 secs</td></tr></table>
+                    <table><tr>{header}</tr>
+                        <tr>{address}<td>{"HTTPS" if headers[-1] == "Type" else "yes"}</td></tr>
+                        <tr>{address}<td>{"HTTP" if headers[-1] == "Type" else "no"}</td></tr></table>
+                    <table><tr>{header}</tr><tr>{address}<td>yes</td></tr></table>
+                """
+                with mock.patch("utils.proxy_list.requests.get", return_value=mock.Mock(content=page.encode())):
+                    proxies = list(ProxyList._get_proxy_from_html())
+
+                assert proxies == [
+                    {"addr": "192.0.2.1", "port": "8080", "source": source}
+                    for source in ("free-proxy-list.net", "sslproxies.org")
+                ]
+
+    def test_get_continues_with_remaining_sources_after_errors(self):
+        page = b"""
+            <table><tr><th>IP Address</th><th>Port</th><th>Https</th></tr>
+                <tr><td>192.0.2.1</td><td>8080</td><td>yes</td></tr></table>
+        """
+        for failure in (
+            requests.ConnectionError("unavailable"),
+            mock.Mock(raise_for_status=mock.Mock(side_effect=requests.HTTPError("503"))),
+            mock.Mock(
+                content=b"<table><tr><th>IP Address</th><th>Country</th></tr>"
+                b"<tr><td>192.0.2.1</td><td>NL</td></tr></table>"
+            ),
+        ):
+            with self.subTest(failure=failure):
+                responses = [
+                    failure,
+                    mock.Mock(content=page),
+                    mock.Mock(json=mock.Mock(return_value={"proxies": [{}]})),
+                    mock.Mock(json=mock.Mock(return_value={"data": [{"ip": "192.0.2.2", "port": "3128"}]})),
+                    requests.ConnectionError("unavailable"),
+                    mock.Mock(text="invalid\n192.0.2.3:8118\n"),
+                ]
+                with (
+                    mock.patch("utils.proxy_list.getenv", return_value=None),
+                    mock.patch("utils.proxy_list.requests.get", side_effect=responses),
+                    self.assertLogs(level="WARNING"),
+                ):
+                    proxies = ProxyList.get()
+
+                assert sorted((proxy.addr, proxy.port, proxy.source) for proxy in proxies) == [
+                    ("192.0.2.1", "8080", "sslproxies.org"),
+                    ("192.0.2.2", "3128", "proxylist.geonode.com"),
+                    ("192.0.2.3", "8118", "TheSpeedX/PROXY-List"),
+                ]
 
 
 class PostgresIContainsTest(SimpleTestCase):

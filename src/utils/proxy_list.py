@@ -38,20 +38,27 @@ class ProxyList:
         ]
         for url in urls:
             source = url.split("/")[2]
-            response = requests.get(url)
-            header_mapping = {"IP Address": "ip"}
-            table = ParsedTable(response.content, header_mapping=header_mapping)
-            table = [{k.lower(): v.value for k, v in row.items()} for row in table]
-            for row in table:
-                is_https = None
-                if "https" in row:
-                    is_https = row["https"].lower() in {"true", "1", "t", "y", "yes"}
-                elif "type" in row:
-                    is_https = row["type"].lower() in {"https"}
-                else:
-                    raise ValueError(f"Unknown proxy type in {row}")
-                if is_https:
-                    yield Proxy(proxy=f"{row['ip']}:{row['port']}", source=source)
+            try:
+                response = requests.get(url, timeout=10)
+                response.raise_for_status()
+                table = ParsedTable(
+                    response.content,
+                    xpath="(//table[.//th[normalize-space()='IP Address' or normalize-space()='IP:Port']])[1]//tr",
+                    header_mapping={"IP Address": "ip", "IP:Port": "proxy"},
+                )
+                for row in table:
+                    row = {k.lower(): v.value for k, v in row.items()}
+                    if "https" in row:
+                        is_https = row["https"].lower() in {"true", "1", "t", "y", "yes"}
+                    elif "type" in row:
+                        is_https = row["type"].lower() == "https"
+                    else:
+                        raise ValueError(f"Unknown proxy type in {row}")
+                    if is_https:
+                        proxy = row.get("proxy") or f"{row['ip']}:{row['port']}"
+                        yield Proxy(proxy=proxy, source=source)
+            except Exception as e:
+                logging.warning(f"Failed to get proxies from {url}: {e}")
 
     @staticmethod
     def _get_proxy_from_json():
@@ -68,14 +75,14 @@ class ProxyList:
         for url, key in urls:
             source = url.split("/")[2]
             try:
-                response = requests.get(url)
+                response = requests.get(url, timeout=10)
+                response.raise_for_status()
                 table = response.json()
                 table = table[key]
+                for row in table:
+                    yield Proxy(proxy=f"{row['ip']}:{row['port']}", source=source)
             except Exception as e:
                 logging.warning(f"Failed to get proxies from {url}: {e}")
-                continue
-            for row in table:
-                yield Proxy(proxy=f"{row['ip']}:{row['port']}", source=source)
 
     @staticmethod
     def _get_proxy_from_text():
@@ -85,10 +92,14 @@ class ProxyList:
         ]
         for url in urls:
             source = "/".join(url.split("/")[3:5])
-            response = requests.get(url)
-            for line in response.text.strip().split("\n"):
-                if ProxyList.is_proxy(line.strip()):
-                    yield Proxy(proxy=line.strip(), source=source)
+            try:
+                response = requests.get(url, timeout=10)
+                response.raise_for_status()
+                for line in response.text.strip().split("\n"):
+                    if ProxyList.is_proxy(line.strip()):
+                        yield Proxy(proxy=line.strip(), source=source)
+            except Exception as e:
+                logging.warning(f"Failed to get proxies from {url}: {e}")
 
     @staticmethod
     def get():
