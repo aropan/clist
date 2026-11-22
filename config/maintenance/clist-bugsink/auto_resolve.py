@@ -74,11 +74,9 @@ class ApiClient:
             # Keep all authenticated requests on the configured internal endpoint.
             path = parsed.path + ("?" + parsed.query if parsed.query else "")
 
-    def get_issue(self, issue_id):
-        return self.request(f"{ISSUES_PATH}{issue_id}/")
-
-    def resolve(self, issue_id):
-        return self.request(f"{ISSUES_PATH}{issue_id}/resolve/", "POST")
+    def resolve_if_stale(self, issue_id, project_id, cutoff):
+        query = urllib.parse.urlencode({"project": project_id, "cutoff": cutoff.isoformat()})
+        return self.request(f"/clist/issues/{issue_id}/resolve-if-stale/?{query}", "POST")
 
 
 def parse_timestamp(value):
@@ -125,10 +123,10 @@ def resolve_stale(client, project_id, months, *, dry_run=False, now=None):
     if dry_run:
         return summary
     for issue_id in candidates:
-        if not is_stale(client.get_issue(issue_id), project_id, cutoff):
+        result = client.resolve_if_stale(issue_id, project_id, cutoff)
+        if result.get("skipped") is True:
             summary["skipped"] += 1
             continue
-        result = client.resolve(issue_id)
         if not result["is_resolved"] or not result["is_resolved_unconditionally"]:
             raise ApiError("Resolve did not enable regression tracking")
         summary["resolved"] += 1

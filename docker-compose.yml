@@ -112,6 +112,7 @@ services:
       - clist_network
     volumes:
       - ./config/bugsink/clist_settings.py:/app/clist_settings.py:ro
+      - ./config/bugsink/clist_api.py:/app/clist_api.py:ro
     environment:
       - DJANGO_SETTINGS_MODULE=clist_settings
     env_file:

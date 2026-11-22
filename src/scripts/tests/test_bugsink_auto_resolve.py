@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -31,8 +32,7 @@ def api():
     client = Mock(spec=auto_resolve.ApiClient)
     client.get_project.return_value = {"slug": "clist"}
     client.iter_issues.side_effect = lambda project: iter([issue.copy()])
-    client.get_issue.side_effect = lambda issue_id: issue.copy()
-    client.resolve.return_value = {**issue, "is_resolved": True, "is_resolved_unconditionally": True}
+    client.resolve_if_stale.return_value = {**issue, "is_resolved": True, "is_resolved_unconditionally": True}
     return client, issue
 
 
@@ -42,16 +42,18 @@ def test_resolve_inactive_issue(api, dry_run):
     summary = auto_resolve.resolve_stale(client, 1, 2, dry_run=dry_run, now=NOW)
     assert summary["candidates"] == 1
     assert summary["resolved"] == int(not dry_run)
-    assert client.resolve.call_count == int(not dry_run)
-    assert client.get_issue.call_count == int(not dry_run)
+    if dry_run:
+        client.resolve_if_stale.assert_not_called()
+    else:
+        client.resolve_if_stale.assert_called_once_with("sample", 1, datetime(2026, 9, 17, tzinfo=UTC))
 
 
-def test_issue_that_recurred_before_preflight_is_skipped(api):
-    client, issue = api
-    client.get_issue.side_effect = lambda issue_id: {**issue, "last_seen": NOW.isoformat()}
+def test_issue_that_recurred_before_resolve_is_skipped(api):
+    client, _ = api
+    client.resolve_if_stale.return_value = {"skipped": True}
     summary = auto_resolve.resolve_stale(client, 1, 2, now=NOW)
     assert summary["skipped"] == 1
-    client.resolve.assert_not_called()
+    assert summary["resolved"] == 0
 
 
 @pytest.mark.parametrize(
@@ -64,6 +66,10 @@ def test_interrupted_response_fails_run_without_compensating_actions(api, failur
     transport = auto_resolve.ApiClient("http://bugsink:8000", "https://bugsink.clist.by", "test-token")
 
     def committed_response(request, timeout):
+        assert request.method == "POST"
+        url = urlsplit(request.full_url)
+        assert url.path == "/clist/issues/sample/resolve-if-stale/"
+        assert parse_qs(url.query) == {"project": ["1"], "cutoff": ["2026-09-17T00:00:00+00:00"]}
         issue.update(last_seen=NOW.isoformat(), is_resolved=True, is_resolved_unconditionally=True)
         if isinstance(failure, bytes):
             return io.BytesIO(failure)
@@ -72,11 +78,10 @@ def test_interrupted_response_fails_run_without_compensating_actions(api, failur
         return response
 
     transport.opener.open = Mock(side_effect=committed_response)
-    client.resolve.side_effect = transport.resolve
+    client.resolve_if_stale.side_effect = transport.resolve_if_stale
     with pytest.raises(auto_resolve.ApiError, match="API unavailable or invalid JSON"):
         auto_resolve.resolve_stale(client, 1, 2, now=NOW)
     transport.opener.open.assert_called_once()
-    assert client.get_issue.call_count == 1
     assert issue["is_resolved"]
     assert auto_resolve.resolve_stale(client, 1, 2, now=NOW)["candidates"] == 0
 
