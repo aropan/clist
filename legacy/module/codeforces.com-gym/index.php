@@ -25,9 +25,7 @@ if (!count($preparers)) {
 
 $url = 'https://codeforces.com/api/contest.list?gym=true&lang=en';
 
-curl_setopt($CID, CURLOPT_TIMEOUT, 45);
-$json = curlexec($url, null, ['json_output' => true]);
-curl_setopt($CID, CURLOPT_TIMEOUT, 15);
+$json = curlexec($url, null, ['json_output' => true, 'timeout' => 45]);
 if (!is_array($json)) {
     return;
 }

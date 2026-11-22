@@ -130,7 +130,6 @@ function schedule_curl_handle(): CurlHandle
         CURLOPT_PROTOCOLS_STR => 'http,https',
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
-        CURLOPT_TIMEOUT => 15,
         CURLOPT_USERAGENT => $USER_AGENT,
         CURLOPT_ENCODING => 'gzip',
     ]);
@@ -166,7 +165,7 @@ function schedule_http_origin($url): ?array
     return [$scheme, strtolower($parts['host']), $parts['port'] ?? ($scheme === 'https' ? 443 : 80)];
 }
 
-function schedule_curl_cli($url, $postfields, $headers, $params): array
+function schedule_curl_cli($url, $postfields, $headers, $params, int $timeout_ms): array
 {
     $command = 'curl -q -s --globoff';
     $command .= isset($params['no_header']) ? '' : ' -i';
@@ -186,6 +185,7 @@ function schedule_curl_cli($url, $postfields, $headers, $params): array
     if (isset($params['curl_args_file']) && is_file($params['curl_args_file'])) {
         $command .= ' ' . trim(file_get_contents($params['curl_args_file']));
     }
+    $command .= sprintf(' --max-time %.3F', $timeout_ms / 1000);
     $command .= ' --no-location --no-insecure --proto =http,https --url ' . escapeshellarg($url);
     $command .= ' --write-out ' . escapeshellarg("\n%{exitcode} %{http_code} %{redirect_url}");
     $output = shell_exec($command) ?? '';
@@ -209,8 +209,14 @@ function schedule_http_fetch($url, $postfields, $params): array
     $pinned = isset($params['credential_origin']);
     $credential_origin = $pinned ? schedule_http_origin($params['credential_origin']) : null;
     $https_only = $pinned || !empty($params['https_only']);
+    $deadline = hrtime(true) + ($params['timeout'] ?? 15) * 1_000_000_000;
     $target = $url;
     for ($hop = 0; $hop <= 30; $hop++) {
+        $timeout_ms = (int) (($deadline - hrtime(true)) / 1_000_000);
+        if ($timeout_ms <= 0) {
+            logmsg('Schedule request timed out');
+            return [false, 0, $target];
+        }
         $origin = schedule_http_origin($target);
         $same_origin = $origin === $initial_origin;
         if (!$origin || ($https_only && $origin[0] !== 'https') || ($pinned && $origin !== $credential_origin)
@@ -225,12 +231,13 @@ function schedule_http_fetch($url, $postfields, $params): array
         }
         if (!empty($params['with_curl'])) {
             $cli_params = $same_origin ? $params : array_intersect_key($params, ['no_body' => true, 'no_header' => true]);
-            [$page, $status, $redirect] = schedule_curl_cli($target, $postfields, $headers, $cli_params);
+            [$page, $status, $redirect] = schedule_curl_cli($target, $postfields, $headers, $cli_params, $timeout_ms);
         } else {
             // The shared handle carries the cookie jar. Use a fresh handle when leaving the origin.
             $handle = $same_origin ? $CID : schedule_curl_handle();
             curl_setopt_array($handle, [
                 CURLOPT_URL => $target,
+                CURLOPT_TIMEOUT_MS => $timeout_ms,
                 CURLOPT_HTTPHEADER => $headers,
                 CURLOPT_HEADER => !isset($params['no_header']),
                 CURLOPT_POST => $postfields !== null,
