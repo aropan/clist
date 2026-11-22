@@ -863,6 +863,11 @@ class requester:
             return self.proxer.fail(proxy=proxy or self.proxy, force=force) and not self.proxer.without_new_proxy
         return False
 
+    def _replace_safe_proxy(self, proxy):
+        with suppress(NotFoundProxy, ProxyLimitReached):
+            self.proxy_fail(proxy, force=True)
+        return self.proxy
+
     def _declared_charset(self, data, content_type):
         headers = Message()
         headers["Content-Type"] = content_type or ""
@@ -883,19 +888,36 @@ class requester:
         return None
 
     def get_safe(
-        self, url, *, allowed_origins, with_cookies=False, post=None, method=None, max_bytes=4 * 1024 * 1024, timeout=15
+        self,
+        url,
+        *,
+        allowed_origins,
+        with_cookies=False,
+        with_proxy=False,
+        post=None,
+        method=None,
+        max_bytes=4 * 1024 * 1024,
+        timeout=15,
     ):
-        """Return a bounded Response. Opt in to the requester's cookies and navigation state."""
+        """Return a bounded Response. Opt in to the requester's session or configured proxy."""
         if method is None:
             method = "POST" if post is not None else "GET"
         if method not in ("GET", "HEAD", "POST") or (post is not None and method != "POST"):
             raise ValueError("Invalid external request method")
-        if (with_cookies or post is not None) and allowed_origins is None:
-            raise UnsafeURL("Cookies and form data require an explicit origin allowlist")
+        if (with_cookies or with_proxy or post is not None) and allowed_origins is None:
+            raise UnsafeURL("Cookies, proxies and form data require an explicit origin allowlist")
         try:
             if with_cookies:
                 url = urllib.parse.urljoin(self.last_url, url)
-            with _session_for(url, allowed_origins, max_bytes, timeout) as session:
+            proxy = self.proxy if with_proxy else None
+            replace_proxy = self._replace_safe_proxy if proxy else None
+            budget = RequestBudget(timeout)
+            with (
+                budget.activate(),
+                _session_for(
+                    url, allowed_origins, max_bytes, budget.deadline, proxy=proxy, replace_proxy=replace_proxy
+                ) as session,
+            ):
                 if with_cookies:
                     session.cookies = self.cookiejar
                 response = session.request(method, url, data=post, stream=True)
@@ -905,6 +927,8 @@ class requester:
                 self.last_url = response.url
                 self.last_page = response.text
             return response
+        except ResponseLimitError as error:
+            raise ExternalRequestError("External download timed out") from error
         except (OSError, ValueError, http.client.HTTPException, urllib3.exceptions.HTTPError) as error:
             raise ExternalRequestError("Unable to download external content") from error
 

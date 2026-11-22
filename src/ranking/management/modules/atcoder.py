@@ -87,7 +87,7 @@ class Statistic(BaseModule):
             origins = kwargs.pop("safe_origins")
 
             def get(url, post=None):
-                return req.get_safe(url, post=post, allowed_origins=origins, with_cookies=True).text
+                return req.get_safe(url, post=post, allowed_origins=origins, with_cookies=True, with_proxy=True).text
 
         else:
             get = req.get

@@ -63,6 +63,129 @@ class SafeHttpTest(SimpleTestCase):
                     REQ.get_safe("https://judge.example/", allowed_origins=None)
         self.socket.assert_not_called()
 
+    def test_proxy_tries_next_validated_ip_with_original_tls_hostname(self):
+        client = requester.__new__(requester)
+        client.proxy = "proxy.example:8080"
+        addresses = ["93.184.216.34", "93.184.216.35"]
+        self.dns.side_effect = [[dns_answer(ip) for ip in addresses], [dns_answer("127.0.0.1", 8080)]]
+        self.conn._tunnel.side_effect = [OSError("First IP unreachable"), None]
+
+        response = client.get_safe(
+            "https://judge.example/source", allowed_origins=["https://judge.example"], with_proxy=True
+        )
+
+        assert response.content == b"ok"
+        assert self.socket.return_value.connect.call_args_list == [mock.call(("127.0.0.1", 8080))] * 2
+        assert self.conn.set_tunnel.call_args_list == [mock.call(ip, 443, headers={}) for ip in addresses]
+        self.tls.assert_called_once()
+        assert self.tls.call_args.kwargs["server_hostname"] == "judge.example"
+        assert self.conn.request.call_args.kwargs["headers"]["Host"] == "judge.example"
+
+    def test_connect_timeout_switches_proxy_with_remaining_deadline(self):
+        client = requester.__new__(requester)
+        client.proxy = "proxy.example:8080"
+        addresses = [dns_answer("93.184.216.34"), dns_answer("93.184.216.35")]
+        self.dns.side_effect = [addresses, [dns_answer("127.0.0.1", 8080)], [dns_answer("127.0.0.1", 8081)]]
+        now = 100
+
+        def wait_for_connect():
+            nonlocal now
+            if client.proxy == "proxy.example:8080":
+                now += self.conn.sock.settimeout.call_args.args[0]
+                raise TimeoutError("Proxy did not answer CONNECT")
+
+        def rotate(*args, **kwargs):
+            client.proxy = "proxy.example:8081"
+
+        self.conn._tunnel.side_effect = wait_for_connect
+        with (
+            mock.patch("utils.http_limits.monotonic", side_effect=lambda: now),
+            mock.patch("utils.requester.safe.monotonic", side_effect=lambda: now),
+            mock.patch.object(client, "proxy_fail", side_effect=rotate) as proxy_fail,
+        ):
+            response = client.get_safe(
+                "https://judge.example/source", allowed_origins=["https://judge.example"], with_proxy=True, timeout=8
+            )
+
+        assert response.content == b"ok"
+        proxy_fail.assert_called_once_with("proxy.example:8080", force=True)
+        assert self.socket.return_value.connect.call_args_list == [
+            mock.call(("127.0.0.1", port)) for port in (8080, 8081)
+        ]
+        self.socket.return_value.settimeout.assert_called_with(3)
+
+    def test_proxy_failover_after_tls_reset(self):
+        client = requester.__new__(requester)
+        client.proxy = "proxy.example:8080"
+        addresses = [dns_answer("93.184.216.34"), dns_answer("93.184.216.35")]
+        self.dns.side_effect = [addresses, [dns_answer("127.0.0.1", 8080)], [dns_answer("127.0.0.1", 8081)]]
+        self.tls.side_effect = [ConnectionResetError(), self.tls.return_value]
+
+        def rotate(*args, **kwargs):
+            client.proxy = "proxy.example:8081"
+
+        with mock.patch.object(client, "proxy_fail", side_effect=rotate) as proxy_fail:
+            response = client.get_safe(
+                "https://judge.example/source", allowed_origins=["https://judge.example"], with_proxy=True
+            )
+
+        assert response.content == b"ok"
+        proxy_fail.assert_called_once_with("proxy.example:8080", force=True)
+        assert self.socket.return_value.connect.call_args_list == [
+            mock.call(("127.0.0.1", port)) for port in (8080, 8081)
+        ]
+        self.conn.request.assert_called_once()
+
+    def test_proxy_does_not_retry_an_invalid_certificate(self):
+        client = requester.__new__(requester)
+        client.proxy = "proxy.example:8080"
+        addresses = [dns_answer("93.184.216.34"), dns_answer("93.184.216.35")]
+        self.dns.side_effect = [addresses, [dns_answer("127.0.0.1", 8080)]]
+        error = ssl.SSLCertVerificationError("Invalid certificate")
+        self.tls.side_effect = error
+
+        with mock.patch.object(client, "proxy_fail") as proxy_fail, pytest.raises(ExternalRequestError) as caught:
+            client.get_safe("https://judge.example/source", allowed_origins=["https://judge.example"], with_proxy=True)
+
+        assert caught.value.__cause__ is error
+        proxy_fail.assert_not_called()
+        self.conn._tunnel.assert_called_once_with()
+        self.conn.request.assert_not_called()
+
+    def test_proxy_failover_retries_redirect_without_repeating_login_post(self):
+        client = requester.__new__(requester)
+        client.proxy = "proxy.example:8080"
+        client.cookiejar = CookieJar()
+        client.last_url = "https://judge.example/"
+        public = [dns_answer("93.184.216.34")]
+        first = [dns_answer("127.0.0.1", 8080)]
+        second = [dns_answer("127.0.0.1", 8081)]
+        self.dns.side_effect = [public, first, public, first, second]
+        self.conn._tunnel.side_effect = [None, OSError("Proxy CONNECT failed"), None]
+        self.conn.getresponse.side_effect = [
+            http_response(status=302, headers={"Location": "/source"}),
+            http_response(),
+        ]
+
+        def rotate(*args, **kwargs):
+            client.proxy = "proxy.example:8081"
+
+        with mock.patch.object(client, "proxy_fail", side_effect=rotate) as proxy_fail:
+            response = client.get_safe(
+                "/login",
+                post={"field": "value"},
+                allowed_origins=["https://judge.example"],
+                with_cookies=True,
+                with_proxy=True,
+            )
+
+        assert response.content == b"ok"
+        proxy_fail.assert_called_once_with("proxy.example:8080", force=True)
+        assert self.socket.return_value.connect.call_args_list == [
+            mock.call(("127.0.0.1", port)) for port in (8080, 8080, 8081)
+        ]
+        assert [call.args for call in self.conn.request.call_args_list] == [("POST", "/login"), ("GET", "/source")]
+
     def test_unsupported_scheme_and_unapproved_origin_are_rejected_before_dns(self):
         for url in ("file:///etc/passwd", "https://judge.example.evil/"):
             with self.subTest(url=url), pytest.raises(UnsafeURL):
@@ -179,7 +302,12 @@ class SafeHttpConnectionTest(SimpleTestCase):
     def test_deadline_interrupts_slow_headers(self):
         done = Event()
         client, server = socket.socketpair()
-        with client, server, mock.patch.object(_SafeAdapter, "connect", return_value=client):
+        with (
+            client,
+            server,
+            mock.patch.object(_SafeAdapter, "public_addresses", return_value=[dns_answer("93.184.216.34", 80)]),
+            mock.patch.object(_SafeAdapter, "connect", return_value=client),
+        ):
 
             def send_headers():
                 with suppress(OSError):
