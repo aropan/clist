@@ -213,15 +213,21 @@ class _SafeAdapter(HTTPAdapter):
                             raise
                         raise _ProxyConnectionError("External proxy tunnel interrupted during TLS") from error
                 conn.sock = sock
-                conn.request(
-                    request.method,
-                    request.path_url,
-                    body=request.body,
-                    headers={**request.headers, "Host": f"[{host}]" if ":" in host else host},
-                    preload_content=False,
-                    decode_content=False,
-                )
-                with self.build_response(request, conn.getresponse()) as response:
+                try:
+                    conn.request(
+                        request.method,
+                        request.path_url,
+                        body=request.body,
+                        headers={**request.headers, "Host": f"[{host}]" if ":" in host else host},
+                        preload_content=False,
+                        decode_content=False,
+                    )
+                    raw = conn.getresponse()
+                except (ConnectionError, TimeoutError, ssl.SSLEOFError) as error:
+                    if tunnel_host is None or request.method not in {"GET", "HEAD"}:
+                        raise
+                    raise _ProxyConnectionError("External proxy tunnel interrupted before response") from error
+                with self.build_response(request, raw) as response:
                     response.raise_for_status()
                     response._content = self.read_body(response)
                 response._content_consumed = True

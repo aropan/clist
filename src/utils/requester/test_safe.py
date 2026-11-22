@@ -3,6 +3,7 @@ import socket
 import ssl
 from contextlib import suppress
 from email.message import Message
+from http.client import RemoteDisconnected
 from http.cookiejar import CookieJar
 from threading import Event, Thread
 from time import monotonic
@@ -151,6 +152,29 @@ class SafeHttpTest(SimpleTestCase):
         proxy_fail.assert_not_called()
         self.conn._tunnel.assert_called_once_with()
         self.conn.request.assert_not_called()
+
+    def test_proxy_disconnect_before_headers_retries_only_safe_methods(self):
+        client = requester.__new__(requester)
+        for method in ("GET", "HEAD", "POST"):
+            client.proxy = "proxy.example:8080"
+            self.conn.request.reset_mock()
+            self.conn.getresponse.side_effect = [RemoteDisconnected(), http_response()]
+
+            def rotate(*args, **kwargs):
+                client.proxy = "proxy.example:8081"
+
+            with self.subTest(method=method), mock.patch.object(client, "proxy_fail", side_effect=rotate) as proxy_fail:
+                options = {"method": method, "allowed_origins": ["https://judge.example"], "with_proxy": True}
+                if method == "POST":
+                    with pytest.raises(ExternalRequestError):
+                        client.get_safe("https://judge.example/login", post={"field": "value"}, **options)
+                    proxy_fail.assert_not_called()
+                    self.conn.request.assert_called_once()
+                else:
+                    response = client.get_safe("https://judge.example/source", **options)
+                    assert response.status_code == 200
+                    assert [call.args for call in self.conn.request.call_args_list] == [(method, "/source")] * 2
+                    proxy_fail.assert_called_once_with("proxy.example:8080", force=True)
 
     def test_proxy_failover_retries_redirect_without_repeating_login_post(self):
         client = requester.__new__(requester)
