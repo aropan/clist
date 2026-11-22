@@ -351,8 +351,10 @@
                         <span title="{{ token.expires_at|timezone:timezone|timezone:timezone|naturaltime }}" data-toggle="tooltip">{% icon_to 'expires' '' %}</span>
                     </button>
                     {% endif %}
-                    {% if token and tokens|length > 1 %}
+                    {% if token and n_enabled_linked_services %}
+                    {% if service.disable or n_enabled_linked_services > 1 %}
                     <button type="submit" class="btn btn-default" aria-label="Unlink {{ service.title }}"><i class="far fa-trash-alt"></i></button>
+                    {% endif %}
                     {% endif %}
                 </form>
             {% endwith %}

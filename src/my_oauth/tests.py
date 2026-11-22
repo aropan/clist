@@ -10,6 +10,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.http import Http404, HttpResponse
 from django.test import Client, RequestFactory, TestCase, override_settings
+from django.urls import reverse
 from lxml import html
 
 from my_oauth.models import Service, Token
@@ -196,6 +197,35 @@ class OAuthAccountLinkingTest(TestCase):
             assert SESSION_KEY not in request.session
         unlinked.refresh_from_db()
         assert unlinked.coder_id is None
+
+    @override_settings(DEBUG_PERMISSION_EXCLUDE_PATHS={"settings", "oauth"})
+    def test_unlink_preserves_last_enabled_provider(self):
+        self.existing_service.title = "Google"
+        self.existing_service.save(update_fields=["title"])
+        self.new_service.title = "Discord"
+        self.new_service.disable = True
+        self.new_service.save(update_fields=["title", "disable"])
+        disabled = Token.objects.create(service=self.new_service, user_id="discord-id", coder=self.coder)
+        self.client.force_login(self.owner)
+
+        settings_url = reverse("coder:settings", kwargs={"tab": "social"})
+        response = self.client.get(settings_url)
+        self.assertNotContains(response, 'aria-label="Unlink Google"')
+        self.assertContains(response, 'aria-label="Unlink Discord"')
+
+        unlink_url = reverse("auth:unlink", args=[self.existing_service.name])
+        self.assertRedirects(self.client.post(unlink_url), settings_url, fetch_redirect_response=False)
+        assert Token.objects.filter(pk=self.existing_token.pk).exists()
+
+        disabled_url = reverse("auth:unlink", args=[self.new_service.name])
+        self.assertRedirects(self.client.post(disabled_url), settings_url, fetch_redirect_response=False)
+        assert not Token.objects.filter(pk=disabled.pk).exists()
+
+        Service.objects.filter(pk=self.new_service.pk).update(disable=False)
+        Token.objects.create(service=self.new_service, user_id="discord-id", coder=self.coder)
+        self.assertContains(self.client.get(settings_url), 'aria-label="Unlink Google"')
+        self.assertRedirects(self.client.post(unlink_url), settings_url, fetch_redirect_response=False)
+        assert not Token.objects.filter(pk=self.existing_token.pk).exists()
 
     def test_password_fallback_does_not_change_hint(self):
         Service.objects.update(disable=True)

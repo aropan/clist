@@ -1116,6 +1116,8 @@ def settings(request, tab=None):
     if not request.user.has_perm("my_oauth.view_disabled_services"):
         services = services.filter(Q(disable=False) | Q(pk__in=coder.token_set.values("service_id")))
     services = services.annotate(n_tokens=Count("token")).order_by("-n_tokens")
+    tokens = {token.service_id: token for token in coder.token_set.all()}
+    n_enabled_linked_services = sum(service.pk in tokens and not service.disable for service in services)
 
     selected_resource = request.get_resource()
     selected_account = request.GET.get("account") if selected_resource else None
@@ -1152,7 +1154,8 @@ def settings(request, tab=None):
             "selected_resource": selected_resource,
             "selected_account": selected_account,
             "coder": coder,
-            "tokens": {token.service_id: token for token in coder.token_set.all()},
+            "tokens": tokens,
+            "n_enabled_linked_services": n_enabled_linked_services,
             "services": services,
             "my_lists": my_lists,
             "chats": {

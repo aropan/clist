@@ -85,10 +85,10 @@ def query(request, name):
 def unlink(request, name):
     with transaction.atomic():
         coder = Coder.objects.select_for_update().get(user=request.user)
-        if coder.token_set.count() < 2:
-            messages.error(request, "Not enough services")
-        else:
+        if coder.token_set.filter(service__disable=False).exclude(service__name=name).exists():
             coder.token_set.filter(service__name=name).delete()
+        else:
+            messages.error(request, "Keep at least one enabled sign-in provider.")
     return allowed_redirect(reverse("coder:settings", kwargs={"tab": "social"}))
 
 
