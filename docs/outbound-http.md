@@ -5,10 +5,10 @@ Use `with_proxy=True` for HTTPS downloads that need the requester's configured H
 
 Before enabling downloads, populate `Resource.info["outbound_origins"]` for each
 used workflow: `icons`, `solutions`, `avatars`, or `standings`.
-Missing settings have no fallback.
+Missing settings and empty lists block downloads.
 
 Allow only independently trusted origins. Templates may reference trusted
 resource or contest fields; never derive an allowlist from the URL being fetched.
 
-An empty list blocks all origins. For unauthenticated downloads, an explicit
-`null` permits any public HTTP(S) origin; use it only when a fixed allowlist is unsuitable.
+For unauthenticated downloads, an explicit `null` permits any public HTTP(S)
+origin. Use it only when a fixed allowlist is unsuitable.

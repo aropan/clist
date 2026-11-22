@@ -149,6 +149,21 @@ class ResourceIconTest(TestCase):
 
         self.assert_icon_sizes(resource, (255, 0, 0))
 
+    def test_missing_origins_do_not_block_resource_or_account_saves(self):
+        with mock.patch("utils.requester.safe._SafeAdapter.resolve") as resolve:
+            resource = Resource.objects.create(host="icon.example.com", url="https://icon.example.com/", enable=True)
+            account = Account.objects.create(
+                resource=resource,
+                key="member",
+                info={"download_avatar_url_": "https://icon.example.com/avatar.png"},
+            )
+
+        resolve.assert_not_called()
+        resource.refresh_from_db()
+        account.refresh_from_db()
+        assert not resource.icon_file
+        assert not account.info
+
     def test_replacing_uploaded_icon_generates_sizes(self):
         resource = self.create_resource()
         resource = Resource.objects.get(pk=resource.pk)

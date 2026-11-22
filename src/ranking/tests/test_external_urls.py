@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest import mock
 from zlib import crc32
 
-import pytest
 from django import forms
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase
@@ -29,8 +28,7 @@ class ExternalUrlsTest(SimpleTestCase):
             "https://judge.example/",
             "https://standings.example/2026/",
         ]
-        with pytest.raises(KeyError):
-            resource.get_outbound_origins("solutions")
+        assert resource.get_outbound_origins("solutions") == []
 
     def test_avatar_publishes_only_decoded_pixels(self):
         resource = Resource(host="judge.example", info={"outbound_origins": {"avatars": None}})

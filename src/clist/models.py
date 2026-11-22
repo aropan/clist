@@ -395,7 +395,7 @@ class Resource(BaseModel):
         return urls
 
     def get_outbound_origins(self, purpose, **context):
-        origins = self.info["outbound_origins"][purpose]
+        origins = (self.info.get("outbound_origins") or {}).get(purpose, [])
         return None if origins is None else [origin.format(resource=self, **context) for origin in origins]
 
     def update_icon(self):
