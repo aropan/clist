@@ -930,7 +930,6 @@ class Command(BaseCommand):
                                         standings_p = standings_p.get(r["division"], [])
                                     p = p.setdefault(k, {})
 
-                                    has_result = "result" in v
                                     result_str = str(v.get("result"))
                                     result_num = as_number(v.get("result"), force=True)
                                     is_score = is_scoring_result(v)
@@ -950,7 +949,7 @@ class Command(BaseCommand):
                                                         break
                                                 else:
                                                     p["full_score"] = default_full_score
-                                            if has_result:
+                                            if result_num is not None:
                                                 if "partial" not in v and p["full_score"] - result_num > EPS:
                                                     v["partial"] = True
                                                 if not v.get("partial"):

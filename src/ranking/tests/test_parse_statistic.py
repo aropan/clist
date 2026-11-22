@@ -195,6 +195,38 @@ class ParseStatisticConcurrencyTest(TestCase):
                 **parse_kwargs,
             )
 
+    def test_empty_main_score_with_upsolving(self):
+        class Statistic(BaseModule):
+            def get_standings(inner_self, **kwargs):
+                return {
+                    "default_problem_full_score": 100,
+                    "problems": [{"short": "E"}, {"short": "F"}],
+                    "result": {
+                        "participant": {
+                            "member": "participant",
+                            "place": 1,
+                            "solving": 0,
+                            "problems": {
+                                "E": {"result": "", "upsolving": {"result": 10}},
+                                "F": {"result": 0},
+                            },
+                        },
+                    },
+                }
+
+        result = self.run_with_plugin(Statistic)
+
+        assert result.status == parse_statistic.EventStatus.COMPLETED
+        statistic = Statistics.objects.get(contest=self.contest)
+        assert statistic.addition["solved"]["solving"] == 0
+        problems = statistic.addition["problems"]
+        assert problems["E"]["result"] == ""
+        assert "partial" not in problems["E"]
+        assert problems["E"]["upsolving"]["partial"] is True
+        assert statistic.upsolving == 10
+        assert problems["F"]["result"] == 0
+        assert problems["F"]["partial"] is True
+
     def test_no_update_results_does_not_advance_submissions_cursor(self):
         class Statistic(BaseModule):
             def get_standings(inner_self, **kwargs):
