@@ -57,6 +57,12 @@ class Chat(BaseModel):
         # A 120-bit fingerprint fits in the existing 20-character column.
         return base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()[:15]).decode()
 
+    @property
+    def has_active_link_key(self):
+        return bool(
+            not self.chat_id and self.secret_key and self.secret_key_expires_at and self.secret_key_expires_at > now()
+        )
+
     @classmethod
     @transaction.atomic
     def claim_link(cls, key, chat_id):
@@ -72,7 +78,7 @@ class Chat(BaseModel):
             .filter(secret_key=cls.link_key_digest(key), chat_id__isnull=True, is_group=False)
             .first()
         )
-        if not chat or not chat.secret_key_expires_at or chat.secret_key_expires_at <= now():
+        if not chat or not chat.has_active_link_key:
             return None
 
         chat.chat_id = chat_id

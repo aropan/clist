@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from bs4 import BeautifulSoup
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.management import CommandError, call_command
@@ -15,6 +16,7 @@ from django.db import connections
 from django.test import Client, RequestFactory, SimpleTestCase, TransactionTestCase
 from django.test.utils import modify_settings, override_settings
 from django.urls import resolve, reverse
+from django.utils.timezone import now
 from telegram import Bot as TelegramBot
 from telegram.error import BadRequest
 from telegram.request import BaseRequest
@@ -269,6 +271,58 @@ class TelegramPairingTest(TransactionTestCase):
         response = self.client.get(reverse("telegram:me"))
         assert response.status_code == 302
         return parse_qs(urlsplit(response.url).query)["start"][0]
+
+    def pairing_form(self):
+        response = self.client.get(reverse("coder:settings", kwargs={"tab": "social"}))
+        assert response.status_code == 200
+        page = BeautifulSoup(response.content, "html.parser")
+        return page.select_one(f'form[action="{reverse("telegram:unlink")}"]')
+
+    def test_cancel_active_pairing_from_social_settings(self):
+        self.client = Client(enforce_csrf_checks=True)
+        user = User.objects.create_user("telegram-cancel")
+        coder = Coder.objects.create(user=user, username=user.username)
+        key = self.pairing_key(coder)
+        form = self.pairing_form()
+        assert form["method"].lower() == "post"
+        assert form.find("a", href=reverse("telegram:me"))
+        cancel = form.select_one('button[type="submit"][name="cancel_link"]')
+        assert cancel.get_text(strip=True) == "Cancel"
+        payload = {cancel["name"]: cancel["value"], "csrfmiddlewaretoken": form.find("input")["value"]}
+        assert self.client.post(form["action"], payload).url == reverse("coder:settings", kwargs={"tab": "social"})
+        assert Chat.claim_link(key, "42") is None
+        assert self.pairing_form().find("button") is None
+
+        # A stale form must not revoke a replacement link or unlink a confirmed chat.
+        new_key = self.pairing_key(coder)
+        assert self.client.post(form["action"], payload).status_code == 302
+        replacement_form = self.pairing_form()
+        payload["cancel_link"] = replacement_form.find("button")["value"]
+        assert Chat.claim_link(new_key, "42")
+        assert self.client.post(form["action"], payload).status_code == 302
+        assert Chat.objects.get(coder=coder).chat_id == "42"
+
+    def test_expired_pairing_can_be_restarted_from_social_settings(self):
+        user = User.objects.create_user("telegram-pending")
+        coder = Coder.objects.create(user=user, username=user.username)
+        old_key = self.pairing_key(coder)
+        chat = Chat.objects.get(coder=coder)
+        chat.secret_key_expires_at = now()
+        chat.save(update_fields=["secret_key_expires_at"])
+        connect_url = reverse("telegram:me")
+
+        form = self.pairing_form()
+        link = form.find("a", href=connect_url)
+        assert link.get_text(strip=True) == "Connect"
+        assert "disabled" not in link["class"]
+        assert form.find("button") is None
+        new_key = parse_qs(urlsplit(self.client.get(link["href"]).url).query)["start"][0]
+        assert new_key != old_key
+        assert Chat.claim_link(new_key, "42")
+        form = self.pairing_form()
+        assert form.find("a", href=connect_url) is None
+        assert form.select_one("a.disabled").get_text(strip=True) == "42"
+        assert form.find("button")["aria-label"] == "Unlink Telegram"
 
     def send_command(self, chat_id, text):
         update = {

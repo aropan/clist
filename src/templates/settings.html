@@ -322,11 +322,13 @@
                 <form class="btn-block btn-group" method="post" action="{% url 'telegram:unlink' %}">
                     {% csrf_token %}
                     <a class="btn btn-default active service-icon-btn"><i class="fab fa-telegram-plane"></i></a>
-                    <a {% if not chat %}href="{% url 'telegram:me' %}"{% endif %} class="btn btn-default{% if chat %} disabled{% endif %}">
-                        <div class="text-left">{% if chat %}{{ chat.chat_id }}{% else %}Connect{% endif %}</div>
+                    <a {% if not chat.chat_id %}href="{% url 'telegram:me' %}"{% endif %} class="btn btn-default{% if chat.chat_id %} disabled{% endif %}">
+                        <div class="text-left">{% if chat.chat_id %}{{ chat.chat_id }}{% else %}Connect{% endif %}</div>
                     </a>
-                    {% if chat %}
+                    {% if chat.chat_id %}
                     <button type="submit" class="btn btn-default" aria-label="Unlink Telegram"><i class="far fa-trash-alt"></i></button>
+                    {% elif chat.has_active_link_key %}
+                    <button type="submit" class="btn btn-default" name="cancel_link" value="{{ chat.secret_key_expires_at.isoformat }}">Cancel</button>
                     {% endif %}
                 </form>
             </div>

@@ -44,9 +44,13 @@ def me(request):
 
 @login_required
 @require_POST
+@transaction.atomic
 def unlink(request):
-    coder = request.user.coder
-    if chat := coder.chat:
+    chat = Chat.objects.select_for_update().filter(coder=request.user.coder, is_group=False).first()
+    cancel_link = request.POST.get("cancel_link")
+    if chat and (
+        cancel_link is None or (chat.has_active_link_key and chat.secret_key_expires_at.isoformat() == cancel_link)
+    ):
         chat.delete()
     return HttpResponseRedirect(reverse("coder:settings", kwargs={"tab": "social"}))
 
