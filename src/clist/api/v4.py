@@ -69,12 +69,12 @@ class CoderResource(v3.CoderResource):
         use_in=use_for_is_real,
         help_text='Unicode string data. Ex: "Hello World". Field is available only if coder is real',
     )
-    country = fields.CharField("country")
+    country = fields.CharField("country", null=True)
     timezone = fields.CharField("timezone", use_in=use_in_me_only)
     email = fields.CharField("user__email", use_in=use_in_me_only, null=True)
     n_accounts = fields.IntegerField("n_accounts", use_in="list")
     display_name = fields.CharField(
-        "display_name",
+        null=True,
         use_in=use_for_is_virtual,
         help_text='Unicode string data. Ex: "Hello World". Field is available only if coder is virtual',
     )

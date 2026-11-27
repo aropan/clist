@@ -1,6 +1,7 @@
 from django.conf.urls import include
 from django.urls import re_path
 from tastypie.api import NamespacedApi as Api
+from tastypie_swagger.views import SchemaView
 
 from clist.api import v1, v2, v3, v4
 
@@ -34,6 +35,24 @@ api_v4.register(v4.ProblemResource())
 
 apis = [api_v4, api_v3, api_v2, api_v1]
 
+
+class SwaggerSchemaView(SchemaView):
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        resource_name = kwargs["resource"]
+        resource = self.tastypie_api._registry[resource_name]
+        properties = context["models"][resource_name]["properties"]
+        for field_name, schema in properties.items():
+            if resource.fields[field_name].use_in != "all":
+                schema["required"] = False
+        return context
+
+
+swagger_urls = [
+    re_path(r"^schema/(?P<resource>\S+)/$", SwaggerSchemaView.as_view()),
+    re_path(r"", include("tastypie_swagger.urls")),
+]
+
 urlpatterns = []
 
 for index, api in enumerate(apis):
@@ -42,7 +61,7 @@ for index, api in enumerate(apis):
         re_path(r"", include((api.urls, app_name), namespace=api.api_name)),
         re_path(
             f"{api.api_name}/doc/",
-            include(("tastypie_swagger.urls", app_name), namespace=name),
+            include((swagger_urls, app_name), namespace=name),
             kwargs={
                 "version": api.api_name,
                 "tastypie_api_module": api,

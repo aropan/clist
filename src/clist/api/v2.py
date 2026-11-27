@@ -448,9 +448,9 @@ def use_in_detail_only(bundle, *args, **kwargs):
 
 class CoderResource(BaseModelResource):
     username = fields.CharField("username")
-    first_name = fields.CharField("user__first_name")
-    last_name = fields.CharField("user__last_name")
-    country = fields.CharField("country")
+    first_name = fields.CharField("user__first_name", null=True)
+    last_name = fields.CharField("user__last_name", null=True)
+    country = fields.CharField("country", null=True)
     timezone = fields.CharField("timezone", use_in=use_in_me_only)
     email = fields.CharField("user__email", use_in=use_in_me_only)
     n_accounts = fields.IntegerField("n_accounts", use_in="list")
