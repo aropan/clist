@@ -962,6 +962,7 @@ class requester:
         curl_cookie_file=None,
         verbose=False,
         refresh_cache=False,
+        on_retry=None,
     ):
         prefix = "local-file:"
         if url.startswith(prefix):
@@ -1283,6 +1284,8 @@ class requester:
 
                         attempt += 1
                         if attempt < n_attempts:
+                            if on_retry is not None:
+                                on_retry(error_exception)
                             budget.wait(attempt_delay)
                             continue
                         if (fp := os.environ.get("REQUESTER_PAGE_ON_FAIL")) and error_exception.response:

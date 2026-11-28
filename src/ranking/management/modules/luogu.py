@@ -8,7 +8,7 @@ from urllib.parse import urljoin
 
 from clist.templatetags.extras import camel_to_snake, get_item
 from ranking.management.modules.common import REQ, BaseModule
-from ranking.management.modules.excepts import FailOnGetResponse
+from ranking.management.modules.excepts import ExceptionParseStandings, FailOnGetResponse
 from utils.ratelimiter import RateLimiter
 
 
@@ -33,6 +33,30 @@ class Statistic(BaseModule):
         }
         return REQ.get(*args, **kwargs, additional_attempts=additional_attempts, additional_delay=50, n_attempts=3)
 
+    @staticmethod
+    def _get_contest_data(url):
+        def access_denied(error):
+            if error.code != 403:
+                return False
+            try:
+                body = json.loads(error.response or "")
+            except ValueError, RecursionError:
+                return False
+            return isinstance(body, dict) and body.get("errorMessage") == "您无权查看该比赛"
+
+        all_retries_denied = True
+
+        def on_retry(error):
+            nonlocal all_retries_denied
+            all_retries_denied = all_retries_denied and access_denied(error)
+
+        try:
+            return Statistic._get(url, return_json=True, on_retry=on_retry)
+        except FailOnGetResponse as e:
+            if all_retries_denied and access_denied(e):
+                raise ExceptionParseStandings("Permission denied to view this contest") from e
+            raise
+
     def get_standings(self, users=None, statistics=None, **kwargs):
         is_icpc = self.contest.standings_kind == "icpc"
         with_partial = self.contest.standings_kind not in {"cf"}
@@ -40,7 +64,7 @@ class Statistic(BaseModule):
         api_contest_url = urljoin(self.url, Statistic.API_CONTEST_URL_FORMAT_).format(cid=self.key)
         api_scoreboard_url_format = urljoin(self.url, Statistic.API_SCOREBOARD_URL_FORMAT_)
 
-        contest_data = Statistic._get(api_contest_url, return_json=True)
+        contest_data = Statistic._get_contest_data(api_contest_url)
         if contest_data.get("code") == 404:
             return {"action": "delete"}
 
@@ -70,7 +94,7 @@ class Statistic(BaseModule):
         @RateLimiter(max_calls=1, period=1)
         def fetch_page(page):
             url = api_scoreboard_url_format.format(cid=self.key, page=page)
-            data = Statistic._get(url, return_json=True)
+            data = Statistic._get_contest_data(url)
             data["_standings_page"] = page
             return data
 
