@@ -789,6 +789,8 @@ class Command(BaseCommand):
                             contest.save(update_fields=["raw_info"])
 
                     info_fields = standings.pop("info_fields", [])
+                    if not no_update_results:
+                        info_fields.extend(standings.pop("result_info_fields", []))
                     info_fields += [
                         "divisions_order",
                         "divisions_addition",

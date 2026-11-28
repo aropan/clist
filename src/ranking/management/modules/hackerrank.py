@@ -3,11 +3,10 @@ import copy
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor as PoolExecutor
-from contextlib import ExitStack
 from time import sleep
 from urllib.parse import urljoin
 
-from clist.templatetags.extras import as_number, get_problem_key
+from clist.templatetags.extras import as_number, get_item, get_problem_key
 from logify.live import tqdm
 from ranking.management.modules.common import LOG, REQ, UNCHANGED, BaseModule, utc_now
 from ranking.management.modules.excepts import ExceptionParseStandings, FailOnGetResponse
@@ -17,6 +16,7 @@ from utils.ratelimiter import RateLimiter
 class Statistic(BaseModule):
     DELAY = 1
     MAX_WORKERS = 8
+    CHALLENGES_PER_PAGE = 50
 
     @staticmethod
     def get(url):
@@ -36,11 +36,177 @@ class Statistic(BaseModule):
                 raise e
         return page
 
+    def _get_challenges(self, offset=0):
+        api_url = self.url.rstrip("/").replace("/contests/", "/rest/contests/")
+        url = f"{api_url}/challenges?offset={offset}&limit={self.CHALLENGES_PER_PAGE}"
+        return json.loads(self.get(url))
+
+    @staticmethod
+    def _problem_result(score, problem_info):
+        result = {"result": score}
+        if "full_score" in problem_info:
+            result["partial"] = score < problem_info["full_score"]
+        return result
+
+    def _standings_page_batch(self, total_pages, pages_limit, standings):
+        pages_limited = total_pages > pages_limit
+        saved_offset = self.info.get("_pages_offset", 1)
+        offset = saved_offset if pages_limited and 1 <= saved_offset <= total_pages else 1
+        batch = range(offset, offset + min(pages_limit, total_pages))
+        standings["keep_results"] = pages_limited
+        if batch.stop <= total_pages:
+            standings.update(_pages_offset=batch.stop, require_statistics_update=True, skip_problem_rating=True)
+        elif saved_offset != 1:
+            standings["_pages_offset"] = 1
+        if "_pages_offset" in standings:
+            standings["result_info_fields"] = ["_pages_offset"]
+        return batch
+
+    @classmethod
+    def _fetch_remaining_pages(cls, batch, total_pages, fetch_page, desc, page_map=map):
+        pages = range(max(2, batch.start), min(batch.stop, total_pages + 1))
+        with tqdm(total=len(pages), desc=desc) as pbar:
+            for data in page_map(fetch_page, pages):
+                yield data
+                pbar.set_postfix(delay=f"{cls.DELAY:.5f}", refresh=False)
+                pbar.update()
+
+    def _get_orchestrate_standings(self, statistics):
+        contest_url = self.url.rstrip("/")
+        challenges = self._get_challenges()["models"]
+        if len(challenges) != 1:
+            raise ExceptionParseStandings(
+                f"Expected one Orchestrate challenge, found {len(challenges)}", preserve_reparse=True
+            )
+        challenge = challenges[0]
+        api_url = self.host + f"community/hackathon/leaderboard?contest_id={self.key}&challenge_id={challenge['id']}"
+
+        @RateLimiter(max_calls=1, period=2)
+        def fetch_page(page):
+            response = json.loads(self.get(f"{api_url}&page={page}"))
+            data = response.get("data")
+            if response.get("error") or not data or not (data.get("show_leaderboard") or data.get("results_announced")):
+                raise ExceptionParseStandings("Orchestrate leaderboard is unavailable", preserve_reparse=True)
+            entries = data.get("entries", [])
+            if "pagination" not in data:
+                if data.get("total_participants", 0) > len(entries):
+                    raise ExceptionParseStandings("Incomplete Orchestrate leaderboard", preserve_reparse=True)
+                data["pagination"] = {"page": 1, "total_pages": 1}
+            if not entries or data["pagination"]["page"] != page:
+                raise ExceptionParseStandings(f"Missing Orchestrate leaderboard page {page}", preserve_reparse=True)
+            return data
+
+        data = fetch_page(1)
+        stages = {}
+        released = set()
+        for stage in data.get("evaluation", {}).get("stages", []):
+            key = stage["key"]
+            problem = stages[key] = {"short": key, "name": stage["label"]}
+            if stage.get("max_score") is not None:
+                problem["full_score"] = stage["max_score"]
+            if stage["released"]:
+                released.add(key)
+
+        if not stages and self.info.get("problems"):
+            raise ExceptionParseStandings("Missing Orchestrate evaluation stages", preserve_reparse=True)
+
+        result = {}
+        hacker_pages = {}
+        breakdowns = {}
+        unnamed = []
+
+        def add_entry(handle, entry):
+            row = result[handle] = {"member": handle, "place": entry["rank"], "solving": entry["score"]}
+            if entry.get("display_name"):
+                row["name"] = entry["display_name"]
+            for field in ("country", "medal", "hacker_id", "rank_improved"):
+                if entry.get(field) is not None:
+                    row[field] = entry[field]
+            breakdowns[handle] = entry.get("breakdown") or {}
+
+        def process_page(data):
+            page = data["pagination"]["page"]
+            for entry in data["entries"]:
+                hacker_id = entry.get("hacker_id")
+                if hacker_id is not None and hacker_pages.setdefault(hacker_id, page) != page:
+                    raise ExceptionParseStandings(
+                        f"Repeated hacker_id {hacker_id} on page {page}", preserve_reparse=True
+                    )
+                if handle := (entry.get("username") or "").strip():
+                    add_entry(handle, entry)
+                else:
+                    unnamed.append(entry)
+
+        standings = {
+            "url": f"{contest_url}/challenges/{challenge['slug']}/leaderboard",
+            "result": result,
+            "problems": list(stages.values()),
+            "hidden_fields": ["hacker_id", "rank_improved"],
+            "skip_problem_rating": not data.get("is_final", False),
+        }
+        process_page(data)
+        total_pages = data["pagination"]["total_pages"]
+        total_items = data["pagination"].get("total_items")
+        stage_releases = {key: key in released for key in stages}
+        batch = self._standings_page_batch(total_pages, self.resource.info["statistics"]["pages_limit"], standings)
+        pages_fetched = 1
+        for page in self._fetch_remaining_pages(batch, total_pages, fetch_page, "getting Orchestrate pages"):
+            pagination = page["pagination"]
+            if pagination["total_pages"] != total_pages or pagination.get("total_items") != total_items:
+                raise ExceptionParseStandings(
+                    f"Orchestrate pagination changed on page {pagination['page']}", preserve_reparse=True
+                )
+            page_stages = get_item(page, "evaluation.stages")
+            if page_stages is not None and {s["key"]: s["released"] for s in page_stages} != stage_releases:
+                raise ExceptionParseStandings(
+                    f"Orchestrate stages changed on page {pagination['page']}", preserve_reparse=True
+                )
+            process_page(page)
+            pages_fetched += 1
+
+        if pages_fetched == total_pages and total_items is not None and len(hacker_pages) != total_items:
+            raise ExceptionParseStandings(
+                f"Expected {total_items} Orchestrate participants, got {len(hacker_pages)}", preserve_reparse=True
+            )
+
+        if unnamed:
+            saved_handles = {}
+            for handle, stat in statistics.items():
+                hacker_id = stat.get("hacker_id")
+                if hacker_id is not None and handle != stat.get("_old_key"):
+                    saved_handles[hacker_id] = handle if hacker_id not in saved_handles else None
+            for entry in unnamed:
+                handle = saved_handles.get(entry.get("hacker_id"))
+                if handle and handle not in result:
+                    add_entry(handle, entry)
+                else:
+                    standings["keep_results"] = True
+
+        incomplete = {handle for handle, scores in breakdowns.items() if not released.issubset(scores)}
+        missing = incomplete - statistics.keys()
+        saved_problems = {}
+        if missing and (history := get_item(self, "contest.statistics_set")):
+            saved_problems = dict(
+                history.filter(account__key__in=missing).values_list("account__key", "addition__problems")
+            )
+        for handle, breakdown in breakdowns.items():
+            if handle in incomplete:
+                problems = get_item(statistics, (handle, "problems"), saved_problems.get(handle)) or {}
+                for key, problem in problems.items():
+                    breakdown.setdefault(key, problem.get("result"))
+            for key, score in breakdown.items():
+                if key in released and score is not None:
+                    result[handle].setdefault("problems", {})[key] = self._problem_result(score, stages[key])
+        return standings
+
     def get_standings(self, users=None, statistics=None, **kwargs):
         standings_url = self.url.rstrip("/") + "/leaderboard"
 
         per_page = 100
         if "/contests/" in self.url:
+            kind = get_item(self.info, "parse.kind") or get_item(self, "contest.kind")
+            if kind == "orchestrate":
+                return self._get_orchestrate_standings(statistics or {})
             api_standings_url_format = standings_url.replace("/contests/", "/rest/contests/")
             api_standings_url_format += "?offset={offset}&limit={limit}"
             fetching_problems = True
@@ -61,6 +227,7 @@ class Statistic(BaseModule):
             url = api_standings_url_format.format(offset=offset, limit=per_page)
             page = Statistic.get(url)
             data = json.loads(page)
+            data["rows"] = data["models"] if "models" in data else data["data"]
             data["total"] = data["meta"]["record_count"] if "meta" in data else data["total"]
             data["pages"] = (data["total"] - 1) // (per_page) + 1
             return data
@@ -70,10 +237,8 @@ class Statistic(BaseModule):
         schools = {}
 
         def process_data(data):
-            rows = data["models"] if "models" in data else data["data"]
-
             school_ids = set()
-            for r in rows:
+            for r in data["rows"]:
                 if isinstance(r.get("attributes"), dict):
                     r = r["attributes"]
 
@@ -153,27 +318,19 @@ class Statistic(BaseModule):
 
         def fetch_problems():
             problems_url = self.url.rstrip("/") + "/challenges"
-            api_problems_url = problems_url.replace("/contests/", "/rest/contests/")
             offset = 0
-            limit = 50
             ret = collections.OrderedDict()
-            seen = set()
             data = None
             while True:
-                url = f"{api_problems_url}?offset={offset}&limit={limit}"
                 try:
-                    page = Statistic.get(url)
+                    data = self._get_challenges(offset)
                 except FailOnGetResponse as e:
                     if e.code == 404:
                         break
                     raise e
-                data = json.loads(page)
-                added = 0
+                previous_count = len(ret)
                 for problem_model in data["models"]:
                     code = problem_model.pop("id")
-                    if code not in seen:
-                        added += 1
-                        seen.add(code)
                     slug = problem_model.pop("slug")
                     problem_info = {
                         "code": code,
@@ -188,19 +345,16 @@ class Statistic(BaseModule):
                         problem_info.setdefault("tags", []).append(tag.lower())
                     problem_info["_more_fields"] = problem_model
                     ret[code] = problem_info
-                if added < limit:
+                if len(ret) - previous_count < self.CHALLENGES_PER_PAGE:
                     break
-                offset += limit
-            if data is not None and data["total"] != len(seen):
-                raise ExceptionParseStandings(f"Not all problems are fetched: {len(seen)} of {data['total']}")
+                offset += self.CHALLENGES_PER_PAGE
+            if data is not None and data["total"] != len(ret):
+                raise ExceptionParseStandings(f"Not all problems are fetched: {len(ret)} of {data['total']}")
 
             return ret
 
-        problem_info = None
-
-        def process_problem_data(data):
-            rows = data["models"] if "models" in data else data["data"]
-            for r in rows:
+        def process_problem_data(data, problem_info):
+            for r in data["rows"]:
                 handle = r.pop("hacker")
                 if handle not in result:
                     if statistics and handle in statistics:
@@ -211,10 +365,7 @@ class Statistic(BaseModule):
                         row = {}
                     row["member"] = handle
                     result[handle] = row
-                score = as_number(r["score"])
-                problem = {"result": score}
-                if "full_score" in problem_info:
-                    problem["partial"] = score < problem_info["full_score"]
+                problem = self._problem_result(as_number(r["score"]), problem_info)
                 time = r.get("time_taken")
                 if time:
                     problem["time"] = self.to_time(time, 3)
@@ -254,46 +405,33 @@ class Statistic(BaseModule):
         process_data(data)
 
         pages_limit = self.resource.info["statistics"]["pages_limit"]
-        pages_offset = self.info.pop("_pages_offset", 1)
         total_pages = data["pages"]
         pages_limited = total_pages > pages_limit
         if pages_limited:
+            pages_offset = self.info.get("_pages_offset", 1)
             LOG.warning(f"Limit number of pages from {total_pages} to {pages_limit}, offset = {pages_offset}")
         is_over = self.end_time < utc_now()
         with_submissions = with_submissions and (is_over or not pages_limited) and len(problems_infos)
         if with_submissions:
             pages_limit = max(1, round(pages_limit / (len(problems_infos) / 4 + 1)))
             LOG.warning(f"Limit number of pages with submissions = {pages_limit}")
-        pages_limited = pages_limit < total_pages
-        n_pages = min(pages_limit, total_pages)
-
-        with ExitStack() as stack:
-            executor = stack.enter_context(PoolExecutor(max_workers=Statistic.MAX_WORKERS))
-
-            pages = list(range(max(2, pages_offset), min(pages_offset + n_pages, data["pages"] + 1)))
-            pbar = stack.enter_context(tqdm(total=len(pages), desc="getting pages"))
-            for data in executor.map(fetch_page, pages):
+        pagination = {}
+        batch = self._standings_page_batch(total_pages, pages_limit, pagination)
+        with PoolExecutor(max_workers=Statistic.MAX_WORKERS) as executor:
+            for data in self._fetch_remaining_pages(batch, total_pages, fetch_page, "getting pages", executor.map):
                 process_data(data)
-                pbar.set_postfix(delay=f"{Statistic.DELAY:.5f}", refresh=False)
-                pbar.update()
 
             if with_submissions:
-                for problem_info_ in problems_infos.values():
-                    problem_info = problem_info_
+                for problem_info in problems_infos.values():
                     standings_problem_url = re.sub(r"/problem$", "/leaderboard", problem_info["url"])
                     api_standings_url_format = standings_problem_url.replace("/contests/", "/rest/contests/")
                     api_standings_url_format += "?offset={offset}&limit={limit}"
 
-                    data = fetch_page(1)
-                    process_problem_data(data)
-
-                    problem_pages = min(n_pages, data["pages"])
-                    pages = list(range(max(2, pages_offset), min(pages_offset + problem_pages, data["pages"] + 1)))
-                    pbar = stack.enter_context(tqdm(total=len(pages), desc=f"getting pages {problem_info['slug']}"))
-                    for data in executor.map(fetch_page, pages):
-                        process_problem_data(data)
-                        pbar.set_postfix(delay=f"{Statistic.DELAY:.5f}", refresh=False)
-                        pbar.update()
+                    first_page = fetch_page(1)
+                    process_problem_data(first_page, problem_info)
+                    desc = f"getting pages {problem_info['slug']}"
+                    for data in self._fetch_remaining_pages(batch, first_page["pages"], fetch_page, desc, executor.map):
+                        process_problem_data(data, problem_info)
 
         n_empty_problems = 0
         for row in result.values():
@@ -306,15 +444,8 @@ class Statistic(BaseModule):
             "problems": list(problems_infos.values()),
             "skip_problem_rating": skip_problem_rating,
             "url": standings_url,
-            "keep_results": pages_limited,
+            **pagination,
         }
-
-        pages_offset += n_pages
-        if pages_offset <= total_pages:
-            standings["_pages_offset"] = pages_offset
-            standings["require_statistics_update"] = True
-            standings["skip_problem_rating"] = True
-            standings.setdefault("info_fields", []).extend(["_pages_offset"])
 
         return standings
 

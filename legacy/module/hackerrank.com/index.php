@@ -25,7 +25,10 @@ foreach ($urls as $base_url) {
             $seen[$key] = true;
             $n_added += 1;
 
-            $kind = isset($model['track']) ? $model['track']['slug'] : null;
+            if (!isset($model['kind']) && str_starts_with($model['slug'], 'hackerrank-orchestrate-')) {
+                $model['kind'] = 'orchestrate';
+            }
+            $kind = $model['track']['slug'] ?? $model['kind'] ?? null;
 
             $contests[] = [
                 'start_time' => date('r', $model['epoch_starttime']),

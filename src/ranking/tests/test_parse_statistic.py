@@ -22,7 +22,7 @@ from pyclist.sentry import tag_parser_event
 from ranking.management.commands import parse_statistic
 from ranking.management.commands.calculate_rating_prediction import ELO_MMR_RATING_FIELDS
 from ranking.management.commands.parse_statistic import Command, get_standings_log_summary, log_long_operation
-from ranking.management.modules import atcoder
+from ranking.management.modules import atcoder, hackerrank
 from ranking.management.modules.common import BaseModule
 from ranking.models import Account, AccountRenaming, AccountType, Module, Statistics
 from ranking.tests import test_calculate_rating_prediction
@@ -300,16 +300,27 @@ class ParseStatisticConcurrencyTest(TestCase):
         assert self.contest.statistics_update_required
         assert self.contest.parsed_time == parsed_time
 
-    def test_no_update_results_does_not_advance_submissions_cursor(self):
-        class Statistic(BaseModule):
-            def get_standings(inner_self, **kwargs):
-                return {"result": {}, "submissions_info": {"last_submission_id": 10}}
+    def test_no_update_results_does_not_advance_cursors(self):
+        class Statistic(hackerrank.Statistic):
+            def get_standings(self, **kwargs):
+                standings = {
+                    "result": {"alice": {"member": "alice", "place": 1}},
+                    "submissions_info": {"last_submission_id": 10},
+                }
+                self._standings_page_batch(3, 2, standings)
+                return standings
 
         self.run_with_plugin(Statistic, no_update_results=True)
 
         self.contest.refresh_from_db()
         assert self.contest.submissions_info == {}
+        assert "_pages_offset" not in self.contest.info
         assert not Statistics.objects.filter(contest=self.contest).exists()
+
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        self.contest.refresh_from_db()
+        assert self.contest.info["_pages_offset"] == 3
+        assert Statistics.objects.filter(contest=self.contest, account__key="alice").exists()
 
     def test_sentry_tags_follow_parser_errors_only(self):
         events = []
