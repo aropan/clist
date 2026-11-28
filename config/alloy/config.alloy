@@ -153,7 +153,7 @@ loki.process "nginx_error" {
 		expression = `^(?P<reason>connect\(\) failed|recv\(\) failed|send\(\) failed|upstream (?:timed out|prematurely closed connection|sent (?:too big header|invalid header|no valid HTTP/1\.0 header))|no live upstreams|SSL_do_handshake\(\) failed|client (?:intended to send too large body|sent duplicate host header|sent invalid header))(?: \((?P<errno>[0-9]+):)?`
 	}
 	stage.regex {
-		expression = `, client: [0-9a-fA-F.:]+, server: (?P<host>(?:(?:dev|legacy|grafana|healthchecks|bugsink|netdata|pgadmin)\.)?clist\.by)(?:,|$)`
+		expression = `, client: [0-9a-fA-F.:]+, server: (?P<host>(?:(?:dev|legacy|grafana|rustrak|netdata|pgadmin)\.)?clist\.by)(?:,|$)`
 	}
 	stage.template {
 		source   = "env"

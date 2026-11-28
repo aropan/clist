@@ -15,6 +15,12 @@ asset_pattern = "php-cs-fixer.phar"
 bin = "php-cs-fixer"
 
 [tasks]
+build-prod = """
+revision=$(git rev-parse --verify HEAD)
+changes=$(git status --porcelain)
+if [ -n "$changes" ]; then revision="$revision-dirty"; fi
+docker compose build --build-arg "CLIST_REVISION=$revision" prod
+"""
 format-frontend = "biome format --write ."
 check-frontend = "biome format ."
 format-python = "ruff format ."

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 
-# No `set -x`: the ping key is part of the ping URL, so xtrace would leak it to the log.
 set -e
 
 name=$1
@@ -19,9 +18,8 @@ fi
 
 cd "$(dirname "$0")"
 
-# Healthchecks helpers, shared with the legacy runner (see that file).
-. ./scripts/healthchecks.bash
-hc_load_monitoring_conf
+. ./scripts/rustrak-cron.bash
+rustrak_load_monitoring_conf
 
 logdir=./logs/manage
 logfile=$logdir/$name.log
@@ -30,7 +28,7 @@ rm -f $logfile
 echo -e "BEGIN $(date)\n\n" >>$logfile
 
 rc=0
-hc_run "$MONITOR_NAME" "$logfile" ./manage.py "$@" || rc=$?
+rustrak_run "${MONITOR_NAME:-}" "$logfile" ./manage.py "$@" || rc=$?
 
 echo -e "\n\nEND $(date)" >>$logfile
 exit $rc

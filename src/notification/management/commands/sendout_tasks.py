@@ -27,6 +27,7 @@ from webpush.utils import WebPushException
 from clist.models import Contest
 from clist.templatetags.extras import media_size
 from notification.models import Task
+from pyclist.sentry import log_operation
 from tg.bot import Bot
 from tg.constants import CHAT_NOT_FOUND_ERROR
 from tg.models import Chat
@@ -232,12 +233,14 @@ class Command(BaseCommand):
         done = 0
         failed = 0
         deleted = 0
+        deferred = 0
         for is_email_iteration in range(2):
             for task in tqdm.tqdm(qs, "sending"):
                 notification = task.notification
                 if notification is None:
                     if task.id:
                         task.delete()
+                        deleted += 1
                     continue
                 method = notification.method
                 is_email = method == settings.NOTIFICATION_CONF.EMAIL
@@ -250,6 +253,8 @@ class Command(BaseCommand):
                         if contests and not Contest.objects.filter(pk__in=contests, start_time__gt=now()).exists():
                             task.delete()
                             deleted += 1
+                            continue
+                    deferred += 1
                     continue
 
                 try:
@@ -263,6 +268,7 @@ class Command(BaseCommand):
                         notification=notification,
                     )
                     if status == "removed":
+                        deleted += 1
                         continue
 
                     task.is_sent = True
@@ -294,3 +300,15 @@ class Command(BaseCommand):
                     failed += 1
         logger.info(f"Done: {done}, failed: {failed}, deleted: {deleted}")
         self.save_config()
+        cleaned = delete_info[1].get(Task._meta.label, 0)
+        if done or failed or deleted or deferred or cleaned:
+            log_operation(
+                "Notification sendout",
+                status="warning" if failed else "completed",
+                done=done,
+                failed=failed,
+                deleted=deleted,
+                deferred=deferred,
+                cleaned=cleaned,
+                email_paused=stop_email,
+            )

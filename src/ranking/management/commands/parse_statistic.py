@@ -62,6 +62,7 @@ from notification.utils import (
     send_messages,
 )
 from pyclist.decorators import analyze_db_queries
+from pyclist.sentry import log_operation, parser_http_status
 from ranking.management.commands.calculate_rating_prediction import (
     ELO_MMR_ALGORITHM,
     ELO_MMR_RATING_FIELDS,
@@ -113,6 +114,13 @@ def log_long_operation(logger, operation, warning_seconds=LONG_OPERATION_WARNING
     started = monotonic()
 
     def log_warning():
+        log_operation(
+            "Slow standings stage",
+            status=EventStatus.WARNING,
+            stage=operation.lower().replace(" ", "_"),
+            elapsed_ms=round((monotonic() - started) * 1000),
+            **context,
+        )
         frame = sys._current_frames().get(caller_thread_id)
         stack = "".join(traceback.format_stack(frame)) if frame is not None else "unavailable"
         logger.warning(
@@ -403,6 +411,13 @@ class Command(BaseCommand):
             resource = contest.resource
             sentry_sdk.set_tag("resource", resource.host)
             if not hasattr(resource, "module"):
+                log_operation(
+                    "Standings parse",
+                    status=EventStatus.FAILED,
+                    resource=resource.host,
+                    contest_id=contest.pk,
+                    reason="missing_module",
+                )
                 self.logger.warning(f"contest = {contest}")
                 self.logger.warning(f"resource = {resource}")
                 self.logger.error("Not found module")
@@ -460,6 +475,16 @@ class Command(BaseCommand):
                 )
             )
             contest_log_counter = defaultdict(int)
+            operation_context = {
+                "resource": resource.host,
+                "contest_id": contest.pk,
+                "event_log_id": event_log.pk,
+                "job_id": event_log.job_id,
+            }
+            started = monotonic()
+            stage = "prepare"
+            result_fields = {}
+            event_status = EventStatus.FAILED
 
             try:
                 now = timezone_now()
@@ -531,22 +556,21 @@ class Command(BaseCommand):
                     if old_key := row.get("_old_key"):
                         standings_statistics[old_key] = row
 
-                operation_context = {
-                    "contest_id": contest.pk,
-                    "resource": resource.host,
-                    "job_id": event_log.job_id,
-                }
+                stage = "get_standings"
                 with log_long_operation(self.logger, "Get standings", **operation_context), REQ:
                     standings = plugin.get_standings(
                         users=copy.deepcopy(specific_users),
                         statistics=standings_statistics,
                         more_statistics=copy.deepcopy(more_statistics_by_key),
                     )
+                if isinstance(standings, dict) and isinstance(standings.get("result", {}), dict):
+                    result_fields["rows"] = len(standings.get("result", {}))
                 self.logger.info(
                     f"Standings summary: {get_standings_log_summary(standings)}, "
                     f"contest_id={contest.pk}, resource={resource.host}"
                 )
 
+                stage = "apply_standings"
                 with log_long_operation(self.logger, "Apply standings", **operation_context), transaction.atomic(), REQ:
                     lock_started = monotonic()
                     self.logger.info(f"Contest lock waiting: contest_id={contest.pk}")
@@ -810,6 +834,8 @@ class Command(BaseCommand):
                             parse_result.message = "no_update_results"
                         if specific_users and not is_live_contest_event_log:
                             event_log.delete()
+                        event_status = EventStatus.CANCELLED
+                        result_fields["reason"] = "no_update_results"
                         continue
 
                     if resource.has_standings_renamed_account:
@@ -2142,6 +2168,8 @@ class Command(BaseCommand):
                             else:
                                 delete_info = contest.delete()
                                 self.logger.info(f"Delete info contest: {delete_info}")
+                                event_status = EventStatus.COMPLETED
+                                result_fields["action"] = "delete"
                                 continue
                         elif action == "url":
                             contest.url = args[0]
@@ -2150,6 +2178,7 @@ class Command(BaseCommand):
                             contest.parsed_time = now
                             contest.save(update_fields=["parsed_time"])
 
+                stage = "postprocess"
                 if not contest.statistics_update_required and contest.pk:
                     if resource.rating_prediction and not without_calculate_rating_prediction and not specific_users:
                         self.logger.info(f"Calculate rating prediction for contest = {contest}")
@@ -2210,6 +2239,7 @@ class Command(BaseCommand):
                 if with_reparse and isinstance(e, ExceptionParseStandings):
                     contest.statistics_update_done()
                 exception_error = str(e)
+                result_fields.update(stage=stage, error_type=type(e).__name__, http_status=parser_http_status(e))
                 self.logger.warning(f"parse_statistic exception: {e}")
                 progress_bar.set_postfix(exception=str(e), cid=str(contest.pk))
             except Exception as e:
@@ -2218,12 +2248,21 @@ class Command(BaseCommand):
                 if isinstance(e, FailOnGetResponse) and e.code in {403}:
                     event_status = EventStatus.WARNING
                 exception_error = str(e)
+                result_fields.update(stage=stage, error_type=type(e).__name__, http_status=parser_http_status(e))
                 error_counter[str(e)] += 1
                 self.logger.debug(colored_format_exc())
                 self.logger.error(f"parse_statistic exception: {e}")
                 has_error = True
                 if stop_on_error:
                     print(colored_format_exc())
+            finally:
+                log_operation(
+                    "Standings parse",
+                    status=event_status,
+                    **operation_context,
+                    duration_ms=round((monotonic() - started) * 1000),
+                    **result_fields,
+                )
 
             if not specific_users:
                 module = resource.module

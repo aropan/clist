@@ -106,50 +106,20 @@ services:
       db:
         condition: service_healthy
     restart: unless-stopped
-  bugsink:
-    image: bugsink/bugsink:2.6.3
+  rustrak:
+    image: rustrak/rustrak-server:v0.33.0-postgres
     networks:
       - clist_network
     volumes:
-      - ./config/bugsink/clist_settings.py:/app/clist_settings.py:ro
-      - ./config/bugsink/clist_api.py:/app/clist_api.py:ro
-    environment:
-      - DJANGO_SETTINGS_MODULE=clist_settings
+      - rustrak_data:/data
     env_file:
-      - ./.env.bugsink
+      - ./.env.rustrak
     depends_on:
       db:
         condition: service_healthy
+    stop_grace_period: 30s
     cpus: 1.0
     mem_limit: 512m
-    restart: unless-stopped
-  maintenance:
-    image: python:3.14.7-alpine3.24@sha256:9e9fde4d32eedce0b661d9ab91e826b62dddf28e928c230ec55f1866cac66b01
-    command: ["/bin/sh", "/opt/maintenance/entrypoint.sh"]
-    networks:
-      - clist_network
-    volumes:
-      - ./config/maintenance:/opt/maintenance:ro
-    secrets:
-      - bugsink_api
-    cpus: 0.1
-    mem_limit: 64m
-    restart: unless-stopped
-  healthchecks:
-    image: healthchecks/healthchecks:v4.4
-    networks:
-      - clist_network
-    volumes:
-      - ./config/healthchecks/local_settings.py:/opt/healthchecks/hc/local_settings.py:ro
-      # Directory (not single-file) mount so file replacements are seen live.
-      - ./config/healthchecks:/opt/healthchecks/provisioning:ro
-    env_file:
-      - ./.env.healthchecks
-    depends_on:
-      db:
-        condition: service_healthy
-    cpus: 0.5
-    mem_limit: 384m
     restart: unless-stopped
   db:
     build:
@@ -312,8 +282,6 @@ secrets:
     file: ./.env.db
   monitoring_conf:
     file: ./.env.monitoring
-  bugsink_api:
-    file: ./.env.bugsink-api
 
 volumes:
   postgres_data:
@@ -322,6 +290,12 @@ volumes:
       type: none
       o: bind
       device: ./volumes/postgres_data
+  rustrak_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./volumes/rustrak_data
   redis_data:
     driver: local
     driver_opts:

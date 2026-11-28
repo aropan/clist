@@ -28,6 +28,12 @@ docker compose exec dev ./manage.py makemigrations <app>
 
 Do not start long-running services without saying what will run and why.
 
+## Monitoring
+
+[`configure.py`](../configure.py) creates the monitoring configuration files.
+In a development-only installation, leave `SENTRY_DSN` empty to skip reporting.
+See [Rustrak setup](infrastructure.md#rustrak-setup) to configure monitoring.
+
 ## Management commands
 
 Defined in [`src/ranking/management/commands/`](../src/ranking/management/commands/).
@@ -59,5 +65,5 @@ Every command exposes `--help`. For `parse_statistic` specifically, common flags
 can still write contest problems and event logs; use the offline regression tests in
 [testing.md](testing.md#parser-regression-tests) when you need a non-mutating check.
 
-To add or fix a management command (CLIST house style + cron/Healthchecks monitor wiring),
+To add or fix a management command (CLIST house style and Rustrak cron monitoring),
 follow the [`add-management-command` skill](../.agents/skills/add-management-command/SKILL.md).

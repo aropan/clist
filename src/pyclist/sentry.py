@@ -1,13 +1,59 @@
 import sys
+from random import random
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from requests.exceptions import HTTPError as RequestsHTTPError
+from sentry_sdk import logger as sentry_logger
 from sentry_sdk.utils import iter_event_frames
 
 from utils.logger import credential_log_path
 
 PARSER_COMMANDS = ("parse_statistic", "parse_accounts_infos")
+
+
+def log_operation(message, *, status, **fields):
+    # Rustrak searches the message body. Keep the same fields typed in the detail view.
+    attributes = {key: value for key, value in fields.items() if value is not None}
+    attributes["status"] = status
+    body = " ".join(f"{key}={value}" for key, value in attributes.items())
+    write = {"failed": sentry_logger.error, "warning": sentry_logger.warning}.get(status, sentry_logger.info)
+    write(f"{message} {body}", attributes=attributes)
+
+
+def sample_http_trace(context, *, rate):
+    is_http = "wsgi_environ" in context or context.get("asgi_scope", {}).get("type") == "http"
+    # Sample locally so incoming trace headers cannot raise the configured rate.
+    return is_http and random() < rate
+
+
+def prepare_transaction(event, hint):
+    if event.get("transaction_info", {}).get("source") != "route":
+        return None
+
+    # Keep route templates and timings. The SDK also collects request and user data for errors.
+    fields = (
+        "event_id",
+        "type",
+        "transaction",
+        "transaction_info",
+        "environment",
+        "platform",
+        "release",
+        "start_timestamp",
+        "timestamp",
+    )
+    timing_fields = {"trace_id", "span_id", "parent_span_id", "op", "origin", "status"}
+    trace = event.get("contexts", {}).get("trace", {})
+    span_fields = timing_fields | {"start_timestamp", "timestamp"}
+    transaction = {key: event[key] for key in fields if key in event}
+    transaction["contexts"] = {"trace": {key: value for key, value in trace.items() if key in timing_fields}}
+    transaction["spans"] = [
+        {key: value for key, value in span.items() if key in span_fields} for span in event.get("spans", [])
+    ]
+    if method := event.get("request", {}).get("method"):
+        transaction["request"] = {"method": method}
+    return transaction
 
 
 def prepare_event(event, hint):
@@ -59,6 +105,12 @@ def tag_parser_event(event, hint):
     if error is None:
         return event
 
+    if status := parser_http_status(error):
+        tags["http_status"] = str(status)
+    return event
+
+
+def parser_http_status(error):
     # The requester reads its defaults after Django loads the environment.
     from utils.requester import FailOnGetResponse
 
@@ -72,7 +124,6 @@ def tag_parser_event(event, hint):
         else:
             status = None
         if isinstance(status, int) and 100 <= status <= 599:
-            tags["http_status"] = str(status)
-            break
+            return status
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    return event
+    return None

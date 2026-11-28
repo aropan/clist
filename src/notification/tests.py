@@ -342,6 +342,7 @@ class TelegramSendoutFailureTest(TestCase):
             TemporaryDirectory() as temp_dir,
             patch.object(Command, "CONFIG_FILE", f"{temp_dir}/config.yaml"),
             patch.object(Command.TELEGRAM_BOT, "send_message", side_effect=error) as send,
+            patch("pyclist.sentry.sentry_logger.warning") as warn,
             self.assertLogs("notification.sendout.tasks", level="DEBUG") as logs,
         ):
             call_command("sendout_tasks")
@@ -352,6 +353,10 @@ class TelegramSendoutFailureTest(TestCase):
         output = "\n".join(logs.output)
         assert marker not in output
         assert f"task {task.pk} (NetworkError)" in output
+        warn.assert_called_once()
+        summary = warn.call_args.kwargs["attributes"]
+        assert (summary["done"], summary["failed"], summary["deleted"]) == (0, 1, 0)
+        assert marker not in str(warn.call_args)
 
 
 class TelegramSendoutTest(SimpleTestCase):

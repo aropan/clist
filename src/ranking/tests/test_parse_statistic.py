@@ -55,14 +55,19 @@ class ParseStatisticDiagnosticsTest(SimpleTestCase):
         logger = logging.getLogger("ranking.parse.statistic.test")
 
         with (
+            mock.patch("pyclist.sentry.sentry_logger.warning") as warn,
             self.assertLogs(logger, level=logging.WARNING) as logs,
-            log_long_operation(logger, "Apply standings", warning_seconds=10, contest_id=123),
+            log_long_operation(logger, "Apply standings", warning_seconds=10, resource="example.org", contest_id=123),
         ):
             timer.call_args.args[1]()
 
         assert "Apply standings is still running after 10 seconds" in logs.output[0]
         assert "contest_id=123" in logs.output[0]
         assert "Caller thread stack:" in logs.output[0]
+        body = warn.call_args.args[0]
+        assert "resource=example.org contest_id=123 " in body
+        assert "Caller thread stack" not in body
+        assert warn.call_args.kwargs["attributes"]["stage"] == "apply_standings"
         assert timer.return_value.daemon is True
         timer.return_value.start.assert_called_once_with()
         timer.return_value.cancel.assert_called_once_with()
@@ -238,8 +243,9 @@ class ParseStatisticConcurrencyTest(TestCase):
         assert self.contest.submissions_info == {}
         assert not Statistics.objects.filter(contest=self.contest).exists()
 
-    def test_bugsink_tags_follow_parser_errors_only(self):
+    def test_sentry_tags_follow_parser_errors_only(self):
         events = []
+        logs = []
 
         def collect(event, hint):
             events.append(tag_parser_event(event, hint).get("tags", {}))
@@ -257,6 +263,7 @@ class ParseStatisticConcurrencyTest(TestCase):
             default_integrations=False,
             integrations=[LoggingIntegration(event_level=logging.ERROR)],
             before_send=collect,
+            before_send_log=lambda log, hint: logs.append(log),
         )
         with sentry_sdk.isolation_scope() as scope:
             scope.set_client(client)
@@ -269,6 +276,16 @@ class ParseStatisticConcurrencyTest(TestCase):
             {"command": "parse_accounts_infos", "resource": self.resource.host},
             {},
         ]
+        standings, accounts = logs
+        assert f"resource={self.resource.host} contest_id={self.contest.pk} " in standings["body"]
+        assert standings["attributes"]["http_status"] == 403
+        assert standings["attributes"]["stage"] == "get_standings"
+        assert standings["severity_text"] == "warn"
+        assert "contest_id=" not in accounts["body"]
+        assert accounts["attributes"]["resource"] == self.resource.host
+        assert accounts["attributes"]["error_type"] == "ValueError"
+        assert accounts["severity_text"] == "error"
+        assert "missing account" not in accounts["body"]
 
     def test_completed_result_does_not_append_applied_name_override(self):
         self.contest.info["additions"] = {

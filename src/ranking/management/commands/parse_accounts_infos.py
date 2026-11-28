@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
 from logging import getLogger
+from time import monotonic
 
 import arrow
 import django_rq
@@ -23,6 +24,7 @@ from logify.rq import fail_live_event_logs, interrupt_live_event_logs, interrupt
 from notification.models import Subscription
 from notification.utils import compose_message_by_submissions, send_messages
 from pyclist.decorators import analyze_db_queries
+from pyclist.sentry import log_operation, parser_http_status
 from ranking.management.modules.common import LOG
 from ranking.management.modules.excepts import ExceptionParseAccounts, ProxyLimitReached
 from ranking.models import Account
@@ -259,6 +261,8 @@ class Command(BaseCommand):
             account = None
             exception_error = None
             event_status = EventStatus.COMPLETED
+            started = monotonic()
+            error_fields = {}
             seen = set()
             n_accounts_to_update = total
             try:
@@ -448,9 +452,11 @@ class Command(BaseCommand):
             except (ExceptionParseAccounts, ProxyLimitReached) as e:
                 event_status = EventStatus.WARNING
                 exception_error = str(e)
+                error_fields.update(error_type=type(e).__name__, http_status=parser_http_status(e))
             except Exception as e:
                 event_status = EventStatus.FAILED
                 exception_error = str(e)
+                error_fields.update(error_type=type(e).__name__, http_status=parser_http_status(e))
                 self.logger.debug(colored_format_exc())
                 self.logger.warning(f"resource = {resource}")
                 self.logger.error(f"Parse accounts infos: {e}")
@@ -459,6 +465,7 @@ class Command(BaseCommand):
                 resource.n_accounts_to_update = n_accounts_to_update
                 resource.save(update_fields=["n_accounts_to_update"])
 
+            summary_status = event_status
             if regular_update:
                 try:
                     updated = arrow.get(now + timedelta(days=1)).ceil("day").datetime
@@ -468,6 +475,9 @@ class Command(BaseCommand):
                             a.save(update_fields=["updated"])
                             n_counter["reupdated"] += 1
                 except Exception as e:
+                    error_fields["reschedule_error_type"] = type(e).__name__
+                    if summary_status == EventStatus.COMPLETED:
+                        summary_status = EventStatus.WARNING
                     self.logger.debug(colored_format_exc())
                     self.logger.error(f"Parse accounts infos changing update time: {e}")
 
@@ -483,6 +493,19 @@ class Command(BaseCommand):
                 resource_result.update_event_log(event_log)
 
             self.logger.info(f"Parsed accounts infos (resource = {resource}): {message}")
+            log_operation(
+                "Accounts parse",
+                status=summary_status,
+                resource=resource.host,
+                contest_id=args.contest_id,
+                event_log_id=event_log.pk,
+                job_id=event_log.job_id,
+                received=total - n_accounts_to_update,
+                skipped=n_counter.get("skip", 0),
+                deleted=n_counter.get("deleted", 0),
+                duration_ms=round((monotonic() - started) * 1000),
+                **error_fields,
+            )
             if update_submissions_info:
                 self.logger.info(f"Update submissions info: {update_submissions_info}")
                 n_counter["update_submissions_info"] = update_submissions_info

@@ -97,6 +97,9 @@ COPY config/supervisord.conf /etc/supervisord.conf
 COPY config/logrotate.conf /etc/logrotate.d/clist
 RUN chmod 0644 /etc/logrotate.d/clist
 
+ARG CLIST_REVISION=""
+RUN if [ -n "$CLIST_REVISION" ]; then printf 'SENTRY_RELEASE=clist@%s\n' "$CLIST_REVISION" > /etc/clist-release.env; fi
+
 CMD ["scripts/start-production.bash"]
 
 

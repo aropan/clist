@@ -13,6 +13,7 @@ import logging
 import os
 import warnings
 from datetime import datetime
+from functools import partial
 
 import fontawesomefree
 import pycountry
@@ -29,7 +30,7 @@ from stringcolor import cs
 
 from pyclist import conf
 from pyclist.paths import LOGIN_PATH
-from pyclist.sentry import prepare_event
+from pyclist.sentry import prepare_event, prepare_transaction, sample_http_trace
 from tg.constants import TELEGRAM_LOGGER_NAME
 
 # disable UnorderedObjectListWarning when using autocomplete_fields
@@ -43,6 +44,8 @@ env = Env()
 env.read_env(env("DJANGO_ENV_FILE"))
 env.read_env(env("DJANGO_DB_CONF", default="/run/secrets/db_conf"))
 env.read_env(env("DJANGO_MONITORING_CONF", default="/run/secrets/monitoring_conf"))
+if os.path.isfile("/etc/clist-release.env"):
+    env.read_env("/etc/clist-release.env")
 
 ADMINS = conf.ADMINS
 
@@ -777,8 +780,7 @@ ALLOWED_REDIRECT_HOSTS_ = {
     "clist.by",
     "dev.clist.by",
     "grafana.clist.by",
-    "bugsink.clist.by",
-    "healthchecks.clist.by",
+    "rustrak.clist.by",
     "pgadmin.clist.by",
     "netdata.clist.by",
 }
@@ -1150,11 +1152,19 @@ SHELL_PLUS_IMPORTS = [
 FORM_LOGOUT_DELAY_IN_MINUTES = 10
 
 
-# Error tracking (Bugsink, sentry-sdk compatible)
+# Error tracking (Rustrak, sentry-sdk compatible)
 if not DEBUG:
+    sentry_traces_sample_rate = env.float("SENTRY_TRACES_SAMPLE_RATE", default=0.0)
+    if not 0.0 <= sentry_traces_sample_rate <= 1.0:
+        raise ValueError("SENTRY_TRACES_SAMPLE_RATE must be between 0 and 1")
     sentry_sdk.init(
         dsn=env("SENTRY_DSN"),
         before_send=prepare_event,
+        before_send_transaction=prepare_transaction,
+        traces_sampler=partial(sample_http_trace, rate=sentry_traces_sample_rate)
+        if sentry_traces_sample_rate
+        else None,
+        trace_propagation_targets=[],
         integrations=[
             DjangoIntegration(),
             LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),

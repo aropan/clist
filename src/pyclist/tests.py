@@ -1,5 +1,6 @@
 import json
 import logging
+from unittest.mock import patch
 from urllib.parse import quote, urlencode
 
 from django.conf import settings
@@ -12,7 +13,7 @@ from django.utils.log import log_response
 
 from events.models import Event, Participant
 from pyclist.middleware import LocalhostCookieMiddleware
-from pyclist.sentry import prepare_event
+from pyclist.sentry import prepare_event, prepare_transaction, sample_http_trace
 from true_coders.models import Coder
 
 COOKIE_NAMES = (settings.SESSION_COOKIE_NAME, settings.CSRF_COOKIE_NAME, "_skip_promotion_id")
@@ -124,6 +125,41 @@ class CredentialErrorEventTest(SimpleTestCase):
         (record,) = logs.records
         formatter = next(handler.formatter for handler in logging.getLogger().handlers if handler.name == "production")
         assert formatter.format(record).endswith(r"GET /api/v4/coder/label\r\n\t\x85\u2028/ returned 500")
+
+
+class SentryTransactionTest(SimpleTestCase):
+    def test_samples_http_requests_locally(self):
+        contexts = [{"wsgi_environ": {}}, {"asgi_scope": {"type": "http"}}]
+        for context in contexts:
+            with self.subTest(context=context), patch("pyclist.sentry.random", side_effect=[0.005, 0.02]):
+                assert sample_http_trace({**context, "parent_sampled": False}, rate=0.01)
+                assert not sample_http_trace({**context, "parent_sampled": True}, rate=0.01)
+
+        assert not sample_http_trace({"asgi_scope": {"type": "websocket"}}, rate=1.0)
+        assert not sample_http_trace({"transaction_context": {"op": "queue.task"}}, rate=1.0)
+
+    def test_keeps_only_route_and_span_timings(self):
+        credential = "synthetic-credential"
+        event = {
+            "type": "transaction",
+            "transaction": "/party/{key}/join/",
+            "transaction_info": {"source": "route"},
+            "request": {"method": "POST", "url": f"https://clist.invalid/party/{credential}/join/"},
+            "user": {"id": credential},
+            "breadcrumbs": {"values": [{"message": credential}]},
+            "contexts": {"trace": {"op": "http.server", "status": "ok", "data": {"body": credential}}},
+            "spans": [{"op": "db", "start_timestamp": 1, "timestamp": 2, "description": credential}],
+        }
+
+        transaction = prepare_transaction(event, {})
+        assert credential not in json.dumps(transaction)
+        assert transaction["transaction"] == "/party/{key}/join/"
+        assert transaction["contexts"] == {"trace": {"op": "http.server", "status": "ok"}}
+        assert transaction["request"] == {"method": "POST"}
+        assert transaction["spans"] == [{"op": "db", "start_timestamp": 1, "timestamp": 2}]
+
+        event["transaction_info"] = {"source": "url"}
+        assert prepare_transaction(event, {}) is None
 
 
 class ChartDeleteTest(TransactionTestCase):

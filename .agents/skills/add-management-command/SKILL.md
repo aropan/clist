@@ -2,7 +2,7 @@
 name: add-management-command
 description: >-
   Add or change a CLIST Django management command, including arguments,
-  resource selection, EventLog monitoring, or cron and Healthchecks wiring.
+  resource selection, EventLog monitoring, or Rustrak cron monitoring.
   Applies to commands under src/*/management/commands/.
 ---
 
@@ -46,7 +46,7 @@ A per-resource event is useful when individual failures need to be visible.
 A simpler command may only need normal logging. Check status transitions
 against `EventStatus` before adding a new pattern.
 
-## Cron and Healthchecks
+## Cron monitoring
 
 If the command needs scheduling, add it to `config/cron` through
 `src/run-manage.bash`. Existing monitored entries use this shape:
@@ -55,13 +55,20 @@ If the command needs scheduling, add it to `config/cron` through
 <schedule> env MONITOR_NAME=<slug> /usr/src/clist/run-manage.bash <command> [args]
 ```
 
-A monitor is optional. With `MONITOR_NAME`, the runner sends start and result
-pings but **does not create the check**. Add the same slug, schedule, grace,
-and description to `config/healthchecks/provision.py`. That file is applied
-separately to the Healthchecks container; see
-[docs/infrastructure.md](../../../docs/infrastructure.md) for the
-provisioning command. Keep the cron schedule and provisioned schedule aligned.
-Do not edit live monitoring settings unless the task includes that operation.
+A monitor is optional. With `MONITOR_NAME` and `SENTRY_DSN`,
+`src/scripts/rustrak-cron.bash` sends start and result check-ins to Rustrak.
+Add the same slug and UTC schedule to `MONITORS` in
+`src/scripts/provision_rustrak.py`. Choose a check-in margin and maximum
+runtime that account for normal overruns and runs skipped by `flock`.
+
+Apply the provisioner when the task includes updating live monitoring settings.
+
+```bash
+docker compose exec -T prod python scripts/provision_rustrak.py --env-file - < .env.rustrak
+```
+
+See [Cron monitoring](../../../docs/infrastructure.md#cron-monitoring)
+for token setup and operational details.
 
 ## Verify and report
 

@@ -19,11 +19,7 @@ How CLIST is containerized and operated. **High-risk area** — change only with
 | `netdata` | System metrics |
 | `legacy` | Legacy PHP app (`legacy/Dockerfile`, `php:8.5.12-fpm-trixie`) served alongside Django |
 | `loki`, `alloy`, `grafana` | Log collection, aggregation, and dashboards |
-| `bugsink` | Self-hosted error tracking (sentry-sdk compatible), DB in `db`; env in `.env.bugsink` |
-| `maintenance` | Cron tasks (UTC); resolve Bugsink issues after two months of inactivity, preserving history and reopening on recurrence |
-| `healthchecks` | Self-hosted cron monitoring (pinged by both cron runners), DB in `db`; env in `.env.healthchecks` |
-
-`configure.py` creates `.env.bugsink-api` for the `bugsink_api` secret; fill `BUGSINK_API_TOKEN` to enable the task.
+| `rustrak` | Error tracking, cron monitoring, and request tracing |
 
 PostgreSQL and Redis expose Compose health checks. Database-dependent services
 start only after PostgreSQL accepts connections, and `prod`, `dev` and `legacy`
@@ -37,9 +33,9 @@ blocked by an application database outage.
 ## PostgreSQL backups
 
 The `backup` Compose profile creates an online logical backup of every connectable
-non-template database in `db`, plus roles and tablespaces. It does not include Redis,
-media/shared files, monitoring data, certificates, `.env` files, or other Docker
-volumes.
+non-template database in `db`, including `rustrak`, plus roles and tablespaces.
+Redis, media/shared files, Rustrak's ingest spool and source maps, certificates,
+`.env` files, and other Docker volumes are outside this backup.
 
 Production RQ state is stored separately in `volumes/redis_data/dump.rdb`; it is not
 part of the PostgreSQL backup. Before maintenance where exact queue state matters,
@@ -86,28 +82,70 @@ The active cluster is mounted from `volumes/postgres_data`. The previous Postgre
 reference. Once PostgreSQL 18 has accepted new writes, PostgreSQL 14 is stale and is
 not a direct rollback target without a separate data synchronization step.
 
-The app-side error-tracking DSN and Healthchecks ping key live in `.env.monitoring`
-(mounted into `prod`/`dev`/`legacy` as the `monitoring_conf` docker secret).
+## Rustrak setup
 
-Healthchecks retention, per-check schedule/grace/description and the Telegram alert
-channel live in the DB, not in settings. They are pinned as config-as-code in
-[`config/healthchecks/provision.py`](../config/healthchecks/provision.py). The
-`config/healthchecks` dir is mounted into the `healthchecks` container at
-`/opt/healthchecks/provisioning` (a **directory** mount, so edits are seen live —
-a single-file bind pins the host inode and goes stale when an editor replaces the
-file). It is **not** applied automatically — run it by hand (idempotent) after
-editing it or after adding a monitored cron:
+In the `db` PostgreSQL cluster, create the `rustrak` database and a dedicated
+login role named `rustrak` that owns it. Give the Rustrak container write access
+to its data directory.
 
-```
-docker compose exec healthchecks sh -c 'python manage.py shell < /opt/healthchecks/provisioning/provision.py'
+```bash
+mkdir -p volumes/rustrak_data
+sudo chown 65532:65532 volumes/rustrak_data
 ```
 
-Both cron runners — `run-manage.bash` (Django, `config/cron`) and `legacy/update.bash`
-(legacy PHP, `legacy/cron`) — share the ping/run logic in
-[`src/scripts/healthchecks.bash`](../src/scripts/healthchecks.bash), which the legacy
-container gets via a read-only bind mount (`./src/scripts` → `/usr/src/legacy/scripts`).
-On failure they post the tail of the command log as the ping body, so the traceback is
-visible on the check page (capped by `PING_BODY_LIMIT`).
+Use the [environment template](../.env.rustrak.template) to configure the database
+connection, initial administrator, and session key in `.env.rustrak`. Start the
+service and verify it from the Compose network.
+
+```bash
+docker compose up -d rustrak
+docker compose exec -T prod curl -fsS -o /dev/null http://rustrak:8080/health/ready
+```
+
+Set up DNS and issue a TLS certificate for `rustrak.clist.by` through the
+[HTTP-01 challenge location](../config/nginx/conf.d/certbot.conf). Validate and
+reload Nginx with [the Rustrak vhost](../config/nginx/conf.d/rustrak.conf). Ensure
+`ALLOWED_HOSTS` in `src/.env.prod` includes the domain, then
+[apply the production settings](#reload-production-settings) before signing in.
+
+Grant `true_coders.can_rustrak_auth` to the relevant users or groups in Django
+admin. If the permission is missing, create `can_rustrak_auth` on the
+`true_coders.Coder` content type in the Django shell. Users sign in to CLIST,
+then to Rustrak.
+
+### Cron monitoring
+
+In Rustrak, create an API token under **Settings → API Tokens** with access to
+**All authorized projects**. Allow it to create projects and manage retention
+and monitors. Save it as `RUSTRAK_API_TOKEN` in `.env.rustrak`. For Telegram cron
+alerts, include access to manage integrations and alert rules, and fill in the
+Telegram settings in `.env.rustrak`.
+
+Run the [provisioner](../src/scripts/provision_rustrak.py) to set up the `clist`
+project, cron monitors, retention, and optional alerts. Rerun it when the
+provisioned settings change.
+
+```bash
+docker compose exec -T prod python scripts/provision_rustrak.py --env-file - < .env.rustrak
+```
+
+Use `dev` in this command to apply definitions from the working tree. Keep the
+monitor definitions in sync with the cron schedules.
+
+In `.env.monitoring`, set `SENTRY_DSN=http://<sentry_key>@rustrak:8080/<project_id>`
+using the key and project ID from the `clist` DSN. Recreate `prod` and `legacy` to
+apply it, then verify errors and cron check-ins in Rustrak. After that check,
+retire any previous Bugsink, Healthchecks, and `maintenance` containers. Keep
+the old databases during the cutover.
+
+### Django performance tracing
+
+Performance shows timings for sampled Django HTTP requests. To collect a 1%
+sample, set `SENTRY_TRACES_SAMPLE_RATE=0.01` in `.env.monitoring` and
+[apply the production settings](#reload-production-settings). The default `0.0`
+disables tracing.
+
+## Scheduled jobs and integrations
 
 The Django cron runs `ensure_telegram_webhook` from [`config/cron`](../config/cron).
 It restores a missing or mismatched registration for `/telegram/incoming/`.
@@ -155,10 +193,7 @@ docker compose exec dev ./manage.py update_resource_activity
 Until the first successful refresh, `/resources/` shows Activity as unavailable
 and orders resources by host. All `Resource.priority_objects` queries order by
 Activity descending, with uncalculated scores last and host as the tie-breaker;
-the legacy calculated priority is no longer used. The `resource-activity`
-Healthchecks entry is defined in `config/healthchecks/provision.py`; apply provisioning
-separately with the Healthchecks shell command shown earlier in this section
-when enabling the production cron.
+the legacy calculated priority is no longer used.
 
 Static network `10.42.0.x`. `dev` mounts `./src/:/usr/src/clist/`.
 
@@ -169,7 +204,8 @@ application check:
 
 ```bash
 docker compose config --quiet
-docker compose up --detach --build prod
+mise run build-prod
+docker compose up --detach prod
 docker compose ps
 docker compose exec -T prod python manage.py check
 ```
@@ -178,10 +214,29 @@ The `backup` service is not started by this command because it belongs to the `t
 profile. Check active RQ jobs before intentionally recreating `prod`; interrupted jobs
 can be restored from Redis but may need to be requeued if RQ marks them abandoned.
 
+The production build records `SENTRY_RELEASE=clist@<git-sha>` for Django, including
+RQ workers and cron commands, and appends `-dirty` for a dirty checkout. A direct
+Compose build without `CLIST_REVISION` leaves `SENTRY_RELEASE` unset.
+
+### Reload production settings
+
+For the first deployment with Rustrak or Performance support, build the updated
+image using the [routine Compose update](#routine-compose-update).
+
+After changing only a mounted settings file such as `.env.monitoring` or
+`src/.env.prod`, force Compose to recreate `prod` so Django reads the new
+settings.
+
+```bash
+docker compose up --detach --no-deps --force-recreate prod
+```
+
+### Runtime image updates
+
 Runtime services use a mix of version channels and pinned releases in
 [`docker-compose.yml`](../docker-compose.yml): Redis, Netdata and pgAdmin follow a
-major release; Grafana, Loki and Healthchecks follow a minor release; Certbot is
-pinned to a version and digest, and Bugsink and Alloy to exact version tags.
+major release; Grafana and Loki follow a minor release; Certbot is pinned to a
+version and digest, and Rustrak and Alloy to exact version tags.
 A routine `up` reuses locally available images and the build cache.
 Refresh runtime and base images explicitly, then recreate affected containers:
 
@@ -196,9 +251,6 @@ including Alloy's exact version tag, can be republished; the `pull` command
 above may then fetch a different image without a Compose change. Certbot's
 digest keeps its image content fixed until the digest is updated in Compose.
 The Python application base remains pinned to its tested patch and digest.
-
-Provision the Bugsink dashboard's read-only PostgreSQL access with
-`docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d bugsink' < config/grafana/bugsink-reader.sql`.
 
 Grafana stores its SQLite database, users, plugins, and unified-storage data in
 `grafana_data`. Before a Grafana major upgrade, stop only Grafana and make a cold
@@ -251,7 +303,6 @@ Production runs ASGI (Daphne), uWSGI, cron, redis, logrotate, and **four RQ queu
 | [`config/ipython_config.py`](../config/ipython_config.py) | Enhanced Django shell |
 | [`config/logrotate.conf`](../config/logrotate.conf) | Log rotation |
 | [`config/cron`](../config/cron) | crontab triggers for management commands |
-| [`config/maintenance/`](../config/maintenance/) | Maintenance schedules and task scripts |
 | `config/nginx/` | nginx `conf.d/`, `logrotate.d/`, cron |
 | `config/postgres/` | `postgresql.conf`, supervisord, cron |
 | `config/grafana/` | Grafana provisioning |
