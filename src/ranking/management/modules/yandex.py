@@ -7,6 +7,8 @@ from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor as PoolExecutor
 from copy import deepcopy
 from datetime import timedelta
+from itertools import groupby
+from operator import itemgetter
 from typing import ClassVar
 from urllib.parse import urljoin
 
@@ -37,6 +39,25 @@ def normalize_standings_url(url):
 
 def request_get(*args, **kwargs):
     return REQ.get(*args, with_curl=True, **kwargs)
+
+
+def get_ip_fields(problems):
+    submissions = [
+        (info.get("timestamp"), info["run_id"], info["ip"], short)
+        for short, problem in problems.items()
+        for info in problem.get("_submission_infos", [])
+    ]
+    # Older cached submissions only have run IDs to establish their order.
+    order = itemgetter(0, 1) if all(timestamp is not None for timestamp, *_ in submissions) else itemgetter(1)
+    submissions.sort(key=order)
+
+    ips = set()
+    groups = []
+    for ip, entries in groupby(submissions, key=itemgetter(2)):
+        ips.add(ip)
+        shorts = dict.fromkeys(short for _, _, _, short in entries)
+        groups.append(f"{ip}: {' '.join(shorts)}")
+    return {"_ips": sorted(ips), "_n_ips": len(ips), "_ip_groups": groups, "_n_ip_groups": len(groups)}
 
 
 class Statistic(BaseModule):
@@ -651,13 +672,9 @@ class Statistic(BaseModule):
 
             row["problems"] = self.merge_dict(submission_infos[name], row["problems"])
 
-            ips = set()
-            for _short, problem in row["problems"].items():
-                ips |= {info["ip"] for info in problem.get("_submission_infos", [])}
-            contest_ips |= ips
-            row["_ips"] = sorted(ips)
-            contest_n_ips |= {len(ips)}
-            row["_n_ips"] = len(ips)
+            row.update(get_ip_fields(row["problems"]))
+            contest_ips.update(row["_ips"])
+            contest_n_ips.add(row["_n_ips"])
 
             for ip in row["_ips"]:
                 if ip not in whois:

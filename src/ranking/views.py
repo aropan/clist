@@ -1021,7 +1021,7 @@ def get_standings_fields(
             v = k
         else:
             k, v = k
-        if k in contest_fields:
+        if k in contest_fields and (view_private_fields or not is_private_field(k)):
             fields[k] = v
 
     division_addition_fields = inplace_division and divisions_order and division != divisions_order[0]
@@ -1126,8 +1126,9 @@ def standings(request, contest, other_contests=None, template="standings.html", 
     context = {}
     contests_timelines = {}
     contests_ids = {}
+    contests = [contest, *(other_contests or [])]
     if other_contests is not None:
-        for i, c in enumerate([contest, *other_contests], start=1):
+        for i, c in enumerate(contests, start=1):
             contests_ids[c.pk] = i
             contests_timelines[c.pk] = c.get_timeline_info()
 
@@ -1269,7 +1270,9 @@ def standings(request, contest, other_contests=None, template="standings.html", 
                 if psrc in order:
                     order[order.index(psrc)] = dsrc
 
-    view_private_fields = request.has_contest_perm("view_private_fields", contest)
+    view_private_fields = all(request.has_contest_perm("view_private_fields", c) for c in contests)
+    if not view_private_fields:
+        hidden_fields_values = [field for field in hidden_fields_values if not is_private_field(field)]
 
     fields = get_standings_fields(
         contest,
@@ -1718,6 +1721,10 @@ def standings(request, contest, other_contests=None, template="standings.html", 
             else:
                 field = "account__country"
             statistics = statistics.annotate(groupby=F(field))
+        elif groupby == "ip_groups":
+            # Returning to the same IP and tasks still counts as one participant in this group.
+            group = RawSQL("""unnest(ARRAY(SELECT DISTINCT jsonb_array_elements_text(addition -> '_ip_groups')))""", [])
+            statistics = statistics.annotate(groupby=group)
         elif is_ip_field(groupby) and "list" in types:
             raw_sql = f"""json_array_elements((("addition" ->> '_{groupby}'))::json)"""
             raw_sql += """ #>>'{}' """  # trim double quotes
@@ -1833,7 +1840,8 @@ def standings(request, contest, other_contests=None, template="standings.html", 
                 context["my_statistics_rev"] = True
 
     # field_instead_key
-    if (field_instead_key := request.GET.get("field_instead_key")) and field_instead_key in contest_fields:
+    field_instead_key = request.GET.get("field_instead_key")
+    if field_instead_key in contest_fields and (view_private_fields or not is_private_field(field_instead_key)):
         context["field_instead_key"] = f"addition__{field_instead_key}"
 
     relative_problem_time = contest.resource.info.get("standings", {}).get("relative_problem_time")

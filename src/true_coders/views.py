@@ -70,6 +70,7 @@ from clist.templatetags.extras import (
     get_problem_short,
     get_timezones,
     has_update_statistics_permission,
+    is_private_field,
     is_rating_prediction_field,
     is_yes,
     query_transform,
@@ -2365,7 +2366,7 @@ def search(request, **kwargs):
         assert "__" not in field
 
         view_private_fields = request.has_contest_perm("view_private_fields", contest)
-        if field.startswith("_") and not view_private_fields:
+        if (field.startswith("_") or is_private_field(field)) and not view_private_fields:
             return HttpResponseBadRequest("You have no permission to view this field")
 
         mapping_fields = {"badge": "badges", "league": "leagues"}
@@ -2384,6 +2385,13 @@ def search(request, **kwargs):
                 return HttpResponseBadRequest("You have no permission to view this field")
             qs = contest.info.get(f"_{field}")
             qs = [v for v in qs if not text or text.lower() in str(v).lower()]
+        elif is_private_field(field) and f"_{field}" in contest.info.get("fields", []):
+            values = contest.statistics_set.order_by().values_list(f"addition___{field}", flat=True).distinct()
+            options = set()
+            for value in values.iterator():
+                if value is not None:
+                    options.update(value if isinstance(value, list) else [value])
+            qs = sorted(v for v in options if not text or text.lower() in str(v).lower())
         elif field in contest.info.get("fields", []):
             field = f"addition__{field}"
             qs = contest.statistics_set

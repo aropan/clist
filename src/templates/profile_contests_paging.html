@@ -80,7 +80,7 @@
         {% elif field in statistic_fields %}
         {% define statistic|get_item:field as value %}
         {% else %}
-        {% define statistic.addition|get_item:field as value %}
+        {% statistic_addition_field request statistic field as value %}
         {% endif %}
         {% include "field_value.html" with statistic=statistic addition=statistic.addition %}
     </td>

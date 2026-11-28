@@ -1720,12 +1720,19 @@ def format_to_significant_digits(number, digits):
 @register.filter
 def is_ip_field(field):
     field = field.strip("_")
-    return field in ["ips", "n_ips"] or field.startswith("whois_")
+    return field in {"ips", "n_ips", "ip_groups", "n_ip_groups"} or field.startswith("whois_")
 
 
 @register.filter
 def is_private_field(field):
-    return is_ip_field(field)
+    return is_ip_field(re.split(r"\.|__", field.lstrip("_"), maxsplit=1)[0])
+
+
+@register.simple_tag
+def statistic_addition_field(request, statistic, field):
+    if is_private_field(field) and not request.has_contest_perm("view_private_fields", statistic.contest):
+        return None
+    return get_item(statistic.addition, field)
 
 
 @register.filter

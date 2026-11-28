@@ -5,12 +5,14 @@ from unittest import mock
 from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
+from django.contrib.auth import get_user_model
 from django.db import connection
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
+from guardian.shortcuts import assign_perm
 
 from clist.models import Contest, Resource
 from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
@@ -24,6 +26,7 @@ from ranking.views import (
     versus,
 )
 from submissions.models import Language, Submission, Testing, Verdict
+from true_coders.models import Coder
 
 
 class VersusTest(SimpleTestCase):
@@ -331,6 +334,63 @@ class MixedTeamStandingsTest(TestCase):
         )
         assert response.status_code == 200
         assert {item["id"] for item in response.json()["items"]} == set(modes)
+
+    def test_ip_groups_require_contest_permission(self):
+        group = "192.0.2.10: B A"
+        other_group = "192.0.2.11: C"
+        groups = [group, other_group] * 25 + [group]
+        values = {"_ip_groups": groups, "_n_ip_groups": len(groups)}
+        self.bob.addition.update(values)
+        self.bob.save(update_fields=["addition"])
+        self.contest.info["fields"].extend(values)
+        self.contest.info["fields_types"] = {"_ip_groups": ["list"], "_n_ip_groups": ["int"]}
+        self.contest.save(update_fields=["info"])
+        self.resource.statistics_fields = {"types": self.contest.info["fields_types"]}
+        self.resource.save(update_fields=["statistics_fields"])
+        url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+        profile_url = reverse("coder:account", args=[self.bob.account.key, self.resource.host])
+        user = get_user_model().objects.create_user(username="ip-groups-reader")
+        Coder.objects.create(user=user, username=user.username)
+        self.client.force_login(user)
+
+        def participant_label(field):
+            response = self.client.get(url, {"field_instead_key": field})
+            assert response.status_code == 200
+            return BeautifulSoup(response.content, "html.parser").select_one(
+                f'[data-statistic-id="{self.bob.pk}"] .handle-div'
+            )
+
+        def filter_options(field):
+            return self.client.get(
+                reverse("coder:search"), {"query": "field-to-select", "cid": self.contest.pk, "field": field}
+            )
+
+        columns = {"field": list(values)}
+        self.assertNotContains(self.client.get(url, columns), group)
+        self.assertNotContains(self.client.get(profile_url, columns), group)
+        for field in values:
+            assert participant_label(field).get_text(strip=True) == self.bob.account.key
+            assert filter_options(field.lstrip("_")).status_code == 400
+
+        assign_perm("view_private_fields", user, self.contest)
+        assert participant_label("_ip_groups").find(title=str(groups))
+        assert participant_label("_n_ip_groups").get_text(strip=True) == str(len(groups))
+        self.assertContains(self.client.get(profile_url, columns), group)
+        for field, expected in (("ip_groups", [group, other_group]), ("n_ip_groups", [len(groups)])):
+            assert [item["id"] for item in filter_options(field).json()["items"]] == expected
+
+        response = self.client.get(url, {"field": "_ip_groups", "groupby": "ip_groups"})
+        assert response.status_code == 200
+        assert {row["groupby"]: row["n_accounts"] for row in response.context["statistics"]} == {
+            group: 1,
+            other_group: 1,
+        }
+
+        response = self.client.get(
+            "/api/v4/statistics/", {"account_id": self.bob.account_id, "with_more_fields": "true"}
+        )
+        (row,) = response.json()["objects"]
+        assert values.keys().isdisjoint(row["more_fields"] or {})
 
     def test_find_me_paginates_by_grouped_rows(self):
         with mock.patch.object(Contest, "standings_per_page", new_callable=mock.PropertyMock, return_value=2):
