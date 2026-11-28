@@ -15,7 +15,7 @@ import arrow
 from django.utils.timezone import now
 from first import first
 
-from clist.templatetags.extras import as_number, get_problem_key, is_solved
+from clist.templatetags.extras import as_number, get_problem_key, get_result_score, is_solved
 from logify.live import tqdm
 from ranking.management.modules import conf
 from ranking.management.modules.common import LOG, REQ, BaseModule, parsed_table
@@ -143,7 +143,7 @@ class Statistic(BaseModule):
 
         return url, page, table, c_page
 
-    def _update_submissions(self, fusers, standings):
+    def _update_submissions(self, fusers, standings, get_result_row=None):
         result = standings["result"]
 
         n_workers = 2
@@ -190,7 +190,11 @@ class Statistic(BaseModule):
                         task = row.pop("task").split()[0]
                         score = float(row.pop("score"))
 
-                        res = result.setdefault(user, collections.OrderedDict())
+                        res = (
+                            get_result_row(user)
+                            if get_result_row
+                            else result.setdefault(user, collections.OrderedDict())
+                        )
                         res.setdefault("member", user)
                         if name != user:
                             res["name"] = name
@@ -201,7 +205,7 @@ class Statistic(BaseModule):
                         if upsolve:
                             problem = problem.setdefault("upsolving", {})
                             problem_score = problem.get("result", 0)
-                            if "submission_time" not in problem:
+                            if problem_score < 0 and "submission_time" not in problem:
                                 problem_score = 0
                         else:
                             seconds = int((submission_time - self.start_time).total_seconds())
@@ -220,6 +224,8 @@ class Statistic(BaseModule):
                             problem.pop("submission_time", None)
                         elif problem_score > eps:
                             continue
+                        elif not upsolve and standings.get("keep_results"):
+                            problem.setdefault("result", 0)
                         elif problem_score < eps and (not st or st < row["submission_time"]) and upsolve:
                             problem["result"] = problem_score - 1
 
@@ -317,9 +323,12 @@ class Statistic(BaseModule):
                 first_pages_progress.update(first_pages_progress.total - first_pages_progress.n)
 
     @post_save_req
-    def get_standings(self, users=None, statistics=None, **kwargs):
+    def get_standings(self, users=None, statistics=None, more_statistics=None, **kwargs):
         result = {}
-        standings_url = self.standings_url or self.STANDING_URL_.format(self)
+        more_statistics = more_statistics or {}
+        standings_url = self.standings_url
+        if not standings_url or (standings_url == self.url and self.key.startswith("adt_")):
+            standings_url = self.STANDING_URL_.format(self)
 
         fusers = []
         page = self._get(self.url)
@@ -377,14 +386,22 @@ class Statistic(BaseModule):
                 else:
                     raise e
 
+        tasks_unavailable = False
         if not data:
             standings_url = self.url
             self._fetch_submissions_limit = None
             data = defaultdict(list)
             tasks = data.setdefault("TaskInfo", [])
             tasks_url = self.TASKS_URL_.format(self)
-            page = self._get(tasks_url)
-            table = parsed_table.ParsedTable(page)
+            try:
+                page = self._get(tasks_url)
+            except FailOnGetResponse as e:
+                if e.code != 404 or not self.key.startswith("adt_"):
+                    raise
+                tasks_unavailable = True
+                table = []
+            else:
+                table = parsed_table.ParsedTable(page)
             for r in table:
                 short = r[""]
                 short = short[0].value if isinstance(short, list) else short.value
@@ -567,13 +584,39 @@ class Statistic(BaseModule):
             else:
                 raise e
 
+        if tasks_unavailable:
+            task_info.update(info_problems)
+            for task in data.get("TaskInfo", []):
+                code = task["TaskScreenName"]
+                task_info.setdefault(
+                    code,
+                    {
+                        "code": code,
+                        "short": task["Assignment"],
+                        "name": task["TaskName"] or code,
+                        "url": self.PROBLEM_URL_.format(self, code),
+                    },
+                )
+
+        def get_result_row(handle):
+            if handle not in result:
+                row = result[handle] = collections.OrderedDict()
+                if tasks_unavailable and statistics and handle in statistics:
+                    row.update(deepcopy(statistics[handle]))
+                    if saved := more_statistics.get(handle):
+                        row.update(place=saved["place"], solving=saved["score"])
+            return result[handle]
+
         for row in data.get("StandingsData", []):
-            if not row["TaskResults"]:
+            task_results = row.pop("TaskResults", {})
+            if tasks_unavailable:
+                task_results = {k: v for k, v in task_results.items() if k in task_info}
+            if not task_results:
                 continue
             handle = row.pop("UserScreenName")
             if users is not None and handle not in users:
                 continue
-            r = result.setdefault(handle, collections.OrderedDict())
+            r = get_result_row(handle)
             account_info = r.setdefault("info", {})
             r["member"] = handle
             if (v := row.pop("UserIsDeleted", None)) is not None:
@@ -585,7 +628,6 @@ class Statistic(BaseModule):
             stats = (statistics or {}).get(handle, {})
             problems = r.setdefault("problems", stats.get("problems", {}))
             clear_problems_fields(problems)
-            task_results = row.pop("TaskResults", {})
             for k, v in task_results.items():
                 if "Score" not in v:
                     continue
@@ -623,15 +665,21 @@ class Statistic(BaseModule):
 
         standings = {
             "result": result,
-            "url": standings_url,
             "problems": list(task_info.values()),
             "writers": writers,
         }
-
+        if tasks_unavailable:
+            standings["keep_results"] = True
+        else:
+            standings["url"] = standings_url
         if has_rated and not has_new_rating and self.end_time < now() < self.end_time + timedelta(hours=3):
             standings["timing_statistic_delta"] = timedelta(minutes=30)
 
-        if users or (users is None and now() < self.end_time + timedelta(days=30)):
+        if tasks_unavailable and users:
+            for user in users:
+                self._stop = False
+                self._update_submissions([user], standings, get_result_row)
+        elif users or (users is None and now() < self.end_time + timedelta(days=30)):
             self._stop = False
             page_submissions = self.fetch_submissions()
             if page_submissions is not None:
@@ -647,18 +695,27 @@ class Statistic(BaseModule):
                         standings["_submissions_info"].pop("_last_submission_time", None)
                         fusers = [None]
 
-                self._update_submissions(fusers, standings)
+                self._update_submissions(fusers, standings, get_result_row)
 
             if page_submissions is not None and "last_page" in standings["_submissions_info"]:
                 delta = timedelta(minutes=15)
                 LOG.info(f"Repeat statistics update after {delta}")
                 standings["timing_statistic_delta"] = delta
 
+        if tasks_unavailable and not result:
+            raise ExceptionParseStandings(
+                "No ADT results available from virtual standings or submissions", preserve_reparse=True
+            )
+
         for row in result.values():
             handle = row["member"]
             row["url"] = self.SUBMISSIONS_URL_.format(self) + f"?f.User={handle}"
-            has_result = any("result" in p for p in row.get("problems", {}).values())
-            if has_result or row.get("IsRated"):
+            problems = row.get("problems", {}).values()
+            has_result = any("result" in p for p in problems)
+            if tasks_unavailable and has_result:
+                row["solving"] = max(row.get("solving", 0), sum(get_result_score(p) for p in problems))
+            counted_before = tasks_unavailable and more_statistics.get(handle, {}).get("_no_update_n_contests") is False
+            if has_result or row.get("IsRated", row.get("is_rated")) or counted_before:
                 row.pop("_no_update_n_contests", None)
             else:
                 row["_no_update_n_contests"] = True

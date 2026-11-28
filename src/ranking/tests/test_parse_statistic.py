@@ -22,6 +22,7 @@ from pyclist.sentry import tag_parser_event
 from ranking.management.commands import parse_statistic
 from ranking.management.commands.calculate_rating_prediction import ELO_MMR_RATING_FIELDS
 from ranking.management.commands.parse_statistic import Command, get_standings_log_summary, log_long_operation
+from ranking.management.modules import atcoder
 from ranking.management.modules.common import BaseModule
 from ranking.models import Account, AccountRenaming, AccountType, Module, Statistics
 from ranking.tests import test_calculate_rating_prediction
@@ -231,6 +232,73 @@ class ParseStatisticConcurrencyTest(TestCase):
         assert statistic.upsolving == 10
         assert problems["F"]["result"] == 0
         assert problems["F"]["partial"] is True
+
+    def test_partial_standings_preserve_columns_from_omitted_rows(self):
+        class Statistic(BaseModule):
+            def get_standings(self, statistics, **kwargs):
+                if statistics:
+                    return {
+                        "keep_results": True,
+                        "result": {"alice": {"member": "alice", "place": 1, "Bonus": 3, "ScoreType": "shared"}},
+                    }
+                return {
+                    "hidden_fields": ["TeamName"],
+                    "result": {
+                        "alice": {"member": "alice", "place": 1},
+                        "bob": {"member": "bob", "place": 2, "TeamName": "Blue", "ScoreType": 2},
+                    },
+                }
+
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        self.contest.refresh_from_db()
+        old_fields = self.contest.info["fields"]
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        self.contest.refresh_from_db()
+        assert self.contest.info["fields"] == [*old_fields, "bonus"]
+        assert self.contest.info["hidden_fields"] == ["team_name"]
+        types = self.contest.info["fields_types"]
+        assert types["team_name"] == ["str"]
+        assert types["bonus"] == ["int"]
+        assert set(types["score_type"]) == {"int", "str"}
+
+    def test_partial_standings_without_stats_preserve_saved_results(self):
+        account = Account.objects.create(resource=self.resource, key="bob")
+        saved = Statistics.objects.create(resource=self.resource, contest=self.contest, account=account, solving=100)
+        self.contest.require_statistics_update()
+
+        class Statistic(BaseModule):
+            def get_standings(self, **kwargs):
+                return {"keep_results": True, "result": {"alice": {"member": "alice", "place": 1}}}
+
+        self.run_with_plugin(Statistic, with_stats=False, with_reparse=True)
+        event_log = parse_statistic.EventLog.objects.get(name="parse_statistic", object_id=self.contest.pk)
+        assert event_log.status == parse_statistic.EventStatus.WARNING
+        assert "--no-stats" in event_log.error
+        assert list(Statistics.objects.filter(contest=self.contest).values_list("pk", "solving")) == [(saved.pk, 100)]
+        self.contest.refresh_from_db()
+        assert self.contest.statistics_update_required
+
+    def test_empty_adt_standings_preserve_pending_reparse(self):
+        self.contest.key = "adt_easy_20261127_1"
+        self.contest.statistics_update_required = True
+        self.contest.save(update_fields=["key", "statistics_update_required"])
+        parsed_time = self.contest.parsed_time
+
+        def get_page(url):
+            if url == self.contest.url:
+                return ""
+            if url.endswith("/results/"):
+                return "var results = [];"
+            raise FailOnGetResponse(HTTPError(url, 404, "Not Found", {}, None))
+
+        with mock.patch.object(atcoder.Statistic, "_get", side_effect=get_page):
+            self.run_with_plugin(atcoder.Statistic, with_reparse=True)
+        event_log = parse_statistic.EventLog.objects.get(name="parse_statistic", object_id=self.contest.pk)
+        assert event_log.status == parse_statistic.EventStatus.WARNING
+        assert "No ADT results" in event_log.error
+        self.contest.refresh_from_db()
+        assert self.contest.statistics_update_required
+        assert self.contest.parsed_time == parsed_time
 
     def test_no_update_results_does_not_advance_submissions_cursor(self):
         class Statistic(BaseModule):

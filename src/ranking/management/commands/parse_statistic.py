@@ -650,6 +650,11 @@ class Command(BaseCommand):
                     skip_instead_update = standings.pop("keep_results_to_skip", False)
                     parsed_percentage = standings.pop("parsed_percentage", None)
                     if keep_results or skip_instead_update:
+                        if not with_stats and statistics_to_delete:
+                            raise ExceptionParseStandings(
+                                "Cannot apply partial standings over saved results with --no-stats",
+                                preserve_reparse=True,
+                            )
                         reset_place = parsed_percentage and not contest.parsed_percentage
                         reset_place_ids = set()
                         result = standings.setdefault("result", {})
@@ -2027,19 +2032,25 @@ class Command(BaseCommand):
                                 for v in fields_preceding.values():
                                     v.discard(k)
 
-                            if canonize(fields) != canonize(contest.info.get("fields")):
-                                contest.info["fields"] = fields
-
                             standings_hidden_fields = [
                                 standings_hidden_fields_mapping.get(f, f) for f in standings_hidden_fields
                             ]
                             hidden_fields = [field for field in standings_hidden_fields if field in hidden_fields]
-                            if canonize(hidden_fields) != canonize(contest.info.get("hidden_fields")):
-                                contest.info["hidden_fields"] = hidden_fields
-
                             fields_types = {k: list(v) for k, v in fields_types.items()}
                             for k, v in custom_fields_types.items():
                                 fields_types.setdefault(k, []).extend(v)
+                            if keep_results:
+                                fields = list(dict.fromkeys([*contest.info.get("fields", []), *fields]))
+                                hidden_fields = list(
+                                    dict.fromkeys([*contest.info.get("hidden_fields", []), *hidden_fields])
+                                )
+                                for k, saved_types in contest.info.get("fields_types", {}).items():
+                                    fields_types[k] = list(dict.fromkeys([*saved_types, *fields_types.get(k, [])]))
+
+                            if canonize(fields) != canonize(contest.info.get("fields")):
+                                contest.info["fields"] = fields
+                            if canonize(hidden_fields) != canonize(contest.info.get("hidden_fields")):
+                                contest.info["hidden_fields"] = hidden_fields
                             for v in fields_types.values():
                                 if set(v) == {"float", "int"}:
                                     v[:] = ["float"]
@@ -2236,7 +2247,7 @@ class Command(BaseCommand):
             except (ContestUpdatedDuringFetch, ExceptionParseStandings, InitModuleException, ProxyLimitReached) as e:
                 event_status = EventStatus.WARNING
                 parse_result.status = EventStatus.WARNING
-                if with_reparse and isinstance(e, ExceptionParseStandings):
+                if with_reparse and isinstance(e, ExceptionParseStandings) and not e.preserve_reparse:
                     contest.statistics_update_done()
                 exception_error = str(e)
                 result_fields.update(stage=stage, error_type=type(e).__name__, http_status=parser_http_status(e))

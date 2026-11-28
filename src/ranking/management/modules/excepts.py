@@ -17,7 +17,9 @@ class InitModuleException(BaseException):
 
 
 class ExceptionParseStandings(BaseException):
-    pass
+    def __init__(self, *args, preserve_reparse=False):
+        super().__init__(*args)
+        self.preserve_reparse = preserve_reparse
 
 
 class ExceptionParseAccounts(BaseException):
