@@ -3,12 +3,14 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 from django.test import SimpleTestCase, TestCase
 from django.utils.timezone import now
 
 from clist.models import Contest, Resource
 from ranking.management.modules import codeforces
 from ranking.management.modules.codeforces import REQ, Statistic
+from ranking.management.modules.excepts import ExceptionParseStandings
 from ranking.models import Account, Statistics
 
 
@@ -46,7 +48,7 @@ class CodeforcesAccountSubmissionsTest(TestCase):
 
         statistics = Statistics.objects.filter(account=account)
         assert statistics.count() == 2
-        assert all(stat.addition["problems"]["A"]["upsolving"]["result"] == "+" for stat in statistics)
+        assert all(stat.addition["problems"]["A"]["upsolving"]["binary"] is True for stat in statistics)
         account.refresh_from_db()
         assert account.n_upsolved == 2
         assert account.total_solving == 2
@@ -70,9 +72,9 @@ class CodeforcesApiQueryTest(SimpleTestCase):
 
 
 class CodeforcesStandingsTest(SimpleTestCase):
-    def test_selected_user_ratings_are_assigned_to_matching_handles(self):
+    def setUp(self):
         current_time = now()
-        contest = SimpleNamespace(
+        self.contest = SimpleNamespace(
             pk=1,
             title="Codeforces test",
             url="https://codeforces.com/contests/1234",
@@ -85,6 +87,8 @@ class CodeforcesStandingsTest(SimpleTestCase):
             invisible=False,
             elimination_tournament_info=None,
         )
+
+    def test_selected_user_ratings_are_assigned_to_matching_handles(self):
         rows = [
             {
                 "party": {"participantType": "CONTESTANT", "members": [{"handle": handle}]},
@@ -116,7 +120,7 @@ class CodeforcesStandingsTest(SimpleTestCase):
             "bob": {"old_rating": 200, "new_rating": 250},
         }
         with mock.patch("ranking.management.modules.codeforces.api_query", side_effect=api_query):
-            standings = Statistic(contest=contest).get_standings(
+            standings = Statistic(contest=self.contest).get_standings(
                 users=["alice", "bob"],
                 statistics=statistics,
             )
@@ -125,7 +129,224 @@ class CodeforcesStandingsTest(SimpleTestCase):
         assert standings["result"]["alice"]["new_rating"] == 150
         assert standings["result"]["bob"]["old_rating"] == 200
         assert standings["result"]["bob"]["new_rating"] == 250
-        assert "old_rating" not in standings["result"]["unselected"]
+        assert set(standings["result"]) == {"alice", "bob"}
+
+    def test_selected_missing_handles_share_one_rating_changes_request(self):
+        ratings = [
+            {
+                "contestId": 1234,
+                "handle": handle,
+                "rank": rank,
+                "oldRating": 800,
+                "newRating": 900,
+                "ratingUpdateTimeSeconds": 123,
+            }
+            for rank, handle in enumerate(("alice", "bob", "unselected"), start=1)
+        ]
+        rating_changes = mock.Mock(return_value={"status": "OK", "result": ratings})
+
+        def api_query(method, params, **kwargs):
+            if method == "contest.standings":
+                return {"status": "OK", "result": {"contest": {"type": "ICPC"}, "problems": [], "rows": []}}
+            if method == "contest.status":
+                return {"status": "OK", "result": []}
+            if method == "contest.ratingChanges":
+                return rating_changes(params)
+            raise AssertionError(method)
+
+        users = ["alice", "bob", "cached"]
+        statistics = {"cached": {"rating_rank": 5, "new_rating": 950}}
+        with mock.patch.object(codeforces, "api_query", side_effect=api_query):
+            parser = Statistic(contest=self.contest)
+            rows = parser.get_standings(users=users, statistics=statistics)["result"]
+            assert set(rows) == set(users)
+            assert [rows[handle]["rating_rank"] for handle in users] == [1, 2, 5]
+            assert "place" not in rows["alice"]
+            parser.get_standings(users=users, statistics=rows)
+        rating_changes.assert_called_once_with({"contestId": "1234"})
+
+    def test_failed_submission_request_aborts_reparse_of_rated_participant(self):
+        responses = {
+            "contest.standings": {"status": "OK", "result": {"contest": {"type": "ICPC"}, "problems": [], "rows": []}},
+            "contest.status": {"status": "FAILED", "comment": "temporarily unavailable"},
+            "contest.ratingChanges": {"status": "OK", "result": []},
+        }
+        statistics = {"bob": {"new_rating": 833, "rating_rank": 4020, "problems": {"A": {"binary": True, "result": 1}}}}
+        with (
+            mock.patch.object(codeforces, "api_query", side_effect=lambda method, **kwargs: responses[method]),
+            pytest.raises(ExceptionParseStandings, match=r"contest\.status") as error,
+        ):
+            Statistic(contest=self.contest).get_standings(users=["bob"], statistics=statistics)
+        assert error.value.preserve_reparse
+
+    def test_rating_changes_include_unranked_participants_and_their_submissions(self):
+        standings_data = {
+            "contest": {"phase": "FINISHED", "type": "ICPC", "durationSeconds": 7200},
+            "problems": [{"index": "A", "name": "Easy"}],
+            "rows": [
+                {
+                    "party": {"participantType": "CONTESTANT", "members": [{"handle": "alice"}]},
+                    "rank": 1,
+                    "points": 0,
+                    "penalty": 0,
+                    "successfulHackCount": 0,
+                    "unsuccessfulHackCount": 0,
+                    "problemResults": [],
+                }
+            ],
+        }
+        ratings = [
+            {
+                "contestId": 1234,
+                "handle": handle,
+                "oldRating": 612,
+                "newRating": 833,
+                "rank": rank,
+                "ratingUpdateTimeSeconds": 1795345500,
+            }
+            for handle, rank in (("alice", 2), ("bob", 4020), ("carol", 4021))
+        ]
+        submission = {
+            "id": 101,
+            "author": {"participantType": "CONTESTANT", "members": [{"handle": "bob"}]},
+            "problem": {"index": "A"},
+            "verdict": "OK",
+            "relativeTimeSeconds": 3725,
+        }
+        responses = {
+            "contest.standings": standings_data,
+            "contest.ratingChanges": ratings,
+            "contest.status": [
+                {**submission, "id": 105, "relativeTimeSeconds": 8000},
+                {**submission, "id": 98, "verdict": "COMPILATION_ERROR"},
+                {**submission, "id": 103, "verdict": "WRONG_ANSWER"},
+                submission,
+                {**submission, "id": 97, "verdict": "WRONG_ANSWER", "testset": "PRETESTS", "passedTestCount": 0},
+                {**submission, "id": 99, "verdict": "WRONG_ANSWER", "testset": "TESTS", "passedTestCount": 0},
+                {**submission, "id": 96, "author": {"participantType": "CONTESTANT", "members": [{"handle": "alice"}]}},
+                {**submission, "id": 102, "relativeTimeSeconds": 3800},
+                submission,
+                {
+                    **submission,
+                    "id": 100,
+                    "verdict": "TIME_LIMIT_EXCEEDED",
+                    "testset": "PRETESTS",
+                    "passedTestCount": 1,
+                },
+            ],
+        }
+
+        def api_query(method, **kwargs):
+            return {"status": "OK", "result": responses[method]}
+
+        with (
+            mock.patch.object(codeforces, "_get", return_value="<div>Problem 1234A - Easy</div>"),
+            mock.patch.object(codeforces, "api_query", side_effect=api_query) as query,
+        ):
+            standings = Statistic(contest=self.contest).get_standings()
+
+        rows = standings["result"]
+        assert query.call_count == 3
+        assert rows["alice"]["place"] == 1
+        assert rows["alice"]["rating_rank"] == 2
+        assert "attempts" not in rows["alice"]["problems"]["A"]
+        assert "place" not in rows["bob"]
+        assert rows["bob"]["member"] == "bob"
+        assert rows["bob"]["old_rating"] == 612
+        assert rows["bob"]["new_rating"] == 833
+        assert rows["bob"]["rating_rank"] == 4020
+        assert rows["bob"]["rating_update_time"] == 1795345500
+        assert {"rating_rank", "rating_update_time"} <= set(standings["hidden_fields"])
+        assert standings["fields_types"]["rating_update_time"] == ["timestamp"]
+        assert rows["bob"]["problems"]["A"]["binary"] is True
+        assert rows["bob"]["problems"]["A"]["attempts"] == 2
+        assert rows["bob"]["problems"]["A"]["time_in_seconds"] == 3725
+        assert rows["bob"]["problems"]["A"]["time"] == "1:02"
+        assert "attempts" not in rows["bob"]["problems"]["A"]["upsolving"]
+        assert rows["bob"]["solving"] == 1
+        assert "place" not in rows["carol"]
+        assert rows["carol"]["problems"] == {}
+
+        self.contest.start_time -= timedelta(days=110)
+        self.contest.end_time -= timedelta(days=110)
+        carol_submission = {**submission, "author": {"participantType": "CONTESTANT", "members": [{"handle": "carol"}]}}
+        responses["contest.status"] = [carol_submission] * 100000
+        with (
+            mock.patch.object(codeforces, "_get", return_value="<div>Problem 1234A - Easy</div>"),
+            mock.patch.object(codeforces, "api_query", side_effect=api_query),
+        ):
+            limited_rows = Statistic(contest=self.contest).get_standings(statistics=rows)["result"]
+        assert "attempts" not in limited_rows["carol"]["problems"]["A"]
+        assert limited_rows["bob"]["problems"]["A"]["attempts"] == 2
+
+        responses["contest.status"] = [{**submission, "verdict": "WRONG_ANSWER"}]
+        rows["alice"]["problems"]["A"]["attempts"] = 0
+        with mock.patch.object(codeforces, "api_query", side_effect=api_query):
+            rows = Statistic(contest=self.contest).get_standings(users=list(rows), statistics=rows)["result"]
+        assert "attempts" not in rows["alice"]["problems"]["A"]
+        assert rows["bob"]["problems"]["A"]["attempts"] == 1
+        assert "place" not in rows["bob"]
+        assert rows["bob"]["rating_rank"] == 4020
+        assert rows["bob"]["rating_update_time"] == 1795345500
+        assert rows["bob"]["problems"]["A"]["binary"] is False
+        assert rows["bob"]["solving"] == 0
+
+    def test_submission_metrics_follow_the_selected_attempt(self):
+        submission = {
+            "id": 101,
+            "author": {"members": [{"handle": "bob"}, {"handle": "alice"}]},
+            "problem": {"index": "A"},
+            "verdict": "WRONG_ANSWER",
+            "testset": "TESTS",
+            "passedTestCount": 4,
+            "timeConsumedMillis": 31,
+            "memoryConsumedBytes": 0,
+        }
+        result = {
+            "bob": {"problems": {"A": {"upsolving": {"result": "-", "submission_id": 101, "test": 5}}}},
+            "alice": {},
+        }
+        problem = result["bob"]["problems"]["A"]
+        info = Statistic.process_submission(submission, result, upsolve=True, contest=self.contest)
+        metrics = {"testset": "TESTS", "passed_test_count": 4, "max_time_usage": 31, "max_memory_usage": 0}
+        assert info["updated"]
+        assert all(info[k] == problem["upsolving"][k] == v for k, v in metrics.items())
+        assert problem["upsolving"]["test"] == 5
+        assert "testset" not in problem
+        assert "updated" not in result["alice"]["problems"]["A"]["upsolving"]
+        assert problem["upsolving"]["result"] == "-"
+        assert result["alice"]["problems"]["A"]["upsolving"]["binary"] is False
+        assert info["binary"] is False
+        assert "updated" not in Statistic.process_submission(submission, result, upsolve=True, contest=self.contest)
+
+        submission.update(id=102, passedTestCount=0)
+        Statistic.process_submission(submission, result, upsolve=True, contest=self.contest)
+        assert problem["upsolving"]["passed_test_count"] == 4
+
+        submission.update(id=103, verdict="OK", passedTestCount=8)
+        del submission["memoryConsumedBytes"]
+        Statistic.process_submission(submission, result, upsolve=True, contest=self.contest)
+        assert problem["upsolving"]["binary"] is True
+        assert problem["upsolving"]["result"] == 1
+        assert problem["upsolving"]["passed_test_count"] == 8
+        assert "test" not in problem["upsolving"]
+        assert "max_memory_usage" not in problem["upsolving"]
+
+    def test_submission_preserves_standings_score_and_penalty_attempts(self):
+        submission = {
+            "id": 101,
+            "author": {"members": [{"handle": "bob"}, {"handle": "alice"}]},
+            "problem": {"index": "A"},
+            "verdict": "OK",
+        }
+        for score in (750, "+2"):
+            with self.subTest(score=score):
+                result = {"bob": {}, "alice": {"problems": {"A": {"result": score}}}}
+                Statistic.process_submission(submission, result, upsolve=False, contest=self.contest)
+                assert result["bob"]["problems"]["A"]["binary"] is True
+                problem = result["alice"]["problems"]["A"]
+                assert problem["result"] == score
+                assert "binary" not in problem
 
 
 class CodeforcesUsersInfoTest(SimpleTestCase):

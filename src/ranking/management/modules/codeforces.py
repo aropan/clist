@@ -126,6 +126,12 @@ def _get(url, *args, lang="en", return_url=False, **kwargs):
 
 
 class Statistic(BaseModule):
+    SUBMISSION_METRICS: ClassVar = {
+        "testset": "testset",
+        "passedTestCount": "passed_test_count",
+        "timeConsumedMillis": "max_time_usage",
+        "memoryConsumedBytes": "max_memory_usage",
+    }
     OFFICIAL_PARTICIPANT_TYPES: ClassVar = {"CONTESTANT"}
     PARTICIPANT_TYPES = OFFICIAL_PARTICIPANT_TYPES | {"OUT_OF_COMPETITION"}
     SUBMISSION_URL_FORMAT_ = "{url}/submission/{sid}"
@@ -238,7 +244,7 @@ class Statistic(BaseModule):
         return standings
 
     @staticmethod
-    def process_submission(submission, result, upsolve, contest, with_binary=False):
+    def process_submission(submission, result, upsolve, contest):
         contest_url = contest.url.replace("contests", "contest")
 
         info = {
@@ -257,13 +263,13 @@ class Statistic(BaseModule):
         if "creationTimeSeconds" in submission:
             info["submission_time"] = submission["creationTimeSeconds"]
 
+        metrics = {field: submission[key] for key, field in Statistic.SUBMISSION_METRICS.items() if key in submission}
+        info.update(metrics)
         is_accepted = info.get("verdict") == "OK"
         if not is_accepted and "passedTestCount" in submission:
             info["test"] = submission["passedTestCount"] + 1
 
-        if with_binary:
-            info["binary"] = is_accepted
-
+        updated = False
         party = submission["author"]
         for member in party["members"]:
             if "handle" not in member:
@@ -285,13 +291,29 @@ class Statistic(BaseModule):
                 or "submission_id" not in p
                 or (p["submission_id"] > info["submission_id"] and is_accepted)
             ):
+                if p.get("submission_id") != info["submission_id"]:
+                    for field in ("test", *Statistic.SUBMISSION_METRICS.values()):
+                        p.pop(field, None)
                 if update_result:
-                    info["result"] = "+" if is_accepted else "-"
+                    p["binary"] = is_accepted
+                    p["result"] = int(is_accepted)
                 p.update(info)
-                info["updated"] = True
+                updated = True
+            elif p["submission_id"] == info["submission_id"] and any(p.get(k) != v for k, v in metrics.items()):
+                p.update(metrics)
+                updated = True
+            if not upsolve and "binary" in p and p.get("submission_id") == submission["id"]:
+                seconds = submission.get("relativeTimeSeconds")
+                if seconds is not None:
+                    p["time_in_seconds"] = seconds
+                    p["time"] = Statistic.to_time(seconds // 60, num=2)
             r = as_number(p.get("result"), force=True)
-            p["partial"] = not is_accepted and p.get("partial", True) and r and r > 0
+            p["partial"] = "binary" not in p and not is_accepted and p.get("partial", True) and r and r > 0
 
+        if updated:
+            info["updated"] = True
+        info["binary"] = is_accepted
+        info["result"] = int(is_accepted)
         info["is_accepted"] = is_accepted
         return info
 
@@ -549,6 +571,7 @@ class Statistic(BaseModule):
         contest_url = self.url.replace("contests", "contest")
         standings_url = contest_url.rstrip("/") + "/standings"
 
+        selected_handles = set(users or ())
         participant_types = self.PARTICIPANT_TYPES.copy()
         is_gym = "/gym/" in self.url
         if is_gym:
@@ -669,6 +692,8 @@ class Statistic(BaseModule):
 
                     upsolve = party["participantType"] not in participant_types
                     handle = member["handle"]
+                    if selected_handles and handle not in selected_handles:
+                        continue
                     r = result.setdefault(handle, OrderedDict())
                     r["member"] = handle
 
@@ -738,12 +763,12 @@ class Statistic(BaseModule):
                                 u = True
                             else:
                                 p["time_in_seconds"] = time
-                                time /= 60
-                                p["time"] = f"{int(time / 60):02d}:{int(time % 60):02d}"
+                                p["time"] = self.to_time(time // 60, num=2)
                         a = problems.setdefault(k, {})
                         if u:
                             a["upsolving"] = p
                         else:
+                            a.pop("binary", None)
                             a.update(p)
 
                     if row["rank"] and not upsolve:
@@ -789,34 +814,6 @@ class Statistic(BaseModule):
                             "unsuccessful": unhack,
                         }
 
-        params.pop("showUnofficial")
-        params.pop("count", None)
-
-        if not users and self.contest.end_time < now and not is_gym:
-            data = api_query(method="contest.ratingChanges", params=params, api_key=self.api_key)
-            if data["status"] not in ["OK", "FAILED"]:
-                LOG.warning(f"Missing rating changes = {data}")
-            if data and data["status"] == "OK":
-                for row in data["result"]:
-                    if str(row.pop("contestId")) != self.key:
-                        continue
-                    handle = row.pop("handle")
-                    if handle not in result:
-                        continue
-                    r = result[handle]
-                    old_rating = row.pop("oldRating")
-                    new_rating = row.pop("newRating")
-                    r["old_rating"] = old_rating
-                    r["new_rating"] = new_rating
-        elif statistics:
-            for handle, row in statistics.items():
-                if handle not in result:
-                    continue
-                r = result[handle]
-                for field in ("old_rating", "new_rating"):
-                    if field in row:
-                        r[field] = row[field]
-
         params = {"contestId": self.cid}
         if users:
             array_params = []
@@ -829,16 +826,61 @@ class Statistic(BaseModule):
         else:
             array_params = [params]
 
-        submissions = []
+        submissions = {}
+        complete_submissions = True
         for params in array_params:
             data = api_query("contest.status", params=params, api_key=self.api_key)
+            if data["status"] != "OK":
+                raise ExceptionParseStandings(
+                    f"contest.status: {data.get('comment', data['status'])}", preserve_reparse=True
+                )
+            batch = data["result"]
+            if "count" in params and len(batch) >= params["count"]:
+                complete_submissions = False
+            submissions.update((s["id"], s) for s in batch)
+
+        def rating_result(handle):
+            if handle not in result:
+                problems = {}
+                if not complete_submissions and statistics and handle in statistics:
+                    problems = deepcopy(statistics[handle].get("problems", {}))
+                result[handle] = {"member": handle, "problems": problems}
+            return result[handle]
+
+        have_rating_changes = False
+        missing_handles = selected_handles.difference(result, statistics or {})
+        if (not selected_handles or missing_handles) and self.contest.end_time < now and not is_gym:
+            data = api_query(method="contest.ratingChanges", params={"contestId": self.cid}, api_key=self.api_key)
             if data["status"] not in ["OK", "FAILED"]:
-                raise ExceptionParseStandings(data)
+                LOG.warning(f"Missing rating changes = {data}")
             if data["status"] == "OK":
-                submissions.extend(data.pop("result"))
+                have_rating_changes = True
+                for row in data["result"]:
+                    if str(row["contestId"]) != self.cid:
+                        continue
+                    handle = row["handle"]
+                    if selected_handles and handle not in missing_handles:
+                        continue
+                    r = rating_result(handle)
+                    r["old_rating"] = row["oldRating"]
+                    r["new_rating"] = row["newRating"]
+                    r["rating_rank"] = row["rank"]
+                    r["rating_update_time"] = row["ratingUpdateTimeSeconds"]
+        if statistics and (selected_handles or not have_rating_changes):
+            for handle, row in statistics.items():
+                if selected_handles and handle not in selected_handles:
+                    continue
+                if handle not in result and ("rating_rank" not in row or row.get("_old_key") == handle):
+                    continue
+                r = rating_result(handle)
+                for field in ("old_rating", "new_rating", "rating_rank", "rating_update_time"):
+                    if field in row:
+                        r[field] = row[field]
 
         has_accepted = False
-        for submission in submissions:
+        attempts = defaultdict(int)
+        for submission_id in sorted(submissions, reverse=True):
+            submission = submissions[submission_id]
             party = submission["author"]
             upsolve = party["participantType"] not in participant_types
             if (
@@ -849,6 +891,29 @@ class Statistic(BaseModule):
                 upsolve = True
 
             info = Statistic.process_submission(submission, result, upsolve, contest=self)
+
+            if complete_submissions and not upsolve:
+                short = submission["problem"]["index"]
+                failed_first_pretest = (
+                    submission.get("testset") == "PRETESTS" and submission.get("passedTestCount") == 0
+                )
+                count_attempt = not failed_first_pretest and submission.get("verdict") not in (
+                    None,
+                    "TESTING",
+                    "COMPILATION_ERROR",
+                    "SKIPPED",
+                    "FAILED",
+                )
+                for member in party["members"]:
+                    handle = member.get("handle")
+                    if handle not in result:
+                        continue
+                    key = (handle, short)
+                    # Newest first: count only unsuccessful attempts before the first acceptance.
+                    if info["is_accepted"]:
+                        attempts[key] = 0
+                    else:
+                        attempts[key] += int(count_attempt)
 
             has_accepted |= info["is_accepted"]
             if contest_type == "IOI" and info["is_accepted"] and "points" in submission:
@@ -871,17 +936,22 @@ class Statistic(BaseModule):
         def to_solve(x):
             return not x.get("partial", False) and to_score(x.get("result", 0)) > 0
 
-        for r in result.values():
+        for handle, r in result.items():
             upsolving_score = 0
             upsolving = 0
             solving = 0
-            for a in r["problems"].values():
+            for short, a in r["problems"].items():
+                count = attempts.get((handle, short), a.get("attempts"))
+                if count:
+                    a["attempts"] = count
+                else:
+                    a.pop("attempts", None)
                 if "upsolving" in a and to_solve(a["upsolving"]) > to_solve(a):
                     upsolving_score += to_score(a["upsolving"]["result"])
                     upsolving += to_solve(a["upsolving"])
                 else:
                     solving += to_solve(a)
-            r.setdefault("solving", 0)
+            r.setdefault("solving", solving if "rating_rank" in r and contest_type == "ICPC" else 0)
             if abs(solving - r["solving"]) > 1e-9 or abs(upsolving - upsolving_score) > 1e-9:
                 r["solved"] = {
                     "solving": solving,
@@ -892,10 +962,15 @@ class Statistic(BaseModule):
             "result": result,
             "url": standings_url,
             "problems": list(problems_info.values()),
+            "hidden_fields": ["rating_rank", "rating_update_time"],
             "options": {
                 "fixed_fields": [("hack", "Hacks")],
             },
         }
+        if contest_type == "ICPC":
+            standings["standings_kind"] = "icpc"
+        if any("rating_update_time" in r for r in result.values()):
+            standings["fields_types"] = {"rating_update_time": ["timestamp"]}
 
         if (
             contest_type == "IOI"
@@ -1121,9 +1196,7 @@ class Statistic(BaseModule):
                         participant_types.append(participant_type)
 
                 result = {account.key: deepcopy(addition)}
-                submission_info = Statistic.process_submission(
-                    submission, result, upsolve=True, contest=contest, with_binary=True
-                )
+                submission_info = Statistic.process_submission(submission, result, upsolve=True, contest=contest)
 
                 if with_submissions:
                     problem_short = submission["problem"]["index"]

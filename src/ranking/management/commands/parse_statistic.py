@@ -737,6 +737,8 @@ class Command(BaseCommand):
                     ):
                         if attr == "submissions_info" and no_update_results:
                             continue
+                        if attr == "has_hidden_results" and specific_users:
+                            continue
                         if field in standings and standings[field] != getattr(contest, attr):
                             setattr(contest, attr, standings[field])
                             update_fields.append(attr)
@@ -1076,6 +1078,11 @@ class Command(BaseCommand):
 
                                     if result_str and result_str[0] in "+-?":
                                         n_attempts = as_number(result_str[1:], default=0) + ac
+                                    elif contest.standings_kind == "icpc" and v.get("binary") is not None:
+                                        n_attempts = v.get("attempts", 0) + ac
+                                    else:
+                                        n_attempts = None
+                                    if n_attempts is not None:
                                         p["n_submissions"] = p.get("n_submissions", 0) + n_attempts
 
                                     has_problem_stats = True
@@ -1098,7 +1105,8 @@ class Command(BaseCommand):
                             results.append(r)
 
                         if (
-                            len(standings_kinds) == 1
+                            "standings_kind" not in standings
+                            and len(standings_kinds) == 1
                             and (not contest.standings_kind or contest.standings_kind in guess_standings_kinds)
                             and contest.standings_kind != (standings_kind := standings_kinds.pop())
                         ):
@@ -1107,7 +1115,11 @@ class Command(BaseCommand):
 
                         if has_hidden and not contest.has_hidden_results and is_archive_contest:
                             raise ExceptionParseStandings("archive contest has hidden results")
-                        if has_hidden != contest.has_hidden_results and "has_hidden_results" not in standings:
+                        if (
+                            not specific_users
+                            and has_hidden != contest.has_hidden_results
+                            and "has_hidden_results" not in standings
+                        ):
                             contest.has_hidden_results = has_hidden
                             contest.save(update_fields=["has_hidden_results"])
 

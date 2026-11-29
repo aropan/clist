@@ -233,6 +233,28 @@ class ParseStatisticConcurrencyTest(TestCase):
         assert problems["F"]["result"] == 0
         assert problems["F"]["partial"] is True
 
+    def test_selected_users_preserve_contest_hidden_results(self):
+        class Statistic(BaseModule):
+            has_hidden_results = None
+
+            def get_standings(self, users=None, **kwargs):
+                rows = {"alice": {"member": "alice"}, "bob": {"member": "bob", "problems": {"A": {"result": "?1"}}}}
+                standings = {"result": {handle: rows[handle] for handle in users or rows}}
+                if self.has_hidden_results is not None:
+                    standings["has_hidden_results"] = self.has_hidden_results
+                return standings
+
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        self.contest.refresh_from_db()
+        assert self.contest.has_hidden_results is True
+
+        for flag in (None, False):
+            Statistic.has_hidden_results = flag
+            result = self.run_with_plugin(Statistic, specific_users=["alice"])
+            assert result.status == parse_statistic.EventStatus.COMPLETED
+            self.contest.refresh_from_db()
+            assert self.contest.has_hidden_results is True
+
     def test_partial_standings_preserve_columns_from_omitted_rows(self):
         class Statistic(BaseModule):
             def get_standings(self, statistics, **kwargs):
