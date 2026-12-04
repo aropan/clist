@@ -7,14 +7,18 @@ from django.test import SimpleTestCase, TestCase
 
 from clist.models import Contest, Resource
 from notification.utils import compose_message_by_submissions
+from ranking.management.commands.parse_statistic import Command
 from ranking.management.modules import samcoding_uz
 from ranking.management.modules.excepts import ExceptionParseAccounts, ExceptionParseStandings, FailOnGetResponse
-from ranking.models import Account, Statistics
+from ranking.models import Account, Module, Statistics
 
 CONTEST_URL = "https://samcoding.uz/api/contests/16/"
 
 
 def page(number, pages, rows, total=None):
+    if total is None:
+        assert pages == 1
+        total = len(rows)
     return {"page": number, "pagesCount": pages, "data": rows, "total": total}
 
 
@@ -49,6 +53,8 @@ class SamcodingParserTest(SimpleTestCase):
             submissions_info={"last_submission_id": 150, "count": 10, "upsolving_version": 1},
         )
         self.contest_data = {
+            "status": "finished",
+            "is_rating": False,
             "format_type": "ioi",
             "problems": [{"letter": "A", "problem_title": "Task A", "url": "https://samcoding.uz/A", "score": 500}],
         }
@@ -69,7 +75,7 @@ class SamcodingParserTest(SimpleTestCase):
             "problems_data": {"A": {"score": 500, "attempts": 2, "solved": True, "time": 9}},
         }
 
-    def parse_standings(self, submissions=(), statistics=None, rows=None):
+    def parse_standings(self, submissions=(), statistics=None, rows=None, extra_responses=None):
         total = len(submissions)
         responses = {
             CONTEST_URL: self.contest_data,
@@ -79,8 +85,66 @@ class SamcodingParserTest(SimpleTestCase):
             CONTEST_URL + f"submissions/?page={total}&pageSize=1": page(total, total, list(submissions[-1:]), total),
             CONTEST_URL + "submissions/?page=1&pageSize=100": page(1, 1, list(submissions), total),
         }
-        with mock.patch.object(samcoding_uz.REQ, "get", side_effect=lambda url, **kwargs: responses[url]):
+        responses.update(extra_responses or {})
+
+        def get_response(url, **kwargs):
+            response = responses[url]
+            if isinstance(response, FailOnGetResponse):
+                raise response
+            return response
+
+        with mock.patch.object(samcoding_uz.REQ, "get", side_effect=get_response):
             return samcoding_uz.Statistic(contest=self.contest).get_standings(statistics=statistics)
+
+    def test_rated_contest_with_hidden_problems_and_submissions(self):
+        self.contest_data.update(status="finished", is_rating=True, problems=[])
+        task = self.clist_data["problems"][0]
+        task.update(name="Task A", url="https://samcoding.uz/A", full_score=500)
+        self.clist_data["standings"].append({"member": "other", "place": 2})
+        changes = [
+            {"contestId": 16, "handle": "other", "oldRating": 1500, "newRating": 1500},
+            {"contestId": 16, "handle": "coder", "oldRating": 1620, "newRating": 1500},
+        ]
+        statistics = {"upsolver": {"problems": {"A": {"upsolving": {"result": 500}}}}}
+        standings = self.parse_standings(
+            rows=[self.row, self.row | {"username": "other"}],
+            statistics=statistics,
+            extra_responses={
+                CONTEST_URL + "rating-changes/": page(1, 2, changes[:1], total=2),
+                CONTEST_URL + "rating-changes/?page=2": page(2, 2, changes[1:], total=2),
+                CONTEST_URL + "submissions/?page=1&pageSize=1": FailOnGetResponse(SimpleNamespace(code=403)),
+            },
+        )
+
+        assert standings["problems"] == [task]
+        row = standings["result"]["coder"]
+        assert (row["place"], row["old_rating"], row["new_rating"], row["rating_change"]) == (1, 1620, 1500, -120)
+        assert standings["result"]["other"]["rating_change"] == 0
+        assert standings["result"]["upsolver"]["problems"] == statistics["upsolver"]["problems"]
+        assert "submissions_info" not in standings
+
+    def test_rating_changes_result_envelope(self):
+        self.contest_data.update(status="finished", is_rating=True)
+        change = {"contestId": 16, "handle": "coder", "oldRating": 1500, "newRating": 1620}
+        response = {"status": "ok", "result": [change]}
+        standings = self.parse_standings(extra_responses={CONTEST_URL + "rating-changes/": response})
+        assert standings["result"]["coder"]["rating_change"] == 120
+
+    def test_rejects_incomplete_rating_changes(self):
+        self.contest_data.update(status="finished", is_rating=True)
+        change = {"contestId": 16, "handle": "coder", "oldRating": 1500, "newRating": 1620}
+        for last_page, error in [
+            (page(2, 2, [], total=2), "Incomplete rating changes"),
+            (page(2, 2, [change], total=2), "Duplicate rating change"),
+            (page(2, 2, [], total=1), "Inconsistent rating changes pagination"),
+        ]:
+            with self.subTest(error=error), pytest.raises(ExceptionParseStandings, match=error):
+                self.parse_standings(
+                    extra_responses={
+                        CONTEST_URL + "rating-changes/": page(1, 2, [change], total=2),
+                        CONTEST_URL + "rating-changes/?page=2": last_page,
+                    }
+                )
 
     def test_clist_places_and_archive_metadata_with_partial_scores(self):
         self.clist_data["standings"][0]["place"] = None
@@ -103,6 +167,36 @@ class SamcodingParserTest(SimpleTestCase):
         assert standings["problems"][0]["archive_url"] == "https://samcoding.uz/problems/16/A"
         assert standings["problems"][0]["tags"] == ["Math"]
 
+    def test_rating_flag_is_required_and_boolean(self):
+        del self.contest_data["is_rating"]
+        for extra in ({}, {"is_rating": "false"}, {"is_rating": None}):
+            with self.subTest(extra=extra), pytest.raises(ExceptionParseStandings, match="is_rating") as exc:
+                self.parse_standings(extra_responses={CONTEST_URL: self.contest_data | extra})
+            assert exc.value.preserve_reparse
+
+    def test_rejects_inconsistent_standings(self):
+        for second, error in [
+            (page(2, 2, [], total=2), "Incomplete standings"),
+            (page(2, 2, [self.row], total=2), "Duplicate standings member"),
+            (page(2, 2, [], total=1), "Inconsistent standings pagination"),
+            (page(2, 3, [], total=2), "Inconsistent standings pagination"),
+        ]:
+            with self.subTest(error=error), pytest.raises(ExceptionParseStandings, match=error) as exc:
+                self.parse_standings(
+                    extra_responses={
+                        CONTEST_URL + "standings/?page=1": page(1, 2, [self.row], total=2),
+                        CONTEST_URL + "standings/?page=2": second,
+                    }
+                )
+            assert exc.value.preserve_reparse
+
+    def test_rated_handle_must_be_in_standings(self):
+        self.contest_data["is_rating"] = True
+        change = {"contestId": 16, "handle": "missing", "oldRating": 1500, "newRating": 1620}
+        with pytest.raises(ExceptionParseStandings, match="Rated member missing") as exc:
+            self.parse_standings(extra_responses={CONTEST_URL + "rating-changes/": page(1, 1, [change])})
+        assert exc.value.preserve_reparse
+
     def test_clist_place_overrides_rank_without_excluding_ranked_users(self):
         self.clist_data["standings"][0]["place"] = 2
 
@@ -115,6 +209,16 @@ class SamcodingParserTest(SimpleTestCase):
         self.clist_data["standings"] = []
         with pytest.raises(ExceptionParseStandings, match="Missing member coder"):
             self.parse_standings()
+
+    def test_missing_ranked_clist_member_preserves_reparse(self):
+        self.clist_data["standings"].append({"member": "other", "place": 2})
+        with pytest.raises(ExceptionParseStandings, match="Ranked member other missing from standings") as exc:
+            self.parse_standings()
+        assert exc.value.preserve_reparse
+
+    def test_unplaced_clist_member_can_be_absent_from_standings(self):
+        self.clist_data["standings"].append({"member": "other", "place": None})
+        assert set(self.parse_standings()["result"]) == {"coder"}
 
     def test_invalid_clist_response_is_rejected(self):
         self.clist_data["status"] = "error"
@@ -282,11 +386,12 @@ class SamcodingParserTest(SimpleTestCase):
         assert standings["submissions_info"] == {"last_submission_id": 202, "count": 13, "upsolving_version": 1}
 
     def test_standings_and_new_submissions_only(self):
+        self.clist_data["standings"].append({"member": "other", "place": 2})
         responses = {
             CONTEST_URL: self.contest_data,
             CONTEST_URL + "clist-standings/": self.clist_data,
-            CONTEST_URL + "standings/?page=1": page(1, 2, [self.row]),
-            CONTEST_URL + "standings/?page=2": page(2, 2, []),
+            CONTEST_URL + "standings/?page=1": page(1, 2, [self.row], total=2),
+            CONTEST_URL + "standings/?page=2": page(2, 2, [self.row | {"username": "other"}], total=2),
             CONTEST_URL + "submissions/?page=1&pageSize=1": page(1, 202, [submission(1)], 202),
             CONTEST_URL + "submissions/?page=202&pageSize=1": page(202, 202, [submission(202, 0)], 202),
             CONTEST_URL + "submissions/?page=3&pageSize=100": page(3, 3, [submission(201), submission(202, 0)], 202),
@@ -453,18 +558,12 @@ class SamcodingParserTest(SimpleTestCase):
             "school": "School",
             "rating": {"rating": 1990, "max_rating": 2000, "rating_name": "Candidate Master"},
         }
-        history = [
-            {"contest": "Initial rating", "rank": None, "rating": 1600, "change": 0},
-            {"contest": "SamCoding Round 6 (Div. 3)", "rank": 4, "rating": 1990, "change": 10},
-        ]
-        with mock.patch.object(samcoding_uz.REQ, "get", side_effect=[profile, history]) as request_get:
+        with mock.patch.object(samcoding_uz.REQ, "get", return_value=profile) as request_get:
             infos = list(samcoding_uz.Statistic.get_users_infos(["coder"], None, None))
 
-        assert [call.args[0] for call in request_get.call_args_list] == [
-            "https://samcoding.uz/api/users/coder/",
-            "https://samcoding.uz/profile/coder/rating-history",
-        ]
-        assert all(call.kwargs["headers"]["Accept-Language"] == "en" for call in request_get.call_args_list)
+        request_get.assert_called_once_with(
+            "https://samcoding.uz/api/users/coder/", headers=samcoding_uz.JSON_HEADERS, return_json=True
+        )
         assert infos == [
             {
                 "canonical_key": "coder",
@@ -480,23 +579,12 @@ class SamcodingParserTest(SimpleTestCase):
                     "max_rating": 2000,
                     "rating_name": "Candidate Master",
                 },
-                "contest_addition_update_params": {
-                    "update": {
-                        "SamCoding Round 6 (Div. 3)": {
-                            "old_rating": 1980,
-                            "rating_change": 10,
-                            "new_rating": 1990,
-                        }
-                    },
-                    "by": "title",
-                    "clear_rating_change": True,
-                },
             }
         ]
 
     def test_upcoming_contest_skips_unavailable_standings(self):
         with mock.patch.object(
-            samcoding_uz.REQ, "get", return_value={"status": "upcoming", "problems": []}
+            samcoding_uz.REQ, "get", return_value={"status": "upcoming", "is_rating": True, "problems": []}
         ) as request_get:
             standings = samcoding_uz.Statistic(contest=self.contest).get_standings()
 
@@ -597,6 +685,43 @@ class SamcodingAccountSubmissionsTest(TestCase):
         assert self.account.submissions_info == {"last_submission_id": 151, "count": 1}
         assert ret["n_updated"] == 1
         assert "submissions" not in ret
+
+    def test_reparse_saves_corrected_contest_ratings(self):
+        Module.objects.create(
+            resource=self.resource,
+            path=samcoding_uz.__name__,
+            max_delay_after_end=timedelta(hours=1),
+            delay_on_success=timedelta(minutes=10),
+            delay_on_error=timedelta(minutes=10),
+        )
+        statistic = self.add_statistic({}, place="1")
+        statistic.addition.update(old_rating=1400, new_rating=1500, rating_change=100)
+        statistic.save(update_fields=["addition"])
+        changes = [{"contestId": 16, "handle": "coder", "oldRating": 1500, "newRating": 1620}]
+        responses = {
+            CONTEST_URL: {"status": "finished", "is_rating": True, "format_type": "icpc", "problems": []},
+            CONTEST_URL + "clist-standings/": {
+                "status": "ok",
+                "url": self.contest.url,
+                "problems": [],
+                "standings": [{"member": "coder", "place": 1}],
+            },
+            CONTEST_URL + "standings/?page=1": page(
+                1, 1, [{"username": "coder", "solved_count": 0, "penalty": 0, "problems_data": {}}]
+            ),
+            CONTEST_URL + "rating-changes/": {"status": "ok", "result": changes},
+            CONTEST_URL + "submissions/?page=1&pageSize=1": page(1, 0, [], total=0),
+        }
+        with mock.patch.object(samcoding_uz.REQ, "get", side_effect=lambda url, **kwargs: responses[url]):
+            for expected in ((1500, 1620, 120), (None, None, None)):
+                result = Command().parse_statistic(
+                    Contest.objects.filter(pk=self.contest.pk), with_check=False, without_subscriptions=True
+                )
+                assert result.status == "completed"
+                statistic.refresh_from_db()
+                fields = ("old_rating", "new_rating", "rating_change")
+                assert tuple(statistic.addition.get(k) for k in fields) == expected
+                changes.clear()
 
     def test_pagination_stops_at_saved_cursor_and_caches_problems(self):
         self.account.submissions_info = {"last_submission_id": 150, "count": 10}

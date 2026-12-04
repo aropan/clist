@@ -41,14 +41,36 @@ def get_page(url, page, *, page_size=None):
     if page_size:
         params += f"&pageSize={page_size}"
     data = REQ.get(url + params, headers=JSON_HEADERS, return_json=True)
+    return validate_page(data, page, url + params)
+
+
+def validate_page(data, page, url):
     if (
         not isinstance(data, dict)
         or data.get("page") != page
         or not isinstance(data.get("pagesCount"), int)
         or not isinstance(data.get("data"), list)
     ):
-        raise ExceptionParseStandings(f"Unexpected API page: {url}{params}")
+        raise ExceptionParseStandings(f"Unexpected API page: {url}")
     return data
+
+
+def get_rating_changes(url):
+    data = REQ.get(url, headers=JSON_HEADERS, return_json=True)
+    if isinstance(data, dict) and data.get("status") == "ok" and isinstance(data.get("result"), list):
+        return data["result"]
+    data = validate_page(data, 1, url)
+    total = data.get("total")
+    pages = data["pagesCount"]
+    changes = list(data["data"])
+    for page in range(2, pages + 1):
+        data = get_page(url, page)
+        if data.get("total") != total or data["pagesCount"] != pages:
+            raise ExceptionParseStandings(f"Inconsistent rating changes pagination: {url}", preserve_reparse=True)
+        changes.extend(data["data"])
+    if len(changes) != total:
+        raise ExceptionParseStandings(f"Incomplete rating changes: {url}", preserve_reparse=True)
+    return changes
 
 
 def parse_submission(item):
@@ -61,13 +83,44 @@ def parse_submission(item):
     }
 
 
+def merge_problems(contest_problems, clist_problems):
+    problems = {
+        item["letter"]: {
+            "short": item["letter"],
+            "name": item["problem_title"],
+            "url": item["url"],
+            "full_score": item["score"],
+        }
+        for item in contest_problems
+    }
+    for item in clist_problems:
+        short = item["short"]
+        problem = problems.setdefault(short, {"short": short})
+        for field in ("name", "url", "full_score", "archive_url", "tags"):
+            if item.get(field) is not None:
+                problem[field] = item[field]
+    return problems
+
+
+def restore_upsolving(result, statistics, problems):
+    for member, old_row in statistics.items():
+        for short, old_problem in old_row.get("problems", {}).items():
+            if short not in problems or "upsolving" not in old_problem:
+                continue
+            row = result.setdefault(member, {"member": member, "place": None, "_no_update_n_contests": True})
+            problem = row.setdefault("problems", {}).setdefault(short, {})
+            problem["upsolving"] = deepcopy(old_problem["upsolving"])
+
+
 class Statistic(BaseModule):
     def get_standings(self, users=None, statistics=None, **kwargs):
         contest_url = f"{API_URL}contests/{quote(str(self.key), safe='')}/"
         contest_data = REQ.get(contest_url, headers=JSON_HEADERS, return_json=True)
         if not isinstance(contest_data, dict) or not isinstance(contest_data.get("problems"), list):
             raise ExceptionParseStandings(f"Unexpected contest response: {contest_url}")
-        if contest_data.get("status") == "upcoming":
+        if "is_rating" not in contest_data or not isinstance(contest_data["is_rating"], bool):
+            raise ExceptionParseStandings(f"Missing or invalid is_rating: {contest_url}", preserve_reparse=True)
+        if contest_data["status"] == "upcoming":
             return {"action": "skip"}
         format_type = contest_data.get("format_type")
         if format_type not in {"icpc", "ioi"}:
@@ -82,36 +135,54 @@ class Statistic(BaseModule):
             or not isinstance(clist_data.get("standings"), list)
         ):
             raise ExceptionParseStandings(f"Unexpected standings response: {clist_url}")
-        clist_problems = {item["short"]: item for item in clist_data["problems"]}
+        statistics = statistics or {}
         clist_rows = {item["member"]: item for item in clist_data["standings"]}
+        problems = merge_problems(contest_data["problems"], clist_data["problems"])
+        full_scores = {short: problem["full_score"] for short, problem in problems.items()}
+        result = self._get_standings_rows(contest_url, clist_rows, format_type, full_scores, statistics)
+        if contest_data["is_rating"] and contest_data["status"] == "finished":
+            self._apply_rating_changes(contest_url + "rating-changes/", result)
 
-        problems = []
-        full_scores = {}
-        for item in contest_data["problems"]:
-            short = item["letter"]
-            problems.append({
-                "short": short,
-                "name": item["problem_title"],
-                "url": item["url"],
-                "full_score": item["score"],
-            })
-            for field in ("archive_url", "tags"):
-                if value := clist_problems.get(short, {}).get(field):
-                    problems[-1][field] = value
-            full_scores[short] = item["score"]
+        restore_upsolving(result, statistics, problems)
 
+        standings = {
+            "url": clist_data["url"],
+            "standings_kind": "icpc" if format_type == "icpc" else "scoring",
+            "problems": list(problems.values()),
+            "result": result,
+        }
+        submissions_info = self._update_contest_submissions(
+            contest_url + "submissions/", result, format_type, full_scores
+        )
+        if submissions_info is not None:
+            standings["submissions_info"] = submissions_info
+        return standings
+
+    def _get_standings_rows(self, contest_url, clist_rows, format_type, full_scores, statistics):
         standings_url = contest_url + "standings/"
         result = {}
+        data = get_page(standings_url, 1)
+        if "total" not in data or type(data["total"]) is not int or data["total"] < 0:
+            raise ExceptionParseStandings(f"Invalid standings total: {standings_url}", preserve_reparse=True)
+        total = data["total"]
+        pages = data["pagesCount"]
+        if pages < 0 or (total and not pages):
+            raise ExceptionParseStandings(f"Invalid standings page count: {standings_url}", preserve_reparse=True)
         page = 1
         while True:
-            data = get_page(standings_url, page)
             for item in data["data"]:
                 member = item.get("username")
                 if not member:
                     raise ExceptionParseStandings(f"Missing username on {standings_url}?page={page}")
                 if member not in clist_rows:
-                    raise ExceptionParseStandings(f"Missing member {member} on {clist_url}")
-                row = result.setdefault(member, {"member": member})
+                    raise ExceptionParseStandings(
+                        f"Missing member {member} on {contest_url}clist-standings/", preserve_reparse=True
+                    )
+                if member in result:
+                    raise ExceptionParseStandings(
+                        f"Duplicate standings member {member}: {standings_url}", preserve_reparse=True
+                    )
+                row = result[member] = {"member": member}
                 row["place"] = clist_rows[member]["place"]
                 if row["place"] is None:
                     row["_no_update_n_contests"] = True
@@ -130,46 +201,90 @@ class Statistic(BaseModule):
                 for short, task in item["problems_data"].items():
                     if short not in full_scores:
                         raise ExceptionParseStandings(f"Unknown problem {short} on {standings_url}")
-                    attempts = task["attempts"]
-                    if format_type == "icpc":
-                        if task["solved"]:
-                            problem = {"result": "+" if attempts == 1 else f"+{attempts - 1}"}
-                        else:
-                            problem = {"result": f"-{attempts}"}
-                    else:
-                        problem = {"result": task["score"], "attempts": attempts}
-                        if not task["solved"]:
-                            problem["partial"] = True
-                    if task.get("time") is not None and (format_type == "ioi" or task["solved"]):
-                        problem["time"] = self.to_time(task["time"], 2)
-                    old_problem = (statistics or {}).get(member, {}).get("problems", {}).get(short, {})
-                    if old_problem.get("result") == problem["result"]:
-                        for field in (
-                            "submission_id",
-                            "language",
-                            "verdict",
-                            "verdict_full",
-                            "test",
-                            "exec_time",
-                            "memory_usage",
-                        ):
-                            if field in old_problem:
-                                problem[field] = old_problem[field]
-                        if old_problem.get("verdict"):
-                            problem.update(parse_verdict(old_problem.get("verdict_full", old_problem["verdict"])))
-                    row_problems[short] = problem
+                    old_problem = statistics.get(member, {}).get("problems", {}).get(short, {})
+                    row_problems[short] = self._parse_problem_result(task, format_type, old_problem)
 
-            if page >= data["pagesCount"]:
+            if page >= pages:
                 break
             page += 1
+            data = get_page(standings_url, page)
+            if data.get("total") != total or data["pagesCount"] != pages:
+                raise ExceptionParseStandings(
+                    f"Inconsistent standings pagination: {standings_url}", preserve_reparse=True
+                )
+        if len(result) != total:
+            raise ExceptionParseStandings(
+                f"Incomplete standings: expected {total}, got {len(result)} on {standings_url}", preserve_reparse=True
+            )
+        for member, clist_row in clist_rows.items():
+            if clist_row["place"] is not None and member not in result:
+                raise ExceptionParseStandings(
+                    f"Ranked member {member} missing from standings: {standings_url}", preserve_reparse=True
+                )
+        return result
 
-        for member, old_row in (statistics or {}).items():
-            for short, old_problem in old_row.get("problems", {}).items():
-                if short not in full_scores or "upsolving" not in old_problem:
-                    continue
-                row = result.setdefault(member, {"member": member, "place": None, "_no_update_n_contests": True})
-                problem = row.setdefault("problems", {}).setdefault(short, {})
-                problem["upsolving"] = deepcopy(old_problem["upsolving"])
+    def _parse_problem_result(self, task, format_type, old_problem):
+        attempts = task["attempts"]
+        if format_type == "icpc":
+            if task["solved"]:
+                problem = {"result": "+" if attempts == 1 else f"+{attempts - 1}"}
+            else:
+                problem = {"result": f"-{attempts}"}
+        else:
+            problem = {"result": task["score"], "attempts": attempts}
+            if not task["solved"]:
+                problem["partial"] = True
+        if task.get("time") is not None and (format_type == "ioi" or task["solved"]):
+            problem["time"] = self.to_time(task["time"], 2)
+        if old_problem.get("result") == problem["result"]:
+            for field in (
+                "submission_id",
+                "language",
+                "verdict",
+                "verdict_full",
+                "test",
+                "exec_time",
+                "memory_usage",
+            ):
+                if field in old_problem:
+                    problem[field] = old_problem[field]
+            if old_problem.get("verdict"):
+                problem.update(parse_verdict(old_problem.get("verdict_full", old_problem["verdict"])))
+        return problem
+
+    def _apply_rating_changes(self, ratings_url, result):
+        rated_handles = set()
+        for change in get_rating_changes(ratings_url):
+            if (
+                not isinstance(change, dict)
+                or str(change.get("contestId")) != str(self.key)
+                or not isinstance(change.get("handle"), str)
+                or not isinstance(change.get("oldRating"), int)
+                or not isinstance(change.get("newRating"), int)
+            ):
+                raise ExceptionParseStandings(f"Unexpected rating change: {ratings_url}")
+            handle = change["handle"]
+            if handle in rated_handles:
+                raise ExceptionParseStandings(
+                    f"Duplicate rating change for {handle}: {ratings_url}", preserve_reparse=True
+                )
+            rated_handles.add(handle)
+            if handle not in result:
+                raise ExceptionParseStandings(
+                    f"Rated member {handle} missing from standings: {ratings_url}", preserve_reparse=True
+                )
+            row = result[handle]
+            row["old_rating"] = change["oldRating"]
+            row["new_rating"] = change["newRating"]
+            row["rating_change"] = row["new_rating"] - row["old_rating"]
+
+    def _update_contest_submissions(self, submissions_url, result, format_type, full_scores):
+        try:
+            metadata = get_page(submissions_url, 1, page_size=1)
+        except FailOnGetResponse as e:
+            if e.code == 403:
+                return None
+            raise
 
         submissions_info = deepcopy(getattr(self.contest, "submissions_info", {}) or {})
         if submissions_info.get("upsolving_version") != UPSOLVING_VERSION:
@@ -177,8 +292,6 @@ class Statistic(BaseModule):
         last_submission_id = submissions_info.get("last_submission_id", -1)
         pending_submission_ids = set(submissions_info.get("pending_submission_ids", []))
         stop_id = min(last_submission_id, min(pending_submission_ids, default=last_submission_id))
-        submissions_url = contest_url + "submissions/"
-        metadata = get_page(submissions_url, 1, page_size=1)
         total = metadata.get("total")
         if not isinstance(total, int) or total < 0:
             raise ExceptionParseStandings(f"Unexpected submissions count: {submissions_url}")
@@ -213,52 +326,7 @@ class Statistic(BaseModule):
                     pending_submission_ids.add(item["id"])
                     continue
                 pending_submission_ids.discard(item["id"])
-                member = item.get("username")
-                short = item.get("problem")
-                if not member or short not in full_scores:
-                    continue
-                is_upsolve = item.get("is_upsolve")
-                if is_upsolve is None:
-                    is_upsolve = item.get("relative_time_seconds", 0) > self.contest.duration.total_seconds()
-                if is_upsolve:
-                    row = result.setdefault(member, {"member": member, "place": None, "_no_update_n_contests": True})
-                    problem = row.setdefault("problems", {}).setdefault(short, {})
-                    upsolving = parse_submission(item)
-                    if format_type == "icpc":
-                        upsolving["result"] = "+" if item.get("verdict") == "Accepted" else "-"
-                    else:
-                        upsolving["result"] = item["score"]
-                        if item["score"] < full_scores[short]:
-                            upsolving["partial"] = True
-                    previous = problem.get("upsolving", {})
-                    if (
-                        not previous
-                        or is_improved_solution(upsolving, previous)
-                        or (
-                            upsolving["result"] == previous.get("result")
-                            and upsolving.get("partial") == previous.get("partial")
-                            and item["id"] > previous.get("submission_id", -1)
-                        )
-                    ):
-                        problem["upsolving"] = upsolving
-                    continue
-                row = result.get(member)
-                if row is None:
-                    continue
-                problem = row.get("problems", {}).get(short)
-                if problem is None or "result" not in problem:
-                    continue
-                if format_type == "icpc":
-                    solved = problem["result"].startswith("+")
-                    accepted = item.get("verdict") == "Accepted"
-                    if solved != accepted:
-                        continue
-                elif problem["result"] != item.get("score"):
-                    continue
-                if item["id"] <= problem.get("submission_id", -1):
-                    continue
-                problem.pop("test", None)
-                problem.update(parse_submission(item))
+                self._apply_contest_submission(item, result, format_type, full_scores)
             if ids[0] <= stop_id:
                 break
         if newest_id > last_submission_id:
@@ -268,14 +336,55 @@ class Statistic(BaseModule):
             submissions_info["pending_submission_ids"] = sorted(pending_submission_ids)
         else:
             submissions_info.pop("pending_submission_ids", None)
+        return submissions_info
 
-        return {
-            "url": clist_data["url"],
-            "standings_kind": "icpc" if format_type == "icpc" else "scoring",
-            "problems": problems,
-            "result": result,
-            "submissions_info": submissions_info,
-        }
+    def _apply_contest_submission(self, item, result, format_type, full_scores):
+        member = item.get("username")
+        short = item.get("problem")
+        if not member or short not in full_scores:
+            return
+        is_upsolve = item.get("is_upsolve")
+        if is_upsolve is None:
+            is_upsolve = item.get("relative_time_seconds", 0) > self.contest.duration.total_seconds()
+        if is_upsolve:
+            row = result.setdefault(member, {"member": member, "place": None, "_no_update_n_contests": True})
+            problem = row.setdefault("problems", {}).setdefault(short, {})
+            upsolving = parse_submission(item)
+            if format_type == "icpc":
+                upsolving["result"] = "+" if item.get("verdict") == "Accepted" else "-"
+            else:
+                upsolving["result"] = item["score"]
+                if item["score"] < full_scores[short]:
+                    upsolving["partial"] = True
+            previous = problem.get("upsolving", {})
+            if (
+                not previous
+                or is_improved_solution(upsolving, previous)
+                or (
+                    upsolving["result"] == previous.get("result")
+                    and upsolving.get("partial") == previous.get("partial")
+                    and item["id"] > previous.get("submission_id", -1)
+                )
+            ):
+                problem["upsolving"] = upsolving
+            return
+        row = result.get(member)
+        if row is None:
+            return
+        problem = row.get("problems", {}).get(short)
+        if problem is None or "result" not in problem:
+            return
+        if format_type == "icpc":
+            solved = problem["result"].startswith("+")
+            accepted = item.get("verdict") == "Accepted"
+            if solved != accepted:
+                return
+        elif problem["result"] != item.get("score"):
+            return
+        if item["id"] <= problem.get("submission_id", -1):
+            return
+        problem.pop("test", None)
+        problem.update(parse_submission(item))
 
     @staticmethod
     @transaction.atomic()
@@ -477,37 +586,6 @@ class Statistic(BaseModule):
             ret = {"info": info, "canonical_key": data["username"]}
             if member != data["username"]:
                 ret["rename"] = data["username"]
-            if info.get("rating") is not None:
-                history_url = f"https://samcoding.uz/profile/{quote(member, safe='')}/rating-history"
-                try:
-                    history = REQ.get(history_url, headers=JSON_HEADERS, return_json=True)
-                except FailOnGetResponse as e:
-                    if e.code == 404:
-                        history = []
-                    else:
-                        yield {"skip": True, "delta": timedelta(days=1)}
-                        if pbar:
-                            pbar.update()
-                        continue
-                if not isinstance(history, list):
-                    raise ExceptionParseAccounts(f"Unexpected rating history response: {history_url}")
-                updates = {}
-                for item in history:
-                    if item.get("rank") is None or not item.get("contest") or item.get("rating") is None:
-                        continue
-                    rating = item["rating"]
-                    change = item.get("change")
-                    update = {"new_rating": rating}
-                    if change is not None:
-                        update["old_rating"] = rating - change
-                        update["rating_change"] = change
-                    updates[item["contest"]] = update
-                if updates:
-                    ret["contest_addition_update_params"] = {
-                        "update": updates,
-                        "by": "title",
-                        "clear_rating_change": True,
-                    }
             if pbar:
                 pbar.update()
             yield ret
