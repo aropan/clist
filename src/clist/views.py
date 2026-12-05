@@ -17,7 +17,9 @@ from django.utils import timezone
 from django.views.decorators.http import require_POST
 from django_ratelimit.decorators import ratelimit
 from el_pagination.decorators import QS_KEY, page_templates
+from requests.exceptions import RequestException
 from sql_util.utils import Exists, SubqueryCount, SubqueryMin
+from webpush.utils import WebPushException
 
 from clist.models import (
     Banner,
@@ -241,8 +243,7 @@ def get_events(request):
 
 @login_required
 def send_event_notification(request):
-    methods = request.POST.getlist("method")
-    methods = set(methods)
+    methods = list(dict.fromkeys(request.POST.getlist("method")))
     contest_id = request.POST["contest_id"]
     message = request.POST["message"]
 
@@ -257,13 +258,21 @@ def send_event_notification(request):
         if method not in notifications:
             return HttpResponseBadRequest("Invalid method")
 
+    webpush_failed = False
     for method in methods:
-        sendout_tasks.Command().send_message(
-            coder=coder,
-            method=method,
-            data={"contests": [int(contest_id)]},
-            message=message.strip() + "\n",
-        )
+        try:
+            sendout_tasks.Command().send_message(
+                coder=coder,
+                method=method,
+                data={"contests": [int(contest_id)]},
+                message=message.strip() + "\n",
+            )
+        except WebPushException, RequestException:
+            if method != settings.NOTIFICATION_CONF.WEBBROWSER:
+                raise
+            webpush_failed = True
+    if webpush_failed:
+        return HttpResponse("Web Push delivery failed. Retry only Web Push.", status=503)
     return HttpResponse("ok")
 
 

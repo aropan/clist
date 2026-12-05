@@ -19,7 +19,6 @@ from django.template.loader import render_to_string
 from django.utils.timezone import now
 from django_print_sql import print_sql_decorator
 from filelock import FileLock
-from requests.exceptions import ConnectionError
 from telegram.error import BadRequest, ChatMigrated, Forbidden
 from webpush import send_user_notification
 from webpush.utils import WebPushException
@@ -160,11 +159,12 @@ class Command(BaseCommand):
                     ttl=300,
                 )
             except WebPushException as e:
-                if "403 Forbidden" in str(e) and delete_notification(e):
+                status = getattr(e.response, "status_code", None)
+                if (status == 403 or (status is None and "403 Forbidden" in str(e))) and delete_notification(
+                    "Web Push endpoint forbidden"
+                ):
                     return "removed"
-            except ConnectionError as e:
-                if "Max retries exceeded with url" in str(e) and delete_notification(e):
-                    return "removed"
+                raise
 
         task = kwargs.get("task")
         if task is not None and response:
@@ -196,7 +196,7 @@ class Command(BaseCommand):
         dryrun = options.get("dryrun")
         coders = options.get("coders")
 
-        stop_email = settings.STOP_EMAIL_ and not dryrun
+        stop_email = settings.STOP_EMAIL_
         if self.config["stop_email"]["n_failed"] >= self.N_STOP_EMAIL_FAILED_LIMIT and now() - self.config[
             "stop_email"
         ]["failed_time"] < timedelta(hours=2):
@@ -205,21 +205,38 @@ class Command(BaseCommand):
 
         # Task.objects prefetches a GenericForeignKey, but the deletion collector only needs the tasks themselves.
         # Empty generic-prefetch batches also raise EmptyResultSet while django-print-sql is wrapping Django 6.1.
-        delete_info = (
-            Task.objects
-            .filter(
-                Q(is_sent=True, modified__lte=now() - timedelta(days=1)) | Q(created__lte=now() - timedelta(days=2))
-            )
-            .prefetch_related(None)
-            .delete()
+        current_time = now()
+        expired_filter = Q(is_sent=True, modified__lte=current_time - timedelta(days=1)) | Q(
+            created__lte=current_time - timedelta(days=2)
         )
-        logger.info(f"Tasks cleared: {delete_info}")
+        expired_tasks = Task.objects.filter(expired_filter).prefetch_related(None)
+        if dryrun:
+            cleaned = expired_tasks.count()
+        else:
+            delete_info = expired_tasks.delete()
+            cleaned = delete_info[1].get(Task._meta.label, 0)
+            logger.info(f"Tasks cleared: {delete_info}")
 
         qs = Task.objects.all() if coders and options.get("force") else Task.unsent.all()
         if coders:
             qs = qs.filter(
                 Q(periodical_notification__coder__username__in=coders) | Q(subscription__coder__username__in=coders)
             )
+
+        if dryrun:
+            eligible = deferred = orphaned = 0
+            for task in qs.exclude(expired_filter).prefetch_related(None).prefetch_related("notification"):
+                notification = task.notification
+                if notification is None:
+                    orphaned += 1
+                elif stop_email and notification.method == settings.NOTIFICATION_CONF.EMAIL:
+                    deferred += 1
+                else:
+                    eligible += 1
+            self.stdout.write(
+                f"Preview: eligible={eligible}, deferred={deferred}, orphaned={orphaned}, expired={cleaned}"
+            )
+            return
 
         qs = qs.prefetch_related(
             Prefetch(
@@ -238,7 +255,7 @@ class Command(BaseCommand):
             for task in tqdm.tqdm(qs, "sending"):
                 notification = task.notification
                 if notification is None:
-                    if task.id:
+                    if not is_email_iteration and task.id:
                         task.delete()
                         deleted += 1
                     continue
@@ -276,6 +293,11 @@ class Command(BaseCommand):
                 except Exception as e:
                     if notification.method_type == settings.NOTIFICATION_CONF.TELEGRAM:
                         logger.error("Telegram sendout failed for task %s (%s)", task.pk, type(e).__name__)
+                    elif notification.method_type == settings.NOTIFICATION_CONF.WEBBROWSER:
+                        status = getattr(getattr(e, "response", None), "status_code", None)
+                        logger.error(
+                            "Web Push sendout failed for task %s (%s, status=%s)", task.pk, type(e).__name__, status
+                        )
                     else:
                         logger.debug(colored_format_exc())
                         logger.warning(f"task = {task}")
@@ -300,7 +322,6 @@ class Command(BaseCommand):
                     failed += 1
         logger.info(f"Done: {done}, failed: {failed}, deleted: {deleted}")
         self.save_config()
-        cleaned = delete_info[1].get(Task._meta.label, 0)
         if done or failed or deleted or deferred or cleaned:
             log_operation(
                 "Notification sendout",

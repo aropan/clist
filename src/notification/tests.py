@@ -4,6 +4,7 @@ from datetime import timedelta
 from importlib import import_module
 from io import StringIO
 from multiprocessing import get_context
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
@@ -16,7 +17,9 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils.timezone import now
 from filelock import FileLock, Timeout
+from requests.exceptions import ConnectionError
 from telegram.error import BadRequest, ChatMigrated, Forbidden, InvalidToken, NetworkError
+from webpush.utils import WebPushException
 
 from clist.models import Contest, Resource
 from clist.templatetags.extras import md_url
@@ -325,9 +328,29 @@ class SendoutTasksCleanupTest(TestCase):
         Task._base_manager.filter(pk=task.pk).update(modified=now() - timedelta(days=2))
 
         with TemporaryDirectory() as temp_dir, patch.object(Command, "CONFIG_FILE", f"{temp_dir}/config.yaml"):
-            call_command("sendout_tasks", "--dryrun")
+            call_command("sendout_tasks")
 
         assert not Task._base_manager.filter(pk=task.pk).exists()
+
+    def test_dryrun_preserves_queue(self):
+        subscription = Subscription.objects.create(method=settings.NOTIFICATION_CONF.TELEGRAM)
+        Task.objects.create(notification=subscription, message="Pending")
+        expired = Task.objects.create(notification=subscription, is_sent=True)
+        Task._base_manager.filter(pk=expired.pk).update(modified=now() - timedelta(days=2))
+        before = list(Task._base_manager.order_by("pk").values())
+
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "config.yaml"
+            with (
+                patch.object(Command, "CONFIG_FILE", str(config)),
+                patch.object(Command, "send_message") as send,
+                patch("notification.management.commands.sendout_tasks.log_operation") as operation,
+            ):
+                call_command("sendout_tasks", "--dryrun")
+            assert not config.exists()
+        send.assert_not_called()
+        operation.assert_not_called()
+        assert list(Task._base_manager.order_by("pk").values()) == before
 
 
 class TelegramSendoutFailureTest(TestCase):
@@ -357,6 +380,35 @@ class TelegramSendoutFailureTest(TestCase):
         summary = warn.call_args.kwargs["attributes"]
         assert (summary["done"], summary["failed"], summary["deleted"]) == (0, 1, 0)
         assert marker not in str(warn.call_args)
+
+
+class WebPushSendoutFailureTest(TestCase):
+    def test_temporary_failures_remain_pending_until_delivery(self):
+        user = User.objects.create_user("push-subscriber")
+        coder = Coder.objects.create(user=user, username=user.username)
+        subscription = Subscription.objects.create(coder=coder, method=settings.NOTIFICATION_CONF.WEBBROWSER)
+        task = Task.objects.create(notification=subscription, message="Test message")
+        Task._base_manager.filter(pk=task.pk).update(created=now() - timedelta(hours=1))
+        failures = [
+            WebPushException("Unavailable", response=Mock(status_code=503, text="")),
+            ConnectionError("Max retries exceeded with url"),
+            None,
+        ]
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(Command, "CONFIG_FILE", f"{directory}/config.yaml"),
+            patch(
+                "notification.management.commands.sendout_tasks.send_user_notification", side_effect=failures
+            ) as send,
+            patch("notification.management.commands.sendout_tasks.log_operation"),
+        ):
+            for _ in range(2):
+                call_command("sendout_tasks")
+                assert Task.unsent.filter(pk=task.pk).exists()
+                assert Subscription.objects.filter(pk=subscription.pk).exists()
+            call_command("sendout_tasks")
+        assert Task.objects.filter(pk=task.pk, is_sent=True).exists()
+        assert send.call_count == 3
 
 
 class TelegramSendoutTest(SimpleTestCase):

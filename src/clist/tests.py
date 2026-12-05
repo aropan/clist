@@ -27,6 +27,7 @@ from geoip2.errors import AddressNotFoundError
 from oauth2_provider.checks import validate_bcp_configuration
 from oauth2_provider.models import Application
 from PIL import Image
+from webpush.utils import WebPushException
 
 from clist import views
 from clist.api.paginator import EstimatedCountPaginator
@@ -99,6 +100,36 @@ class StandingsFormattingTest(SimpleTestCase):
             assert format_score(10, cache) == "formatted"
 
         scoreformat.assert_called_once_with(10)
+
+
+class EventNotificationTest(SimpleTestCase):
+    def test_webpush_failure_does_not_interrupt_other_methods(self):
+        webpush = settings.NOTIFICATION_CONF.WEBBROWSER
+        telegram = f"{settings.NOTIFICATION_CONF.TELEGRAM}:123"
+        request = RequestFactory().post(
+            reverse("clist:send_event_notification"),
+            {"method": [webpush, telegram], "contest_id": "1", "message": "Test"},
+        )
+        coder = mock.Mock()
+        coder.get_notifications.return_value = [(webpush, "Web Push"), (telegram, "Telegram")]
+        request.user = mock.Mock(is_authenticated=True, coder=coder)
+        command = views.sendout_tasks.Command
+
+        with (
+            mock.patch.object(command, "get_message", return_value=("Subject", "Test", {})),
+            mock.patch.object(
+                views.sendout_tasks,
+                "send_user_notification",
+                side_effect=WebPushException("Unavailable", response=mock.Mock(status_code=503)),
+            ) as push,
+            mock.patch.object(command.TELEGRAM_BOT, "send_message") as send,
+        ):
+            response = views.send_event_notification(request)
+
+        assert response.status_code == 503
+        assert b"Retry only Web Push" in response.content
+        push.assert_called_once()
+        send.assert_called_once_with("Test", "123", reply_markup=False)
 
 
 class ResourceRatingColorTest(SimpleTestCase):
