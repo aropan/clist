@@ -30,7 +30,6 @@ urlpatterns = [
     path(TELEGRAM_ROUTE_PREFIX, include("tg.urls")),
     re_path(r"^admin/doc/", include("django.contrib.admindocs.urls")),
     re_path(r"^admin/", admin.site.urls),
-    re_path(r"^robots\.txt$", TemplateView.as_view(template_name="robots.txt", content_type="text/plain")),
     re_path(r"^googleee727737cf7b6a5a.html$", TemplateView.as_view(template_name="googleee727737cf7b6a5a.html")),
     re_path(r"^webpush/", include("webpush.urls")),
     path("o/", include("oauth2_provider.urls", namespace="oauth2_provider")),
