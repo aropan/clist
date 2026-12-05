@@ -336,6 +336,44 @@ function delete_contest($query)
     ]);
 }
 
+function rename_contest($resource_id, $old_key, $key)
+{
+    global $db;
+    $params = [$resource_id, $old_key, $key];
+    $result = $db->query(
+        'UPDATE clist_contest AS source SET key = $3
+         WHERE source.resource_id = $1 AND source.key = $2
+           AND NOT EXISTS (SELECT 1 FROM clist_contest WHERE resource_id = $1 AND key = $3)',
+        true,
+        $params,
+    );
+    if ($result && $db->affected_rows()) {
+        return true;
+    }
+
+    $lookup = $db->query('SELECT id, key FROM clist_contest WHERE resource_id = $1 AND key IN ($2, $3)', true, $params);
+    $ids = [];
+    if ($lookup) {
+        while ($row = pg_fetch_assoc($lookup)) {
+            $ids[$row['key']] = $row['id'];
+        }
+        if ($result && !isset($ids[$old_key])) {
+            return true;
+        }
+    }
+
+    $conflict = isset($ids[$old_key], $ids[$key]);
+    error_log(($conflict ? 'Contest rename conflict (manual review): ' : 'Contest rename failed (retry required): ') .
+        json_encode([
+            'resource_id' => $resource_id,
+            'old_key' => $old_key,
+            'new_key' => $key,
+            'old_id' => $ids[$old_key] ?? null,
+            'new_id' => $ids[$key] ?? null,
+        ], JSON_INVALID_UTF8_SUBSTITUTE));
+    return false;
+}
+
 foreach ($contests as $i => $contest) {
     //$timezone_offset = timezone_offset_get(new DateTimeZone($contest['timezone']), new DateTime("now"));
     //$contest['start_time'] -= $timezone_offset;
@@ -420,19 +458,22 @@ foreach ($contests as $i => $contest) {
         unset($contest['end_time']);
     }
 
-    $contest = $db->escapeArray($contest);
-
     $old_key = pop_item($contest, 'old_key');
-    if ($old_key) {
+    if ($old_key !== null && $old_key !== '' && $old_key !== $contest['key']) {
         $key = $contest['key'];
-        $old_query = "$update and key = '{$old_key}'";
-        if (!$db->query("UPDATE clist_contest SET key = '$key' WHERE $old_query", true)) {
-            delete_contest($old_query);
+        if (!$to_update) {
+            $skipped_resources[$contest_rid][] = $db->escapeString($old_key);
+        } elseif (!rename_contest($contest_rid, $old_key, $key)) {
+            $skipped_resources[$contest_rid][] = $db->escapeString($old_key);
+            $skipped_resources[$contest_rid][] = $db->escapeString($key);
+            continue;
         }
     }
 
+    $contest = $db->escapeArray($contest);
+
     $delete_key = pop_item($contest, 'delete_key');
-    if ($delete_key) {
+    if ($delete_key && $to_update) {
         $delete_query = "$update and key = '{$delete_key}'";
         delete_contest($delete_query);
     }
