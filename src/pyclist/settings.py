@@ -281,7 +281,7 @@ if not PYLINT_ENV:
         "PASSWORD": env("POSTGRES_PASSWORD"),
         "HOST": env("POSTGRES_HOST"),
         "PORT": env("POSTGRES_PORT"),
-        "CONN_MAX_AGE": 60,  # seconds
+        "CONN_MAX_AGE": 0 if ENVIRONMENT == DEV_ENV else 60,  # seconds
         "CONN_HEALTH_CHECKS": True,
     })
 
