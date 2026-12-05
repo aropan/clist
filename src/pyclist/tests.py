@@ -128,6 +128,23 @@ class CredentialErrorEventTest(SimpleTestCase):
 
 
 class SentryTransactionTest(SimpleTestCase):
+    def test_error_transactions_use_the_route_of_the_slash_redirect(self):
+        for path, expected in (
+            ("/resource/2", "/resource/{var}/"),
+            ("/resource/42", "/resource/{var}/"),
+            ("/standings/contest-123", "/standings/{title_slug}-{contest_id}/"),
+            ("/unknown-route/42", None),
+        ):
+            with self.subTest(path=path):
+                event = {
+                    "request": {"url": f"https://clist.invalid{path}"},
+                    "transaction": path,
+                    "transaction_info": {"source": "url"},
+                }
+                result = prepare_event(event, {})
+                assert result["transaction"] == (expected or path)
+                assert result["transaction_info"]["source"] == ("route" if expected else "url")
+
     def test_samples_http_requests_locally(self):
         contexts = [{"wsgi_environ": {}}, {"asgi_scope": {"type": "http"}}]
         for context in contexts:

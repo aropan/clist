@@ -3,8 +3,10 @@ from random import random
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from requests.exceptions import HTTPError as RequestsHTTPError
 from sentry_sdk import logger as sentry_logger
+from sentry_sdk.integrations.django.transactions import LEGACY_RESOLVER
 from sentry_sdk.utils import iter_event_frames
 
 from utils.logger import credential_log_path
@@ -79,6 +81,14 @@ def prepare_event(event, hint):
             for header in list(headers):
                 if header.lower() == "referer":
                     del headers[header]
+            if event.get("transaction_info", {}).get("source") == "url":
+                path = event.get("transaction") or ""
+                if settings.APPEND_SLASH and path.startswith("/") and not path.endswith("/"):
+                    # The SDK falls back to the raw path before Django's slash redirect.
+                    route = LEGACY_RESOLVER.resolve(path) or LEGACY_RESOLVER.resolve(f"{path}/")
+                    if route:
+                        event["transaction"] = route
+                        event["transaction_info"]["source"] = "route"
     return tag_parser_event(event, hint)
 
 
