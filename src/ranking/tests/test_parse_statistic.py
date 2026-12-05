@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 
 import sentry_sdk
 from django.core.management import call_command
+from django.db import transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from sentry_sdk.integrations.logging import LoggingIntegration
@@ -19,6 +20,7 @@ from clist.templatetags.extras import md_url_text
 from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from notification.models import Subscription, Task
 from pyclist.sentry import tag_parser_event
+from ranking import views
 from ranking.management.commands import parse_statistic
 from ranking.management.commands.calculate_rating_prediction import ELO_MMR_RATING_FIELDS
 from ranking.management.commands.parse_statistic import Command, get_standings_log_summary, log_long_operation
@@ -200,6 +202,39 @@ class ParseStatisticConcurrencyTest(TestCase):
                 Contest.objects.filter(pk=self.contest.pk),
                 **parse_kwargs,
             )
+
+    def test_standings_publication_is_deferred_and_retried(self):
+        class Statistic(BaseModule):
+            get_standings = mock.Mock(
+                side_effect=lambda **kwargs: {
+                    "result": {"participant": {"member": "participant", "place": 1, "solving": 1}}
+                }
+            )
+
+        send = mock.AsyncMock(side_effect=[RuntimeError("channel unavailable"), None])
+        with (
+            mock.patch.object(views, "get_channel_layer", return_value=SimpleNamespace(group_send=send)),
+            mock.patch.object(parse_statistic.django_rq, "get_queue") as queue,
+        ):
+            with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+                self.run_with_plugin(Statistic, force_socket=True, without_set_coder_problems=True)
+                transaction.set_rollback(True)
+            assert not Statistics.objects.filter(contest=self.contest).exists()
+            send.assert_not_called()
+            queue.assert_not_called()
+
+            with self.assertLogs("ranking.standings.publication", "ERROR"), self.captureOnCommitCallbacks(execute=True):
+                result = self.run_with_plugin(Statistic, force_socket=True, without_set_coder_problems=True)
+                send.assert_not_called()
+            assert result.status == parse_statistic.EventStatus.COMPLETED
+            statistic = Statistics.objects.get(contest=self.contest)
+            enqueue = queue.return_value.enqueue
+            enqueue.assert_called_once_with(parse_statistic.publish_standings, self.contest.pk, [statistic.pk], False)
+            job, *args = enqueue.call_args.args
+            job(*args)
+            assert send.await_count == 2
+            assert "participant" in send.call_args.args[1]["rows"]
+            assert Statistic.get_standings.call_count == 2
 
     def test_empty_main_score_with_upsolving(self):
         class Statistic(BaseModule):

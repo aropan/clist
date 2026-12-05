@@ -15,7 +15,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import cache
+from functools import cache, partial
 from html import unescape
 from math import isclose
 from random import shuffle
@@ -184,6 +184,22 @@ def canonize_name(name):
     if len(name) > 1024:
         name = name[:1020] + "..."
     return name
+
+
+def publish_standings(contest_id, statistics_ids, allow_retry=True):
+    logger = logging.getLogger("ranking.standings.publication")
+    try:
+        contest = Contest.objects.get(pk=contest_id)
+        update_standings_socket(contest, statistics_ids)
+    except Exception:
+        if not allow_retry:
+            logger.exception("Standings publication retry failed: contest_id=%s", contest_id)
+            raise
+        logger.exception("Standings publication failed: contest_id=%s", contest_id)
+        try:
+            django_rq.get_queue("system").enqueue(publish_standings, contest_id, statistics_ids, False)
+        except Exception:
+            logger.exception("Could not enqueue standings publication retry: contest_id=%s", contest_id)
 
 
 class Command(BaseCommand):
@@ -2136,7 +2152,9 @@ class Command(BaseCommand):
                             contest.save()
 
                             if to_update_socket:
-                                update_standings_socket(contest, updated_statistics_ids)
+                                transaction.on_commit(
+                                    partial(publish_standings, contest.pk, list(updated_statistics_ids))
+                                )
 
                             progress_bar.set_postfix(n_fields=len(fields), n_updated=len(updated_statistics_ids))
                     else:
