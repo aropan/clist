@@ -570,6 +570,96 @@ class SitemapTest(TestCase):
 
 @override_settings(
     MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING,
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "ratings-tests"}},
+)
+class ResourceRatingsTest(TestCase):
+    countries = ("AU", "BR", "CA", "CN", "DE", "ES", "FR", "GB", "IN", "IT", "JP", "KR", "PL", "US")
+
+    def setUp(self):
+        cache.clear()
+        self.urls = [reverse(f"clist:resources_{kind}_ratings") for kind in ("account", "country")]
+        user = User.objects.create_user("rating-viewer")
+        self.coder = Coder.objects.create(user=user, username=user.username, country="PL")
+        self.client.force_login(user)
+
+    def create_resource(self, index):
+        resource = Resource(
+            host=f"rating-{index}.example",
+            url=f"https://rating-{index}.example/",
+            icon_file="resources/test.png",
+            enable=True,
+            has_rating_history=True,
+            has_country_rating=True,
+        )
+        Resource.objects.bulk_create([resource])
+        accounts = Account.objects.bulk_create(
+            Account(resource=resource, key=f"player-{i}", country=country, rating=2000 - i // 3)
+            for i, country in enumerate(self.countries)
+        )
+        CountryAccount.objects.bulk_create(
+            CountryAccount(resource=resource, country=account.country, rating=account.rating) for account in accounts
+        )
+        return resource, accounts[-1]
+
+    def test_filtered_pagination_and_personal_rank(self):
+        for url in self.urls:
+            assert self.client.get(url).status_code == 200
+
+        resource, primary = self.create_resource(0)
+        response = self.client.get(self.urls[1])
+        rows = BeautifulSoup(response.content, "html.parser").select("tr.to-hover")
+        assert rows[-1]["data-coder"] == "PL"
+        Account.coders.through.objects.create(account=primary, coder=self.coder)
+
+        filters = {"resource": resource.pk, "country": self.countries[1:]}
+        for url in self.urls:
+            with self.subTest(url=url):
+                response = self.client.get(url, filters)
+                assert response.status_code == 200
+                assert str(response.context["resources"][0].personal_accounts[0].country) == "US"
+                soup = BeautifulSoup(response.content, "html.parser")
+                rows = soup.select("tr.to-hover")
+                assert len(rows) == 11
+                assert rows[-1].select_one("td").get_text(strip=True) == "12"
+
+                link = soup.select_one(".endless_more")
+                params = parse_qs(urlsplit(link["href"]).query)
+                assert params["country"] == list(self.countries[1:])
+                assert params["resource"] == [str(resource.pk)]
+                key = link["data-el-querystring-key"]
+                response = self.client.get(
+                    f"{link['href']}&querystring_key={key}", HTTP_X_REQUESTED_WITH="XMLHttpRequest"
+                )
+                rows = BeautifulSoup(response.content, "html.parser").select("tr.to-hover")
+                assert [row.select_one("td").get_text(strip=True) for row in rows] == ["11", "12", "13"]
+
+    def test_leader_queries_do_not_grow_with_platforms(self):
+        counts = []
+        for i in range(3):
+            _, primary = self.create_resource(i)
+            Account.coders.through.objects.create(account=primary, coder=self.coder)
+            if i == 1:
+                continue
+            query_counts = []
+            for url in self.urls:
+                with CaptureQueriesContext(connection) as queries:
+                    response = self.client.get(url)
+                assert response.status_code == 200
+                resources = response.context["resources"]
+                assert len(resources) == i + 1
+                assert all(len(resource.accounts) == 11 for resource in resources)
+                query_counts.append(
+                    sum(
+                        "ranking_account" in query["sql"] or "ranking_countryaccount" in query["sql"]
+                        for query in queries
+                    )
+                )
+            counts.append(query_counts)
+        assert counts[0] == counts[1]
+
+
+@override_settings(
+    MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING,
     CACHES={
         "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "resource-rating-tests"}
     },

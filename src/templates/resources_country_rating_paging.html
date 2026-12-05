@@ -1,11 +1,12 @@
 
-{% with country_accounts=resource.countryaccount_set.all primary_country=primary_countries|get_item:resource.pk %}
-{% coder_account_filter country_accounts primary_country row_number_field="rating" operator="__gt" as coder_country %}
+{% with resource=resource|default:paging_resource %}
+{% if resource %}
+{% with country_accounts=resource.accounts primary_country=primary_countries|get_item:resource.pk %}
 {% with using_value="top_page"|add:"__"|add:resource.host %}
 {% lazy_paginate first_per_page,per_page country_accounts using using_value %}
 {% get_pages %}
-{% for country_account in country_accounts|chain:coder_country %}
-  {% with coders=country_account.coders.all %}
+{% for country_account in country_accounts|chain:resource.personal_accounts %}
+  {% if not country_account.delete_on_duplicate or country_account not in country_accounts %}
   {% with name=country_account.country|get_country_name %}
   {% with code=country_account.country|get_country_code %}
   <tr
@@ -27,10 +28,12 @@
   </tr>
   {% endwith %}
   {% endwith %}
-  {% endwith %}
+  {% endif %}
 {% endfor %}
 {% show_more_table %}
 {% endwith %}
+{% endwith %}
+{% endif %}
 {% endwith %}
 <script>delete_on_duplicate()</script>
 <script>resources_account_rating_setup_hover()</script>

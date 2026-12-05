@@ -17,7 +17,6 @@
 
 <div id="resources-rating" class="row row-flex row-flex-sm">
   {% for resource in resources %}
-  {% if resource.accounts.exists %}
   <div class="col-sm-6 col-md-4">
     <div class="panel panel-default table-responsive">
         <table class="table table-hover table-condensed table-striped">
@@ -38,7 +37,6 @@
         </table>
     </div>
   </div>
-  {% endif %}
   {% endfor %}
 </div>
 <script>update_table_sticky()</script>

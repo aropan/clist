@@ -6,10 +6,11 @@ import arrow
 from django.conf import settings
 from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.contenttypes.models import ContentType
+from django.contrib.postgres.expressions import ArraySubquery
 from django.core.cache import cache
 from django.core.management.commands import dumpdata
-from django.db.models import Avg, Count, F, FloatField, Max, Min, OuterRef, Prefetch, Q, Subquery
-from django.db.models.functions import Cast
+from django.db.models import Avg, Count, F, FloatField, Max, Min, OuterRef, Prefetch, Q, Subquery, Value
+from django.db.models.functions import Cast, Coalesce
 from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse
@@ -17,6 +18,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_POST
 from django_ratelimit.decorators import ratelimit
 from el_pagination.decorators import QS_KEY, page_templates
+from el_pagination.utils import get_page_number_from_request
 from requests.exceptions import RequestException
 from sql_util.utils import Exists, SubqueryCount, SubqueryMin
 from webpush.utils import WebPushException
@@ -411,21 +413,60 @@ def resources(request):
     return render(request, "resources.html", context)
 
 
+def load_resource_rating_leaders(request, resources, accounts, first_per_page):
+    # Lazy pagination needs one extra row to decide whether there is a next page.
+    leader_ids = accounts.filter(resource_id=OuterRef("pk")).values("pk")[: first_per_page + 1]
+    resources = [
+        resource for resource in resources.annotate(leader_ids=ArraySubquery(leader_ids)) if resource.leader_ids
+    ]
+    initial_resources = {
+        resource.pk
+        for resource in resources
+        if get_page_number_from_request(request, f"top_page__{resource.host}") <= 1
+    }
+    initial_ids = [pk for resource in resources if resource.pk in initial_resources for pk in resource.leader_ids]
+    leaders = accounts.in_bulk(initial_ids)
+    for resource in resources:
+        if resource.pk in initial_resources:
+            resource.accounts = [leaders[pk] for pk in resource.leader_ids if pk in leaders]
+        else:
+            resource.accounts = accounts.filter(resource=resource)
+    return resources
+
+
+def load_resource_rating_personal_rows(resources, accounts, primary_ids):
+    higher_ratings = (
+        accounts
+        .filter(resource_id=OuterRef("resource_id"), rating__gt=OuterRef("rating"))
+        .order_by()
+        .values("resource_id")
+        .annotate(total=Count("pk"))
+        .values("total")
+    )
+    personal_accounts = accounts.filter(
+        pk__in=primary_ids, resource_id__in=[resource.pk for resource in resources]
+    ).annotate(row_number=Coalesce(Subquery(higher_ratings), 0) + 1, delete_on_duplicate=Value(True))
+    primary_accounts = {account.resource_id: account for account in personal_accounts}
+    for resource in resources:
+        primary = primary_accounts.get(resource.pk)
+        resource.personal_accounts = [primary] if primary is not None else []
+    return primary_accounts
+
+
 @ratelimit(key="user_or_ip", rate="300/h")
 @page_templates((("resources_account_rating_paging.html", None),))
 @context_pagination()
 def resources_account_ratings(request, template="resources_account_ratings.html"):
     params = {}
     accounts_filter = Q()
+    first_per_page, per_page = 10, 50
 
     if request.user.is_authenticated:
         coder = request.as_coder or request.user.coder
         coder_accounts_ids = set(coder.account_set.values_list("id", flat=True))
-        primary_accounts = {a.resource_id: a for a in coder.primary_accounts().filter(rating__isnull=False)}
     else:
         coder = None
         coder_accounts_ids = set()
-        primary_accounts = {}
 
     resources = Resource.priority_objects.filter(has_rating_history=True)
     request_resources = request.get_resources()
@@ -441,14 +482,11 @@ def resources_account_ratings(request, template="resources_account_ratings.html"
 
     qs_key = request.GET.get(QS_KEY)
     if qs_key:
-        _, host = qs_key.split("__")
+        _, _, host = qs_key.partition("__")
         resources = resources.filter(host=host)
 
     list_values = [v for v in request.GET.getlist("list") if v]
-    list_filter = CoderList.accounts_filter(list_values, coder=coder, logger=request.logger)
-    if list_filter:
-        qs = Account.objects.filter(list_filter).filter(rating__isnull=False).values_list("pk", flat=True)
-        accounts_filter &= Q(pk__in=set(qs))
+    accounts_filter &= CoderList.accounts_filter(list_values, coder=coder, logger=request.logger)
 
     for field, operator in (
         ("last_activity_from", "last_activity__lte"),
@@ -460,26 +498,33 @@ def resources_account_ratings(request, template="resources_account_ratings.html"
         value = timezone.now() - timedelta(days=value)
         accounts_filter &= Q(**{operator: value})
 
-    resources = list(resources)
-    for resource in resources:
-        accounts = resource.account_set.filter(rating__isnull=False).order_by("-rating")
-        accounts = accounts.filter(accounts_filter)
-        accounts = accounts.prefetch_related("coders")
-        resource.accounts = accounts
+    accounts = (
+        Account.objects
+        .filter(accounts_filter, rating__isnull=False)
+        .order_by(F("rating").desc(nulls_last=True), "pk")
+        .prefetch_related("coders")
+    )
+    resources = load_resource_rating_leaders(request, resources, accounts, first_per_page)
+    primary_ids = Subquery(coder.primary_accounts().filter(rating__isnull=False).values("pk")) if coder else []
+    primary_accounts = load_resource_rating_personal_rows(resources, accounts, primary_ids)
 
-    earliest_last_activity = Account.objects.filter(rating__isnull=False).earliest("last_activity").last_activity
+    earliest_last_activity = Account.objects.filter(rating__isnull=False).aggregate(earliest=Min("last_activity"))[
+        "earliest"
+    ]
+    activity_days = (timezone.now() - earliest_last_activity).days + 1 if earliest_last_activity else 1
 
     context = {
+        "paging_resource": resources[0] if resources else None,
         "resources": resources,
         "params": params,
         "coder_accounts_ids": coder_accounts_ids,
         "primary_accounts": primary_accounts,
         "last_activity": {
             "from": 0,
-            "to": (timezone.now() - earliest_last_activity).days + 1,
+            "to": max(1, activity_days),
         },
-        "first_per_page": 10,
-        "per_page": 50,
+        "first_per_page": first_per_page,
+        "per_page": per_page,
     }
 
     return render(request, template, context)
@@ -490,28 +535,10 @@ def resources_account_ratings(request, template="resources_account_ratings.html"
 @context_pagination()
 def resources_country_ratings(request, template="resources_country_ratings.html"):
     params = {}
-    country_accounts = CountryAccount.objects.filter(rating__isnull=False).order_by("-rating")
-
-    if request.user.is_authenticated:
-        coder = request.as_coder or request.user.coder
-        primary_countries_filter = Q()
-        for account in coder.primary_accounts():
-            primary_countries_filter |= Q(country=account.country) & Q(resource_id=account.resource_id)
-
-        primary_countries = {
-            country_account.resource_id: country_account
-            for country_account in CountryAccount.objects.filter(primary_countries_filter)
-        }
-
-        qs = CountryAccount.objects.filter(primary_countries_filter | Q(country=coder.country))
-        coder_country_accounts_ids = set()
-        for country_account in qs:
-            coder_country_accounts_ids.add(country_account.id)
-            primary_countries.setdefault(country_account.resource_id, country_account)
-    else:
-        coder = None
-        primary_countries = {}
-        coder_country_accounts_ids = set()
+    first_per_page, per_page = 10, 50
+    country_accounts = CountryAccount.objects.filter(rating__isnull=False).order_by(
+        F("rating").desc(nulls_last=True), "country"
+    )
 
     resources = Resource.priority_objects.filter(has_country_rating=True)
     request_resources = request.get_resources()
@@ -527,23 +554,38 @@ def resources_country_ratings(request, template="resources_country_ratings.html"
 
     qs_key = request.GET.get(QS_KEY)
     if qs_key:
-        _, host = qs_key.split("__")
+        _, _, host = qs_key.partition("__")
         resources = resources.filter(host=host)
 
-    resources = resources.annotate(has_country_accounts=Exists(country_accounts.filter(resource=OuterRef("pk"))))
-    resources = resources.filter(has_country_accounts=True)
-    resources = resources.prefetch_related(Prefetch("countryaccount_set", queryset=country_accounts))
+    resources = load_resource_rating_leaders(request, resources, country_accounts, first_per_page)
 
-    resources = list(resources)
+    primary_ids = {}
+    coder_country_accounts_ids = set()
+    if request.user.is_authenticated and resources:
+        coder = request.as_coder or request.user.coder
+        resource_ids = [resource.pk for resource in resources]
+        primary_codes = dict(
+            coder.primary_accounts().filter(resource_id__in=resource_ids).values_list("resource_id", "country")
+        )
+        primary_filter = Q(country=coder.country) if coder.country else Q(pk__in=[])
+        for resource_id, country in primary_codes.items():
+            if country:
+                primary_filter |= Q(resource_id=resource_id, country=country)
+        candidates = CountryAccount.objects.filter(primary_filter, resource_id__in=resource_ids)
+        for pk, resource_id, country in candidates.values_list("pk", "resource_id", "country"):
+            coder_country_accounts_ids.add(pk)
+            if resource_id not in primary_ids or country == primary_codes.get(resource_id):
+                primary_ids[resource_id] = pk
+    primary_countries = load_resource_rating_personal_rows(resources, country_accounts, primary_ids.values())
 
     context = {
-        "resource": resources[0],
+        "paging_resource": resources[0] if resources else None,
         "resources": resources,
         "params": params,
         "coder_country_accounts_ids": coder_country_accounts_ids,
         "primary_countries": primary_countries,
-        "first_per_page": 10,
-        "per_page": 50,
+        "first_per_page": first_per_page,
+        "per_page": per_page,
     }
 
     return render(request, template, context)
