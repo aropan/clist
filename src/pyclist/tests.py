@@ -1,18 +1,19 @@
 import json
 import logging
+from datetime import timedelta
 from unittest.mock import patch
 from urllib.parse import quote, urlencode
 
 from django.conf import settings
-from django.contrib.auth.models import User
+from django.contrib.auth.models import AnonymousUser, User
 from django.http import HttpResponse
-from django.test import Client, RequestFactory, SimpleTestCase, TransactionTestCase, override_settings
+from django.test import Client, RequestFactory, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.log import log_response
 
 from events.models import Event, Participant
-from pyclist.middleware import LocalhostCookieMiddleware
+from pyclist.middleware import LocalhostCookieMiddleware, UpdateCoderLastActivity
 from pyclist.sentry import prepare_event, prepare_transaction, sample_http_trace
 from true_coders.models import Coder
 
@@ -49,6 +50,34 @@ class LocalhostCookieMiddlewareTest(SimpleTestCase):
             cookie = response.cookies[cookie_name]
             assert cookie["domain"] == ".clist.by"
             assert cookie["secure"]
+
+
+class CoderLastActivityMiddlewareTest(TestCase):
+    def test_activity_is_throttled_and_cannot_regress(self):
+        user = User.objects.create_user("activity-user")
+        coder = Coder.objects.create(user=user, username=user.username)
+        other = Coder.objects.create(username="impersonated")
+        request = RequestFactory().get("/")
+        request.user = User.objects.select_related("coder").get(pk=user.pk)
+        request.as_coder = other
+        middleware = UpdateCoderLastActivity(lambda request: HttpResponse())
+        started = timezone.now()
+        for offset in (0, -1, 59, 60):
+            now = started + timedelta(seconds=offset)
+            with patch("pyclist.middleware.timezone.now", return_value=now), self.assertNumQueries(1):
+                middleware(request)
+            coder.refresh_from_db()
+            assert coder.last_activity == coder.modified == (started if offset < 60 else now)
+        other.refresh_from_db()
+        assert other.last_activity is None
+
+    def test_anonymous_and_missing_profiles_do_not_interrupt_response(self):
+        request = RequestFactory().get("/")
+        middleware = UpdateCoderLastActivity(lambda request: HttpResponse())
+        for user, expected_queries in ((AnonymousUser(), 0), (User.objects.create_user("no-profile"), 1)):
+            request.user = user
+            with self.assertNumQueries(expected_queries):
+                assert middleware(request).status_code == 200
 
 
 class CredentialErrorEventTest(SimpleTestCase):

@@ -1,5 +1,6 @@
 import json
 import zlib
+from datetime import timedelta
 from functools import partial
 
 import zstandard as zstd
@@ -130,10 +131,11 @@ def UpdateCoderLastActivity(get_response):
     def middleware(request):
         response = get_response(request)
         if request.user.is_authenticated:
-            coder = Coder.objects.filter(pk=request.user.coder.pk).first()
-            if coder:
-                coder.last_activity = timezone.now()
-                coder.save(update_fields=["last_activity"])
+            now = timezone.now()
+            Coder.objects.filter(
+                Q(last_activity__isnull=True) | Q(last_activity__lte=now - timedelta(minutes=1)),
+                user_id=request.user.pk,
+            ).update(last_activity=now, modified=now)
         return response
 
     return middleware
