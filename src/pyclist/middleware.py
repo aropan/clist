@@ -83,7 +83,7 @@ def RequestIsAjaxFunction(get_response):
 
 def SetUpCSRFToken(get_response):
     def middleware(request):
-        if not request.COOKIES.get(settings.CSRF_COOKIE_NAME):
+        if not request.path_info.startswith("/service_auth/") and not request.COOKIES.get(settings.CSRF_COOKIE_NAME):
             csrf.get_token(request)
         response = get_response(request)
         return response

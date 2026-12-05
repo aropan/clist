@@ -9,6 +9,7 @@ from django.contrib.auth.models import AnonymousUser, User
 from django.core.cache import cache
 from django.db import connection, transaction
 from django.db.models.signals import pre_delete
+from django.middleware.csrf import CsrfViewMiddleware
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -19,7 +20,7 @@ from django_ratelimit.core import get_usage
 from clist.models import Contest, Resource
 from clist.templatetags.extras import profile_url
 from notification.models import Notification, Task
-from pyclist.middleware import CustomRequest
+from pyclist.middleware import CustomRequest, SetUpCSRFToken
 from ranking.enums import AccountType
 from ranking.management.modules import algoleague, atcoder, codechef, cpython, hackerrank, lightoj
 from ranking.management.modules.common import BaseModule
@@ -35,6 +36,7 @@ from true_coders.views import (
     get_profile_context,
     get_ratings_data,
     search,
+    service_auth,
 )
 from true_coders.views import accounts as accounts_view
 
@@ -47,6 +49,23 @@ PROFILE_LINKS_MIDDLEWARE = [
         "silk.middleware.SilkyMiddleware",
     }
 ]
+
+
+class DevServiceAuthTest(SimpleTestCase):
+    def test_requires_the_debug_permission(self):
+        request = RequestFactory().get("/service_auth/dev/")
+        request.user = AnonymousUser()
+        assert service_auth(request, "dev").status_code == 401
+
+        request.user = User(username="developer", email="developer@example.org")
+        with mock.patch.object(request.user, "has_perm", side_effect={"auth.view_debug"}.__contains__):
+            middleware = SetUpCSRFToken(CsrfViewMiddleware(lambda req: service_auth(req, "dev")))
+            response = middleware(request)
+            assert response.status_code == 200
+            assert not response.cookies
+            assert service_auth(request, "grafana").status_code == 403
+        with mock.patch.object(request.user, "has_perm", side_effect={"true_coders.can_dev_auth"}.__contains__):
+            assert service_auth(request, "dev").status_code == 403
 
 
 class ContestDurationFilterTest(TestCase):
