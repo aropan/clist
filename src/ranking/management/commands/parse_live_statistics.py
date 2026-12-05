@@ -53,6 +53,7 @@ class Command(BaseCommand):
                 break
 
             parse_time = min(parse_times)
-            delay = (parse_time - now).total_seconds()
+            delay = max(0, (parse_time - timezone.now()).total_seconds())
             self.logger.info(f"Delay = {humanize.naturaldelta(delay)}, next parse time = {parse_time}")
-            time.sleep(delay)
+            if delay:
+                time.sleep(delay)
