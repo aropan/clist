@@ -13,13 +13,6 @@
 
 <h2 class="text-center">Virtual Start</h2>
 
-{% if open_url %}
-<script>
-  update_urls_params({'action': undefined})
-  window.open('{{ open_url }}', '_blank').focus()
-</script>
-{% endif %}
-
 <div id="virtual-start">
   <form class="form-inline" method="get" action="">
     {% with nomultiply=True nosmall=True %}

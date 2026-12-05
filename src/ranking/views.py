@@ -2565,8 +2565,7 @@ def virtual_start(request, template="virtual_start.html"):
             request.logger.error("Already started")
             return return_redirect
         VirtualStart.objects.create(coder=coder, entity=contest, start_time=timezone.now())
-        context["open_url"] = contest.url
-        params.pop("contests", None)
+        return redirect(contest.url)
 
     context["virtual_starts"] = virtual_starts
     return template, context

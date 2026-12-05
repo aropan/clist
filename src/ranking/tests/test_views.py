@@ -17,7 +17,7 @@ from guardian.shortcuts import assign_perm
 from clist.models import Contest, Resource
 from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from ranking.enums import AccountType
-from ranking.models import Account, Statistics
+from ranking.models import Account, Statistics, VirtualStart
 from ranking.views import (
     _get_standings_row,
     get_standings_account_type,
@@ -27,6 +27,48 @@ from ranking.views import (
 )
 from submissions.models import Language, Submission, Testing, Verdict
 from true_coders.models import Coder
+
+
+@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
+class VirtualStartTest(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        now = timezone.now()
+        resource = Resource.objects.create(
+            host="virtual-start.example.com",
+            enable=True,
+            url="https://virtual-start.example.com/",
+            color="#336699",
+            icon_file="resources/test.png",
+            icon_updated_at=now,
+        )
+        cls.contest = Contest.objects.create(
+            resource=resource,
+            title="Virtual start",
+            start_time=now - timedelta(hours=2),
+            end_time=now - timedelta(hours=1),
+            duration_in_secs=3600,
+            url="https://virtual-start.example.com/contest?tab=problems&lang=en",
+            key="virtual-start",
+            host=resource.host,
+        )
+        cls.user = get_user_model().objects.create_user(username="virtual-starter")
+        cls.coder = Coder.objects.create(user=cls.user, username=cls.user.username)
+
+    def test_start_redirects_to_contest_url(self):
+        self.client.force_login(self.user)
+        url = reverse("ranking:virtual_start")
+        params = {"resource": self.contest.resource_id, "contest": self.contest.pk}
+
+        response = self.client.get(url, {**params, "action": "start"})
+
+        self.assertRedirects(response, self.contest.url, fetch_redirect_response=False)
+        assert VirtualStart.objects.filter(coder=self.coder, contest=self.contest).count() == 1
+
+        response = self.client.get(url, {**params, "action": "start"})
+
+        self.assertRedirects(response, f"{url}?{urlencode(params)}", fetch_redirect_response=False)
+        assert VirtualStart.objects.filter(coder=self.coder, contest=self.contest).count() == 1
 
 
 class VersusTest(SimpleTestCase):
