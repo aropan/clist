@@ -115,11 +115,27 @@ def binary_search(arr, val):
 
 
 @njit
-def enough_rating_for_rank_mean(ratings, rating, rank_mean):
-    e_rank = 1
-    for r in ratings:
-        e_rank += E(r - rating)
-    return e_rank < rank_mean
+def rating_weight(rating, offset):
+    exponent = (float(rating) - offset) / 400
+    # Keep weights and their ratios within the normal float64 range.
+    return 10.0**exponent if -150 <= exponent <= 150 else 0.0
+
+
+@njit
+def rank_probability_sum(ratings, weights, rating, weight, e_rank):
+    if weights.size and weight:
+        for w in weights:
+            e_rank += w / (w + weight)
+    else:
+        for r in ratings:
+            e_rank += E(r - rating)
+    return e_rank
+
+
+@njit
+def enough_rating_for_rank_mean(ratings, weights, rating, offset, rank_mean):
+    weight = rating_weight(rating, offset) if weights.size else 0.0
+    return rank_probability_sum(ratings, weights, rating, weight, 1.0) < rank_mean
 
 
 @njit
@@ -127,12 +143,19 @@ def calculate_expected_ratings(ranks, ratings, rating_limit=10000):
     n = len(ranks)
     expected_ratings = np.zeros((n, 2), dtype=np.float64)
     ranks_ratings = zip(ranks, ratings)
+    offset = float(rating_limit)
+    weights = np.empty(len(ratings), dtype=np.float64)
+    for index, rating in enumerate(ratings):
+        weight = rating_weight(rating, offset)
+        if not weight:
+            weights = np.empty(0, dtype=np.float64)
+            break
+        weights[index] = weight
 
     rank_means = []
     for index, (rank, rating) in enumerate(ranks_ratings):
-        e_rank = 0
-        for r in ratings:
-            e_rank += E(r - rating)
+        weight = weights[index] if weights.size else 0.0
+        e_rank = rank_probability_sum(ratings, weights, rating, weight, 0.0)
         e_rank += 0.5
         rank_mean = (rank * e_rank) ** 0.5
         rank_means.append((rank_mean, 0, index))
@@ -144,15 +167,17 @@ def calculate_expected_ratings(ranks, ratings, rating_limit=10000):
     for rank_mean, field, index in rank_means:
         right = rank_rating
 
-        while right - window_rating > 0 and enough_rating_for_rank_mean(ratings, right - window_rating, rank_mean):
+        while right - window_rating > 0 and enough_rating_for_rank_mean(
+            ratings, weights, right - window_rating, offset, rank_mean
+        ):
             window_rating *= 2
-        if not enough_rating_for_rank_mean(ratings, right - window_rating / 2, rank_mean):
+        if not enough_rating_for_rank_mean(ratings, weights, right - window_rating / 2, offset, rank_mean):
             window_rating /= 2
 
         left = max(right - window_rating, 0)
         while right - left > 1e-3:
             middle = (left + right) / 2
-            if enough_rating_for_rank_mean(ratings, middle, rank_mean):
+            if enough_rating_for_rank_mean(ratings, weights, middle, offset, rank_mean):
                 right = middle
             else:
                 left = middle

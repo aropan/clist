@@ -3,6 +3,7 @@ from datetime import timedelta
 from io import StringIO
 from unittest import mock
 
+import numpy as np
 import pytest
 from django.core.management import call_command
 from django.test import TestCase
@@ -18,6 +19,7 @@ from ranking.management.commands.calculate_rating_prediction import (
     ELO_MMR_STATE_FIELD,
     apply_elo_mmr_absent_rating_cap,
     calculate_elo_mmr_replay,
+    calculate_expected_ratings,
     get_elo_mmr_rated_contests,
     get_elo_mmr_settings,
     get_elo_mmr_standings,
@@ -874,24 +876,44 @@ class EloMmrRatingPredictionTest(TestCase):
         assert statistic.rating_prediction is None
         assert contest.rating_prediction_hash is None
 
+    def test_legacy_rating_kernel_reference(self):
+        cases = (
+            (
+                [1, 1, 3],
+                [1500, 1500, 1000],
+                [[1847.171187, 1699.083188], [1847.171187, 1699.082592], [1196.834185, 944.878199]],
+            ),
+            (
+                [1, 2, 3],
+                [300000.0, -300000.0, 1500.0],
+                [[10000.0, 10000.0], [1535.218358, 1500.000205], [1535.218358, 0.000715]],
+            ),
+        )
+        for ranks, ratings, expected in cases:
+            actual = calculate_expected_ratings(np.array(ranks), np.array(ratings))
+            np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=0)
+
     def test_legacy_rating_prediction_still_uses_existing_algorithm(self):
         resource = Resource.objects.create(
             host="legacy-rating.example.com",
             url="https://legacy-rating.example.com/",
             enable=True,
-            rating_prediction={"initial_rating": 1500},
+            rating_prediction={"initial_rating": 1500.6515, "rating_field": "custom_rating", "rating_round": 2},
         )
         contest = self.create_contest(resource)
-        account, statistic = self.create_statistic(contest, "user-a", 1)
-        self.create_statistic(contest, "user-b", 2)
+        participants = [self.create_statistic(contest, f"user-{rank}", rank) for rank in (1, 2)]
 
         call_command("calculate_rating_prediction", contest=contest.pk, stdout=StringIO())
 
-        account.refresh_from_db()
-        statistic.refresh_from_db()
-        assert account.rating_prediction
-        assert statistic.rating_prediction
-        assert account.rating is None
+        fields = ("rating_perf", "rating_change", "new_rating", "custom_rating")
+        for (account, statistic), expected in zip(
+            participants, [(1692, 180, 1681, 1680.17), (1310, 48, 1549, 1548.36)]
+        ):
+            account.refresh_from_db()
+            statistic.refresh_from_db()
+            assert tuple(account.rating_prediction[field] for field in fields) == expected
+            assert tuple(statistic.rating_prediction[field] for field in fields) == expected
+            assert account.rating is None
 
     def test_legacy_resource_requires_contest_selector(self):
         resource = Resource.objects.create(
