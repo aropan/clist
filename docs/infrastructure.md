@@ -175,8 +175,9 @@ The [host updater](../src/scripts/update_rustrak.py) requires Python 3.11+ and
 Docker Engine 28+. It backs up PostgreSQL and `/data` online and tests the new
 image against the restored backup in an isolated Compose stack before switching
 production. Allow extra disk space for the test database.
-Schedule the updater weekly on the host, for example via cron. The
-`update-rustrak` mise task is available for manual runs. Normal updates wait
+Schedule the updater twice a week in the host user's crontab, for example on
+Tuesday and Friday mornings, and append output to `logs/rustrak-update.log`.
+The `update-rustrak` mise task is available for manual runs. Normal updates wait
 three days after release; `--dry-run` downloads and validates the latest stable
 release without switching production or recording a new managed version.
 Override the waiting period with `--release-delay-days` and the two parallel
