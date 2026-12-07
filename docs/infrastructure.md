@@ -113,6 +113,26 @@ admin. If the permission is missing, create `can_rustrak_auth` on the
 `true_coders.Coder` content type in the Django shell. Users sign in to CLIST,
 then to Rustrak.
 
+### GitHub integration
+
+Ensure `PUBLIC_URL` in `.env.rustrak` matches the external Rustrak URL before
+connecting GitHub. The [Rustrak Nginx vhost](../config/nginx/conf.d/rustrak.conf)
+allows signed POST requests to `/api/github/webhook` without a CLIST session;
+Rustrak verifies the webhook signature. The UI and other API routes still
+require CLIST authentication.
+
+Follow the [Rustrak GitHub integration guide](https://rustrak.dev/configuration/github/)
+to create a private GitHub App and grant it access only to the required repository.
+Link the repository in the Rustrak project settings and add the Django path mappings
+`/usr/src/clist/` → `src/`, then an empty stack root → `src/` for relative frame
+filenames. Rustrak applies the first matching mapping. Keep automatic GitHub issue
+creation disabled, and review any issue or synced comment before publishing it to
+a public repository.
+
+Verify a successful webhook delivery in the GitHub App and a source link in Rustrak.
+Use `Fixes <issue-id>` in commit messages to resolve Rustrak issues when the commit
+reaches the default branch.
+
 ### Cron monitoring
 
 In Rustrak, create an API token under **Settings → API Tokens** with access to
