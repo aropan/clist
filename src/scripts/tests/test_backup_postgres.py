@@ -1,5 +1,9 @@
 import io
 import json
+import os
+import shutil
+import stat
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -73,6 +77,32 @@ def test_cli_defaults_and_validation() -> None:
     with pytest.raises(SystemExit) as compression_error:
         parser.parse_args(["--compression", "10"])
     assert compression_error.value.code == 2
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_backup_wrapper_creates_project_local_directory(tmp_path, monkeypatch, override):
+    project = tmp_path / "project"
+    script = project / "src" / "scripts" / "backup-postgres.bash"
+    script.parent.mkdir(parents=True)
+    shutil.copy(Path(__file__).resolve().parents[1] / script.name, script)
+
+    docker = tmp_path / "docker"
+    docker.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$CLIST_BACKUP_DIR" "$@"\n', encoding="utf-8")
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    expected = project / "backups" / "postgres"
+    if override:
+        expected = tmp_path / "custom-backup"
+        monkeypatch.setenv("CLIST_BACKUP_DIR", str(expected))
+    else:
+        monkeypatch.delenv("CLIST_BACKUP_DIR", raising=False)
+
+    result = subprocess.run([str(script), "--dry-run"], cwd=tmp_path, check=True, capture_output=True, text=True)
+    output = result.stdout.splitlines()
+    assert output[0] == str(expected)
+    assert output[1:4] == ["compose", "--project-directory", str(project)]
+    assert output[-2:] == ["backup", "--dry-run"]
+    assert stat.S_IMODE(expected.stat().st_mode) == 0o700
 
 
 def test_config_requires_connection_environment(monkeypatch: pytest.MonkeyPatch) -> None:

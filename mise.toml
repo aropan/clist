@@ -21,6 +21,7 @@ changes=$(git status --porcelain)
 if [ -n "$changes" ]; then revision="$revision-dirty"; fi
 docker compose build --build-arg "CLIST_REVISION=$revision" prod
 """
+update-rustrak = "./src/scripts/update_rustrak.py"
 format-frontend = "biome format --write ."
 check-frontend = "biome format ."
 format-python = "ruff format ."

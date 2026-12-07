@@ -1,0 +1,57 @@
+# Temporary, isolated stack for validating a Rustrak update against a backup.
+services:
+  db:
+    image: ${RUSTRAK_TEST_DB_IMAGE:?}
+    pull_policy: never
+    command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off"]
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: rustrak-test-admin
+    volumes:
+      - db-data:/var/lib/postgresql
+      - rustrak-data:/data
+      - type: bind
+        source: ${RUSTRAK_TEST_DUMP:?}
+        target: /backup/rustrak.dump
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    cpus: ${RUSTRAK_TEST_JOBS:?}
+    mem_limit: 1g
+  rustrak:
+    image: ${RUSTRAK_TEST_IMAGE:?}
+    pull_policy: never
+    env_file:
+      - ./.env.rustrak
+    environment:
+      DATABASE_URL: postgresql://rustrak:rustrak-test@db:5432/rustrak
+      PUBLIC_URL: http://rustrak:8080
+      DASHBOARD_URL: http://rustrak:8080
+      SSL_PROXY: "false"
+      CREATE_SUPERUSER: ""
+      RUSTRAK_BOOTSTRAP_TOKEN: ""
+      RUSTRAK_TELEMETRY: "off"
+      RUSTRAK_METRICS: "off"
+      RUSTRAK_ALERTS_ALLOW_PRIVATE_NETWORKS: "off"
+      RUSTRAK_PLUGIN_REGISTRY: "off"
+    volumes:
+      - rustrak-data:/data
+    cpus: 1.0
+    mem_limit: 512m
+
+networks:
+  default:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+volumes:
+  db-data:
+  rustrak-data:

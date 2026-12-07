@@ -107,7 +107,8 @@ services:
         condition: service_healthy
     restart: unless-stopped
   rustrak:
-    image: rustrak/rustrak-server:v0.33.0-postgres
+    image: localhost/clist/rustrak:managed
+    pull_policy: never
     networks:
       - clist_network
     volumes:
@@ -157,12 +158,12 @@ services:
     networks:
       - clist_network
     volumes:
-      - ${CLIST_BACKUP_DIR:-/var/backups/clist}:/backups
+      - ${CLIST_BACKUP_DIR:-./backups/postgres}:/backups
     env_file:
       - ./.env.db
     environment:
       - BACKUP_ROOT=/backups
-      - BACKUP_DISPLAY_ROOT=${CLIST_BACKUP_DIR:-/var/backups/clist}
+      - BACKUP_DISPLAY_ROOT=${CLIST_BACKUP_DIR:-./backups/postgres}
     depends_on:
       db:
         condition: service_healthy

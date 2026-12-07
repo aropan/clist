@@ -45,10 +45,9 @@ container shutdown is persisted, while a sudden host failure can lose changes si
 the most recent snapshot. The separate `redis` service is only a cache and has both
 RDB and AOF disabled.
 
-Create the host directory once and build the tool image:
+Build the tool image:
 
 ```bash
-sudo install -d -m 700 -o "$(id -un)" -g "$(id -gn)" /var/backups/clist
 docker compose build backup
 ```
 
@@ -59,7 +58,8 @@ Run a discovery-only check, then create a backup:
 ./src/scripts/backup-postgres.bash
 ```
 
-Use `CLIST_BACKUP_DIR=/another/host/path` to override the destination. The defaults
+Backups are written to `backups/postgres/` by default. Use
+`CLIST_BACKUP_DIR=/another/host/path` to override the destination. The defaults
 are two parallel workers per database, compression level 6, and retention of verified
 backups for seven days. Override them with `--jobs`, `--compression`, and
 `--retention-days`; setting retention to `0` disables deletion. A low-space warning
@@ -94,13 +94,17 @@ sudo chown 65532:65532 volumes/rustrak_data
 ```
 
 Use the [environment template](../.env.rustrak.template) to configure the database
-connection, initial administrator, and session key in `.env.rustrak`. Start the
-service and verify it from the Compose network.
+connection, administrator, and session key in `.env.rustrak`. Initialize the
+managed image (adopting a running versioned container if present), then start Rustrak:
 
 ```bash
+./src/scripts/update_rustrak.py --initialize
 docker compose up -d rustrak
 docker compose exec -T prod curl -fsS -o /dev/null http://rustrak:8080/health/ready
 ```
+
+With existing data and no managed state, start the previous Rustrak version before
+initializing; a new image can only be initialized directly on an empty installation.
 
 Set up DNS and issue a TLS certificate for `rustrak.clist.by` through the
 [HTTP-01 challenge location](../config/nginx/conf.d/certbot.conf). Validate and
@@ -164,6 +168,28 @@ Performance shows timings for sampled Django HTTP requests. To collect a 1%
 sample, set `SENTRY_TRACES_SAMPLE_RATE=0.01` in `.env.monitoring` and
 [apply the production settings](#reload-production-settings). The default `0.0`
 disables tracing.
+
+### Rustrak updates
+
+The [host updater](../src/scripts/update_rustrak.py) requires Python 3.11+ and
+Docker Engine 28+. It backs up PostgreSQL and `/data` online and tests the new
+image against the restored backup in an isolated Compose stack before switching
+production. Allow extra disk space for the test database.
+Schedule the updater weekly on the host, for example via cron. The
+`update-rustrak` mise task is available for manual runs. Normal updates wait
+three days after release; `--dry-run` downloads and validates the latest stable
+release without switching production or recording a new managed version.
+Override the waiting period with `--release-delay-days` and the two parallel
+restore workers with `--jobs`.
+
+Backups and `state.json` live in `backups/rustrak/` (override with
+`CLIST_RUSTRAK_BACKUP_DIR`). Successful updates and dry runs retain the last three
+completed backups (override with `--keep-backups`). Keep an off-host copy;
+`--initialize` restores a lost local image. Avoid concurrent Compose maintenance.
+Failed updates require manual
+recovery and `./src/scripts/update_rustrak.py --acknowledge`.
+Do not downgrade after migrations without restoring the matching backup; the
+online dump is a recovery point from before the cutover.
 
 ## Scheduled jobs and integrations
 
@@ -256,20 +282,19 @@ docker compose up --detach --no-deps --force-recreate prod
 Runtime services use a mix of version channels and pinned releases in
 [`docker-compose.yml`](../docker-compose.yml): Redis, Netdata and pgAdmin follow a
 major release; Grafana and Loki follow a minor release; Certbot is pinned to a
-version and digest, and Rustrak and Alloy to exact version tags.
+version and digest, Alloy to an exact version tag, and Rustrak uses a managed local tag.
 A routine `up` reuses locally available images and the build cache.
 Refresh runtime and base images explicitly, then recreate affected containers:
 
 ```bash
-docker compose pull --policy always --ignore-buildable
+docker compose pull --ignore-buildable
 docker compose build --pull
 docker compose up --detach
 ```
 
-Compose downloads an image automatically when it is missing locally. Tags,
-including Alloy's exact version tag, can be republished; the `pull` command
-above may then fetch a different image without a Compose change. Certbot's
-digest keeps its image content fixed until the digest is updated in Compose.
+Do not use `--policy always` for a global pull; it overrides Rustrak's local-only
+policy. Tags can be republished, so a pull may fetch different content without a
+Compose change. Certbot's digest fixes its image content until updated in Compose.
 The Python application base remains pinned to its tested patch and digest.
 
 Grafana stores its SQLite database, users, plugins, and unified-storage data in
