@@ -44,7 +44,7 @@ def write_archive(path: Path, content: str) -> None:
 
 def run_script(repo: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(repo / "src" / "scripts" / "test-django.bash")],
+        [str(repo / "src" / "scripts" / "test-django.bash")],
         capture_output=True,
         check=False,
         text=True,
