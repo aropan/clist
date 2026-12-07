@@ -237,7 +237,7 @@ services:
       - loki_data:/loki
     restart: unless-stopped
   alloy:
-    image: grafana/alloy:v1.20.0
+    image: grafana/alloy:v1.21.3
     networks:
       clist_network:
         ipv4_address: 10.42.0.106
