@@ -8,8 +8,8 @@
     {% with header=header|lower %}
     {% with value=row_data|get_item:field %}
     <td>
-      {% if header == 'resource' and row_data|get_type == 'Resource' %}
-        <img src="{{ row_data.icon|media_size:'64x64' }}" width="16" height="16"/>
+      {% if header == 'resource' and row_data|get_type == 'Resource' and row_data.icon_file %}
+        <img src="{{ row_data.icon_file.name|media_size:'64x64' }}" width="16" height="16"/>
       {% endif %}
       {% if header == 'country' %}
         {% with name=value|get_country_name %}
