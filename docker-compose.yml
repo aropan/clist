@@ -189,7 +189,7 @@ services:
       - 443:443
     restart: unless-stopped
   certbot:
-    image: certbot/certbot:v5.8.0@sha256:f70ad0adbb7e117f0fe42a63c553f28ea451edabc0148757b6efcd9735acaa20
+    image: certbot/certbot:v5.10.0@sha256:c5698da859429ccee0fcc299a8000368198222d1f9e789ab6e388b491e8ce06d
     networks:
       - clist_network
     volumes:
@@ -237,7 +237,7 @@ services:
       - loki_data:/loki
     restart: unless-stopped
   alloy:
-    image: grafana/alloy:v1.20.0
+    image: grafana/alloy:v1.22.0
     networks:
       clist_network:
         ipv4_address: 10.42.0.106
@@ -254,7 +254,7 @@ services:
       - loki
     restart: unless-stopped
   grafana:
-    image: grafana/grafana:13.2
+    image: grafana/grafana:13.3
     networks:
       - clist_network
     volumes:

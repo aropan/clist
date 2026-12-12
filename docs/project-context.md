@@ -10,7 +10,7 @@ coder profiles, ratings, and notifications.
 
 ## Two codebases, side by side
 
-- **`src/`** — the **modern app**: **Django 6.1 / Python 3.14**, served via Docker
+- **`src/`** — the **modern app**: **Django 6.1 / Python 3.15**, served via Docker
   Compose, with Redis + RQ workers and PostgreSQL 18. This is where almost all new
   work happens.
 - **`legacy/`** — the **original PHP application** (Smarty templates, custom DB layer)

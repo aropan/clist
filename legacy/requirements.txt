@@ -1,5 +1,5 @@
-google-api-python-client==2.198.0
-google-auth-oauthlib==1.4.0
+google-api-python-client==2.203.0
+google-auth-oauthlib==1.5.0
 bbpb==1.4.2
-protobuf==7.35.1
+protobuf==7.36.2
 fire==0.7.1

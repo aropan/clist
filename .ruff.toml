@@ -6,10 +6,10 @@
 line-length = 120
 
 # Keep CLI, editor, and CI formatting results identical
-required-version = "==0.16.2"
+required-version = "==0.17.6"
 
 # Match the production Python version
-target-version = "py314"
+target-version = "py315"
 
 # Directories to exclude from linting and formatting
 extend-exclude = [

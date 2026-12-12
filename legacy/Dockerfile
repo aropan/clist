@@ -1,4 +1,4 @@
-FROM php:8.5.12-fpm-trixie@sha256:f665ad19c093eee54db3a03c89102d6828b1bbf4f327689e5947a8686c6585a1
+FROM php:8.6.0-fpm-trixie@sha256:df9ead21fc3a43c80587a5461db3b859b0f6e3effe5da33a22fc762d5d8a4364
 
 # Use the default production configuration
 RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
@@ -6,6 +6,7 @@ RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
 RUN apt update -y
 RUN docker-php-ext-install iconv
 RUN apt install -y libicu-dev && docker-php-ext-install intl
+RUN apt install -y libonig-dev && docker-php-ext-install mbstring
 RUN apt install -y libpq-dev postgresql-client && docker-php-ext-configure pgsql -with-pgsql=/usr/local/pgsql && docker-php-ext-install pgsql
 
 # Freeze time() for offline schedule parser fixture replay (tests/run.php)

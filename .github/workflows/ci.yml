@@ -27,9 +27,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install project tools
-        uses: jdx/mise-action@9149ea85001c7435d5a66bb127d6a1b6227cb0a5 # v5.0.0
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
-          version: 2026.7.13
+          version: 2026.12.4
           install: true
           cache: true
 
@@ -46,12 +46,7 @@ jobs:
         run: mise run check-php
 
       - name: Run standalone script tests
-        run: >-
-          uv run --no-project --python 3.14
-          --with pytest==9.1.1
-          --with rich==15.0.0
-          --with google-auth-oauthlib==1.4.0
-          pytest -q src/scripts/tests
+        run: mise run test-scripts
 
   django-tests:
     name: Django tests
@@ -81,9 +76,9 @@ jobs:
         run: git lfs pull --include="src/ranking/tests/fixtures/parsers/**"
 
       - name: Install project tools
-        uses: jdx/mise-action@9149ea85001c7435d5a66bb127d6a1b6227cb0a5 # v5.0.0
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
-          version: 2026.7.13
+          version: 2026.12.4
           install: true
           cache: true
 

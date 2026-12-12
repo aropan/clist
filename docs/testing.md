@@ -47,12 +47,9 @@ docker compose exec dev ./manage.py test --keepdb --deny-network                
 
 ## Standalone Python tests
 
-The tests under `src/scripts/tests/` run directly with pytest, without Django
-or the application database. This is the command used by the CI workflow:
-
-```bash
-uv run --no-project --python 3.14 --with pytest==9.1.1 --with rich==15.0.0 --with google-auth-oauthlib==1.4.0 pytest -q src/scripts/tests
-```
+Run the tests under `src/scripts/tests/` with `mise run test-scripts`, the same
+task used by [CI](../.github/workflows/ci.yml). It uses the `script-tests` group
+from `pyproject.toml` in an isolated environment without Django or a database.
 
 ## CI application tests
 
@@ -247,7 +244,7 @@ docker compose exec dev ./manage.py dump_parser_fixture --suggest -r nerc.itmo.r
 also prints temporary paths, standings keys, and cache-file counts.
 
 The GitHub CI workflow has two jobs. `Checks` runs the full Ruff lint check, the
-Python/frontend/PHP formatting checks, and all standalone script tests on Python 3.14.
+Python/frontend/PHP formatting checks, and all standalone script tests on Python 3.15.
 Once `Checks` passes, `Django tests` runs `mise run test-django` (see
 [CI application tests](#ci-application-tests)), which replays every parser fixture
 together with the rest of the Django suite. A separate CodeQL workflow analyzes Python
@@ -297,8 +294,8 @@ Replay is strictly offline: URL stream wrappers are disabled, schedule modules a
 rejected if they call raw network functions instead of `curlexec()`, and a cache miss
 is a fatal `curlexec replay miss` error. The runner also fails when there are no
 fixtures, so an empty suite cannot produce a false green result.
-Each fixture runs in its own subprocess wrapped in `faketime <recorded_at>` so
-modules that infer the year from the current date stay deterministic. Missing
+Each fixture runs in its own subprocess with the clock frozen at `recorded_at`
+so time-dependent requests replay deterministically. Missing
 `faketime` is a fatal configuration error rather than a fallback to the live clock;
 rebuild the legacy image in that case. Re-record a fixture when its module or the
 site intentionally changes:

@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -388,7 +388,7 @@ def remove_in_progress(path: Path, root: Path) -> bool:
 
 
 @contextlib.contextmanager
-def backup_lock(root: Path) -> Iterator[None]:
+def backup_lock(root: Path) -> Generator[None]:
     lock_path = root / ".backup.lock"
     with lock_path.open("a+") as lock_file:
         lock_path.chmod(0o600)
@@ -1088,7 +1088,7 @@ class BackupApplication:
 
 
 @contextlib.contextmanager
-def translated_signals() -> Iterator[None]:
+def translated_signals() -> Generator[None]:
     previous_handlers: dict[signal.Signals, Any] = {}
 
     def interrupt(signum: int, _frame: Any) -> None:

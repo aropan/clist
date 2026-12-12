@@ -5,12 +5,12 @@ lockfile = true
 python.uv_venv_auto = "create|source"
 
 [tools]
-uv = "0.12.3"
-"aqua:astral-sh/ruff" = "0.16.2"
-"aqua:biomejs/biome" = "2.5.7"
+uv = "0.13.13"
+"aqua:astral-sh/ruff" = "0.17.6"
+"aqua:biomejs/biome" = "2.6.10"
 
 [tools."github:PHP-CS-Fixer/PHP-CS-Fixer"]
-version = "3.95.18"
+version = "3.95.33"
 asset_pattern = "php-cs-fixer.phar"
 bin = "php-cs-fixer"
 
@@ -29,4 +29,5 @@ check-python = "ruff format --check ."
 lint-python = "ruff check ."
 format-php = "php-cs-fixer fix --config=.php-cs-fixer.dist.php"
 check-php = "php-cs-fixer check --config=.php-cs-fixer.dist.php"
+test-scripts = "uv run --locked --isolated --only-group script-tests pytest -q src/scripts/tests"
 test-django = "./src/scripts/test-django.bash"

@@ -7,7 +7,7 @@
 
 ## Prerequisites
 
-- [Python 3.14](https://www.python.org/downloads/)
+- [Python 3.15](https://www.python.org/downloads/)
 - [Docker (with Docker Compose v2)](https://www.docker.com/products/docker-desktop)
 - [Git LFS](https://git-lfs.com/) for offline parser test fixtures
 - Optional: [mise](https://mise.jdx.dev/installing-mise.html) for pinned host tools

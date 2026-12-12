@@ -1,4 +1,4 @@
-FROM python:3.14.7-trixie@sha256:0876e54cf728d89fd9d0fdaf5837b9ee879ea5fbbd6fd0cddbe5eb0cce3f5f9e AS base
+FROM python:3.15.2-trixie@sha256:9cc0e46d7d90c646f7bf5083c955ca4d7f844ce747aee9fa1784f9d99b8881b4 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
@@ -22,7 +22,7 @@ RUN tessdata_dir="$(find /usr/share/tesseract-ocr -type d -name tessdata -print 
 
 # Django bash completion
 RUN apt install -y bash-completion
-ARG DJANGO_SOURCE_COMMIT=fe0a859f537d4238cf49fca39073513206f83122
+ARG DJANGO_SOURCE_COMMIT=839abf0081a919cce3b73c11830df1a3482f2443
 ARG DJANGO_COMPLETION_SHA256=7e8e23ce8be3c9f7e82900ddcf7938aa202c4fe42e87374f09ed25f9ba2013cf
 RUN wget --quiet \
         -O /etc/bash_completion.d/django_bash_completion.sh \
@@ -35,11 +35,11 @@ RUN echo "if [ -f /etc/bash_completion ]; then . /etc/bash_completion; fi" >> ~/
 RUN apt install -y lsof htop vim
 
 # Setup Python dependencies
-COPY --from=ghcr.io/astral-sh/uv:0.12.3@sha256:2d890623d310b57771ce840f0da5eed5fc6d657da05ffaa45d82797b53fa3abc /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /uvx /bin/
 ENV UV_PROJECT_ENVIRONMENT=/usr/local
 ENV UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock .
-RUN --mount=type=cache,id=clist-uv-py314-trixie,target=/root/.cache/uv \
+RUN --mount=type=cache,id=clist-uv-py315-trixie,target=/root/.cache/uv \
     uv sync --locked --no-install-project --no-dev --inexact --compile-bytecode
 COPY src/scripts/patch_python_dependencies.py ./
 RUN python patch_python_dependencies.py && rm patch_python_dependencies.py
@@ -60,7 +60,7 @@ FROM base AS dev
 ENV DJANGO_ENV_FILE=.env.dev
 ENV PYTHONDONTWRITEBYTECODE=""
 ENV PYTHONPYCACHEPREFIX=/tmp/clist-pycache
-RUN --mount=type=cache,id=clist-uv-py314-trixie,target=/root/.cache/uv \
+RUN --mount=type=cache,id=clist-uv-py315-trixie,target=/root/.cache/uv \
     uv sync --project / --locked --no-install-project --inexact --compile-bytecode
 RUN apt install -y redis-server
 CMD ["sh", "-c", "bash scripts/wait-for-postgres.bash; redis-server --daemonize yes --save '' --dir /tmp; scripts/watchdog.bash 'python manage.py rqworker system default parse_statistics parse_accounts' '**/*.py'; exec python manage.py runserver 0.0.0.0:10042"]
@@ -103,7 +103,7 @@ RUN if [ -n "$CLIST_REVISION" ]; then printf 'SENTRY_RELEASE=clist@%s\n' "$CLIST
 CMD ["scripts/start-production.bash"]
 
 
-FROM nginx:stable-alpine@sha256:0985e772fb9f729e6fa0980da05fca5d9c468e870eed43071545afa9d2e27d94 AS nginx
+FROM nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3 AS nginx
 RUN sed -i '1i load_module modules/ngx_http_js_module.so;' /etc/nginx/nginx.conf
 # logrotate
 RUN apk add --no-cache logrotate
@@ -118,7 +118,7 @@ RUN crontab /etc/cron.d/nginx
 CMD ["sh", "-c", "crond && exec nginx -g 'daemon off;'"]
 
 
-FROM postgres:18-alpine3.24@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873 AS postgres-base
+FROM postgres:18-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71 AS postgres-base
 
 
 FROM postgres-base AS postgres

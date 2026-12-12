@@ -588,7 +588,7 @@ function fixture_module_command($fixture_dir, $mode, $use_faketime, $cache_dir =
             $faketime_path = trim((string) shell_exec('command -v faketime')) ?: '';
         }
         if ($faketime_path !== '') {
-            $command .= ' ' . escapeshellarg($faketime_path) . ' ' . escapeshellarg($meta['recorded_at']);
+            $command .= ' ' . escapeshellarg($faketime_path) . ' -f ' . escapeshellarg($meta['recorded_at']);
         } else {
             fixture_fail('faketime is required for deterministic schedule fixture replay');
         }

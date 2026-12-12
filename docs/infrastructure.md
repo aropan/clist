@@ -17,7 +17,7 @@ How CLIST is containerized and operated. **High-risk area** — change only with
 | `nginx` | Reverse proxy (`nginx:stable-alpine` + crond) |
 | `certbot` | TLS certificate renewal |
 | `netdata` | System metrics |
-| `legacy` | Legacy PHP app (`legacy/Dockerfile`, `php:8.5.12-fpm-trixie`) served alongside Django |
+| `legacy` | Legacy PHP app (`legacy/Dockerfile`, `php:8.6.0-fpm-trixie`) served alongside Django |
 | `loki`, `alloy`, `grafana` | Log collection, aggregation, and dashboards |
 | `rustrak` | Error tracking, cron monitoring, and request tracing |
 
@@ -312,7 +312,7 @@ service defined in Compose before restarting the monitoring stack.
 
 ## Dockerfile ([`Dockerfile`](../Dockerfile))
 
-Multi-stage: `base` (Python 3.14.7, installs locked deps via `uv`) → `dev` / `prod` /
+Multi-stage: `base` (Python 3.15.2, installs locked deps via `uv`) → `dev` / `prod` /
 `nginx` / `postgres` / backup tools. The `dev` stage runs `redis-server`,
 `watchdog.bash rqworker`, then `manage.py runserver 0.0.0.0:10042`.
 Before starting supervisord, the production stage builds static files in an isolated
@@ -357,6 +357,6 @@ Production runs ASGI (Daphne), uWSGI, cron, redis, logrotate, and **four RQ queu
 
 ## Legacy image ([`legacy/Dockerfile`](../legacy/Dockerfile))
 
-`php:8.5.12-fpm-trixie` running `cron && php-fpm` — serves the legacy PHP app alongside
+`php:8.6.0-fpm-trixie` running `cron && php-fpm` — serves the legacy PHP app alongside
 the Django app. The base image is pinned by digest; PHP updates must change both the
 version tag and its digest, then rebuild the image and recreate the container.

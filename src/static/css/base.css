@@ -1038,6 +1038,31 @@ a[data-toggle="tooltip"][disabled],
   display: inline-block;
 }
 
+/* Select2 places the inline search next to the list of selected items. */
+.select2-container--bootstrap .select2-selection--multiple {
+  overflow: hidden;
+}
+
+.select2-container--bootstrap .select2-selection--multiple ul.select2-selection__rendered {
+  display: inline;
+}
+
+.select2-container--bootstrap .select2-selection--multiple textarea.select2-search__field {
+  vertical-align: top;
+}
+
+.select2-container--bootstrap .select2-selection--multiple button.select2-selection__choice__remove,
+.select2-container--bootstrap button.select2-selection__clear {
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.select2-container--bootstrap .select2-results__option--selected:not(.select2-results__option--highlighted) {
+  background-color: #f5f5f5;
+  color: #262626;
+}
+
 /*
  * Table inner scroll
  */

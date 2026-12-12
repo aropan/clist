@@ -944,6 +944,47 @@ $(() => {
   });
 });
 
+// Keep keyboard focus on the selection when Select2 hides the dropdown search.
+document.addEventListener("focusout", (event) => {
+  if (
+    event.relatedTarget ||
+    !(event.target instanceof Element) ||
+    !event.target.matches(".select2-search--hide .select2-search__field")
+  ) {
+    return;
+  }
+  const resultsId = event.target.getAttribute("aria-controls");
+  if (resultsId) {
+    document.querySelector(`.select2-selection[aria-owns="${CSS.escape(resultsId)}"]`)?.focus();
+  }
+});
+
+// Tab leaves the filter without selecting the highlighted result.
+document.addEventListener(
+  "keydown",
+  (event) => {
+    if (event.key !== "Tab" || !(event.target instanceof Element)) {
+      return;
+    }
+    const widget = event.target.closest(".select2-container--open");
+    if (!widget) {
+      return;
+    }
+
+    // The dropdown search can be rendered outside the select's own container.
+    const resultsId = event.target.getAttribute("aria-controls");
+    const selection = resultsId
+      ? document.querySelector(`.select2-selection[aria-owns="${CSS.escape(resultsId)}"]`)
+      : null;
+    const select = (selection?.closest(".select2-container--open") ?? widget).previousElementSibling;
+    if (select?.matches("select.select2-hidden-accessible")) {
+      event.stopPropagation();
+      $(select).select2("close");
+    }
+  },
+  true,
+);
+
 function show_extra(element) {
   var $element = $(element);
   var extra_id = $element.data("id");

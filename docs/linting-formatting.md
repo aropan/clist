@@ -89,7 +89,7 @@ Shared VS Code formatter selection and format-on-save settings live in
 [`.vscode/settings.json`](../.vscode/settings.json). The extension recommendations
 are optional and do not affect other editors.
 
-Because this is a uv project, mise creates `.venv` with Python 3.14 as required by
+Because this is a uv project, mise creates `.venv` with Python 3.15 as required by
 [`uv.lock`](../uv.lock) when it is missing and activates it when entering the project
 when mise shell activation is enabled. Run `mise exec -- uv sync --locked` if you need
 the application dependencies on the host; the Docker workflow does not require a host
