@@ -127,11 +127,13 @@ class UpdateGoogleCalendarsTest(SimpleTestCase):
             call(calendarId=resource.uid, pageToken=None, fields=fields),
             call(calendarId=resource.uid, pageToken="archive-page", fields=fields),
         ]
+        retries = call(num_retries=command.NUM_RETRIES)
+        assert calendar_events.list.return_value.execute.call_args_list == [retries, retries]
         calendar_events.patch.assert_called_once_with(
             calendarId=resource.uid, eventId="old", body={"description": updated}, sendUpdates="none"
         )
         assert request.headers["If-Match"] == '"v1"'
-        request.execute.assert_called_once()
+        assert request.execute.call_args_list == [retries]
         calendar_events.delete.assert_not_called()
 
     def test_sync_keeps_valid_link_and_refreshes_event_with_unsupported_link(self):
