@@ -2,7 +2,7 @@ import contextlib
 import re
 from collections import OrderedDict, defaultdict
 from datetime import timedelta
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from lazy_load import lz
 
@@ -10,12 +10,14 @@ from ranking.management.modules import conf
 from ranking.management.modules.common import REQ, BaseModule, parsed_table
 from ranking.management.modules.excepts import ExceptionParseStandings, FailOnGetResponse, InitModuleException
 
-
-def insecure_requester():
-    return REQ.duplicate(insecure=True)
+req = lz(lambda: REQ.duplicate(insecure=False))
 
 
-req = lz(insecure_requester)
+def _https_url(url):
+    parsed = urlsplit(urljoin(req.current_url, url))
+    if parsed.scheme not in {"http", "https"} or parsed.netloc != "dl.gsu.by":
+        raise ExceptionParseStandings("Unexpected dl.gsu.by URL")
+    return parsed._replace(scheme="https").geturl()
 
 
 class Statistic(BaseModule):
@@ -30,11 +32,12 @@ class Statistic(BaseModule):
             raise ExceptionParseStandings("Unexpected authentication form method")
         post = dict(form["post"])
         post.update(data or {})
-        form_url = urljoin(req.current_url, form.get("url") or req.current_url)
+        form_url = _https_url(form.get("url") or req.current_url)
         return req.get(form_url, post=post, content_type=form.get("enctype"), caching=False)
 
     @staticmethod
     def _get(url):
+        url = _https_url(url)
         page = req.get(url)
         form = req.form(page=page, name="logon", action="login.jsp")
         if form:
@@ -145,7 +148,7 @@ class Statistic(BaseModule):
                 urls_map = {}
                 for d in datas:
                     url = d["url"]
-                    page = req.get(url)
+                    page = self._get(url)
                     path = re.findall(r'<td[^>]*nowrap><a[^>]*href="(?P<href>[^"]*)"', page)
                     if len(path) < 2:
                         ok = False
@@ -160,22 +163,22 @@ class Statistic(BaseModule):
             else:
                 standings_data = datas[0]
 
-            page = req.get(standings_data["url"])
-            self.standings_url = req.last_url
+            self.standings_url = standings_data["url"]
 
         try:
-            page = req.get(self.standings_url)
+            page = self._get(self.standings_url)
+            if standings_data:
+                self.standings_url = req.last_url
         except FailOnGetResponse as e:
             if e.code == 404:
                 raise ExceptionParseStandings("Not found response from standings url") from e
             raise e
 
         def get_table(page):
-            html_table = re.search(
-                r'<table[^>]*bgcolor="silver"[^>]*>.*?</table>', page, re.MULTILINE | re.DOTALL
-            ).group(0)
-            table = parsed_table.ParsedTable(html_table, as_list=True, ignore_wrong_header_number=False)
-            return table
+            match = re.search(r'<table[^>]*bgcolor="silver"[^>]*>.*?</table>', page, re.MULTILINE | re.DOTALL)
+            if not match:
+                raise ExceptionParseStandings("Missing standings table on dl.gsu.by")
+            return parsed_table.ParsedTable(match.group(0), as_list=True, ignore_wrong_header_number=False)
 
         table = get_table(page)
 
@@ -307,7 +310,7 @@ class Statistic(BaseModule):
         if scoring and not is_olymp:
             match = re.search(r'<b[^>]*>\s*<a[^>]*href="(?P<url>[^"]*)"[^>]*>ACM</a>\s*</b>', page)
             if match:
-                page = req.get(match.group("url"))
+                page = self._get(match.group("url"))
                 table = get_table(page)
                 for r in table:
                     uid = None
