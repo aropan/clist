@@ -17,6 +17,7 @@ from django.contrib import messages
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth.decorators import login_required
 from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import router, transaction
 from django.db.models import (
@@ -26,17 +27,20 @@ from django.db.models import (
     Count,
     F,
     FloatField,
+    Func,
     IntegerField,
+    JSONField,
     OuterRef,
     Prefetch,
     Q,
     Subquery,
+    TextField,
     Value,
     When,
 )
 from django.db.models.deletion import Collector
 from django.db.models.fields.json import KeyTextTransform
-from django.db.models.functions import Cast
+from django.db.models.functions import Cast, Coalesce
 from django.http import (
     Http404,
     HttpResponse,
@@ -60,6 +64,7 @@ from tastypie.models import ApiKey
 
 from clist.models import Contest, ContestSeries, ProblemTag, Promotion, Resource
 from clist.templatetags.extras import (
+    ROUND_STANDINGS_URL_PATTERN,
     accounts_split,
     allowed_redirect,
     as_number,
@@ -111,7 +116,7 @@ from true_coders.utils import add_query_to_chat, get_or_set_upsolving_filter
 from utils.chart import make_chart
 from utils.db import get_order_by
 from utils.json_field import JSONF, IntegerJSONF, JsonJSONF
-from utils.regex import get_icontains_filter, get_iregex_filter, verify_regex
+from utils.regex import get_icontains_filter, get_iregex_filter
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +163,9 @@ def get_medals_for_profile_context(statistics):
 
 
 def get_profile_context(request, statistics, writers, resources, template):
+    visible_contests = Contest.objects.for_viewer(request.user, published_stages=True)
+    statistics = statistics.filter(contest__in=visible_contests)
+    writers = writers.filter(pk__in=visible_contests)
     skip_aggregates = template in PROFILE_PAGING_TEMPLATES
     with_writers = template != PROFILE_CONTESTS_PAGING_TEMPLATE
     context = {}
@@ -533,12 +541,13 @@ def account_context(request, key, host):
     }
 
     add_account_button = False
-    verified = VerifiedAccount.objects.filter(account=account).first()
+    verified_accounts = account.verified_accounts.filter(coder__in=account.coders.all())
+    verified = verified_accounts.first()
     need_verify = True
     set_variables = None
     if request.user.is_authenticated:
         coder = request.user.coder
-        need_verify = not bool(VerifiedAccount.objects.filter(coder=coder, account=account).exists())
+        need_verify = not verified_accounts.filter(coder=coder).exists()
         if not need_verify:
             set_variables = resource.accounts_fields.get("variables")
         coder_account = coder.account_set.filter(resource=account.resource).first()
@@ -598,22 +607,46 @@ def account(request, key, host, template="profile_account.html", extra_context=N
     return render(request, template, context)
 
 
+def _account_verification_error(account, coder):
+    resource = account.resource
+    if not resource.has_account_verification:
+        return f"Account verification is not supported for {resource.host} resource"
+    if (
+        resource.with_single_account(account)
+        and coder.account_set.filter(resource=resource).exclude(pk=account.pk).exists()
+    ):
+        return f"Allow only one account for {resource.host} resource"
+    return None
+
+
+def _clear_detached_verification(account, coder):
+    # Older detached accounts may still have a proof and its reusable challenge.
+    if account.coders.filter(pk=coder.pk).exists():
+        return
+    revoked, _ = account.verified_accounts.filter(coder=coder).delete()
+    if not revoked:
+        return
+    account.accountverification_set.filter(coder=coder).delete()
+    if account.resource.has_account_verification and not account.need_verification:
+        account.need_verification = True
+        account.save(update_fields=["need_verification"])
+
+
 @login_required
 def account_verification(request, key, host, template="account_verification.html"):
     context = account_context(request, key, host)
     account = context["account"]
-    resource = account.resource
     coder = request.user.coder
-    this_is_me = bool(context.get("this_is_me"))
-    is_single_account = resource.with_single_account(account)
-    if not request.user.has_perm("true_coders.force_account_verification"):
-        if not resource.has_account_verification:
-            return HttpResponseBadRequest(f"Account verification is not supported for {resource.host} resource")
-        if not this_is_me and is_single_account and coder.account_set.filter(resource=resource).exists():
-            return HttpResponseBadRequest(f"Allow only one account for {resource.host} resource")
+    force_verification = request.user.has_perm("true_coders.force_account_verification")
+    if not force_verification:
+        if error := _account_verification_error(account, coder):
+            return HttpResponseBadRequest(error)
         if not context.get("need_verify"):
             return HttpResponseBadRequest("Account already verified")
-    verification, _created = AccountVerification.objects.get_or_create(coder=coder, account=account)
+    with transaction.atomic():
+        account = coder.lock_account_for_binding(account)
+        _clear_detached_verification(account, coder)
+        verification, _ = AccountVerification.objects.get_or_create(coder=coder, account=account)
     context["verification"] = verification
     context["account_url"] = reverse("coder:account", kwargs={"key": key, "host": host})
 
@@ -624,17 +657,19 @@ def account_verification(request, key, host, template="account_verification.html
             delta = timedelta(seconds=usage["time_left"])
             return HttpResponseBadRequest(f"Try again in {humanize.naturaldelta(delta)}", status=429)
         try:
-            info = resource.plugin.Statistic.get_account_fields(account)
-            verified = False
+            info = account.resource.plugin.Statistic.get_account_fields(account)
             verification_text = verification.text()
-            for _field, value in info.items():
-                if isinstance(value, str) and verification_text in value:
-                    verified = True
-                    break
-            if not verified:
+            if not any(isinstance(value, str) and verification_text in value for value in info.values()):
                 return HttpResponseBadRequest("Verification text not found")
             with transaction.atomic():
-                if not this_is_me:
+                account = coder.lock_account_for_binding(account)
+                if not AccountVerification.objects.filter(
+                    pk=verification.pk, code=verification.code, account=account, coder=coder
+                ).exists():
+                    return HttpResponseBadRequest("Verification expired. Request a new code.")
+                if not force_verification and (error := _account_verification_error(account, coder)):
+                    return HttpResponseBadRequest(error)
+                if account.resource.with_single_account(account) or not account.coders.filter(pk=coder.pk).exists():
                     coder.add_account(account)
                 VerifiedAccount.objects.get_or_create(coder=coder, account=account)
             return HttpResponse("ok")
@@ -833,6 +868,7 @@ def get_ratings_data(
         if resource:
             statistics = statistics.filter(contest__resource__host=resource)
 
+    statistics = statistics.filter(contest__in=Contest.objects.for_viewer(request.user, published_stages=True))
     resources = {r.pk: r for r in Resource.objects.select_related("module").filter(has_rating_history=True)}
 
     base_qs = (
@@ -1860,26 +1896,33 @@ def change(request):
                     return account_message("Account not found. Search for it again.")
                 resource = account.resource
 
-            if account.coders.filter(pk=coder.id).first():
-                return account_message("This account is already linked to your profile.")
+            with transaction.atomic():
+                account = coder.lock_account_for_binding(account)
+                resource = account.resource
+                if account.coders.filter(pk=coder.pk).exists():
+                    return account_message("This account is already linked to your profile.")
 
-            need_verification = (
-                account.need_verification or (resource.has_account_verification and account.coders.exists())
-            ) and not VerifiedAccount.objects.filter(coder=coder, account=account).exists()
+                need_verification = account.need_verification or (
+                    resource.has_account_verification
+                    and (account.coders.exists() or account.verified_accounts.exists())
+                )
 
-            if resource.with_single_account():
-                if coder.account_set.filter(resource=resource).exists():
-                    return account_message(f"Only one account on {resource.host} is allowed.")
-                if account.coders.filter(is_virtual=False).exists() and not need_verification:
-                    return account_message("This account is already linked to another profile.")
+                if resource.with_single_account(account):
+                    if coder.account_set.filter(resource=resource).exists():
+                        return account_message(f"Only one account on {resource.host} is allowed.")
+                    if account.coders.filter(is_virtual=False).exists() and not need_verification:
+                        return account_message("This account is already linked to another profile.")
 
-            if need_verification:
-                url = reverse("coder:account_verification", kwargs={"key": account.key, "host": resource.host})
-                return JsonResponse({"url": url, "message": "redirect"}, status=HttpResponseRedirect.status_code)
+                if need_verification:
+                    url = reverse("coder:account_verification", kwargs={"key": account.key, "host": resource.host})
+                    return JsonResponse({"url": url, "message": "redirect"}, status=HttpResponseRedirect.status_code)
 
-            coder.add_account(account)
-            response = {"message": "add", "account": account.dict()}
-            return JsonResponse(response)
+                # Do not reactivate any obsolete proof when linking without verification.
+                account.verified_accounts.filter(coder=coder).delete()
+                account.accountverification_set.filter(coder=coder).delete()
+                coder.add_account(account)
+                response = {"message": "add", "account": account.dict()}
+                return JsonResponse(response)
         except Exception as e:
             logger.error(f"Error while adding account: {e}")
             return account_message("Could not add account. Please try again later.", level="danger")
@@ -1890,12 +1933,15 @@ def change(request):
         try:
             lookup = {"pk": int(pk)} if pk else {"resource__host": request.POST.get("resource"), "key": value}
             with transaction.atomic():
-                account = coder.account_set.get(**lookup)
+                account = coder.lock_account_for_binding(coder.account_set.get(**lookup))
                 if not Account.coders.through.objects.select_for_update().filter(account=account, coder=coder).exists():
                     return HttpResponseBadRequest("Account not found")
                 account.coders.remove(coder)
+                account.verified_accounts.filter(coder=coder).delete()
+                account.accountverification_set.filter(coder=coder).delete()
+                account.need_verification = account.need_verification or account.resource.has_account_verification
                 account.updated = timezone.now()
-                account.save(update_fields=["updated"])
+                account.save(update_fields=["updated", "need_verification"])
         except Account.DoesNotExist, ValueError:
             return HttpResponseBadRequest("Account not found")
     elif name == "update-account":
@@ -2115,32 +2161,42 @@ def change(request):
         statistic_id = request.POST.get("statistic-id")
         if not statistic_id:
             return HttpResponseBadRequest("empty statistic id")
-        statistic = get_object_or_404(Statistics, pk=statistic_id)
-        account = statistic.account
-        if not VerifiedAccount.objects.filter(coder=coder, account=account).exists():
-            return HttpResponseBadRequest("account is not verified")
-        problem_short = request.POST.get("problem-short")
-        if not problem_short:
-            return HttpResponseBadRequest("empty problem short")
-        problems = statistic.addition.get("problems", {})
-        if problem_short not in problems:
-            return HttpResponseBadRequest("problem not found")
-        file_size = request.FILES.get("file").size
-        if file_size > django_settings.PROBLEM_USER_SOLUTION_SIZE_LIMIT:
-            return HttpResponseBadRequest("file is too large")
-        try:
-            file_content = request.FILES.get("file").read().decode("utf-8")
-        except UnicodeDecodeError:
-            return HttpResponseBadRequest("file is not utf-8")
-        if not re.match(r"^[\x00-\x7F]*$", file_content):
-            return HttpResponseBadRequest("file is not text")
-        problems[problem_short]["user_solution"] = file_content
-        statistic.save(update_fields=["addition"])
-        return JsonResponse({"status": "success", "message": "Solution was uploaded"})
-    elif name == "standings-auto-reload":
-        value = is_yes(request.POST.get("value"))
-        coder.settings["standings_with_autoreload"] = value
-        coder.save(update_fields=["settings"])
+        with transaction.atomic():
+            statistic = get_object_or_404(
+                Statistics.objects.select_related("account").select_for_update(of=("self", "account")), pk=statistic_id
+            )
+            account = statistic.account
+            if not VerifiedAccount.objects.filter(coder=coder, account=account, account__coders=coder).exists():
+                return HttpResponseBadRequest("account is not verified")
+            problem_short = request.POST.get("problem-short")
+            if not problem_short:
+                return HttpResponseBadRequest("empty problem short")
+            problems = statistic.addition.get("problems", {})
+            if problem_short not in problems:
+                return HttpResponseBadRequest("problem not found")
+            uploaded_file = request.FILES.get("file")
+            if uploaded_file is None:
+                return HttpResponseBadRequest("empty solution file")
+            if uploaded_file.size > django_settings.PROBLEM_USER_SOLUTION_SIZE_LIMIT:
+                return HttpResponseBadRequest("file is too large")
+            try:
+                file_content = uploaded_file.read().decode("utf-8")
+            except UnicodeDecodeError:
+                return HttpResponseBadRequest("file is not utf-8")
+            if not re.match(r"^[\x00-\x7F]*$", file_content):
+                return HttpResponseBadRequest("file is not text")
+            problems[problem_short]["user_solution"] = file_content
+            statistic.save(update_fields=["addition"])
+            return JsonResponse({"status": "success", "message": "Solution was uploaded"})
+    elif name in {"standings-detail", "standings-solution", "standings-auto-reload"}:
+        field = {
+            "standings-detail": "standings_with_detail",
+            "standings-solution": "standings_with_solution",
+            "standings-auto-reload": "standings_with_autoreload",
+        }[name]
+        if value is None:
+            return HttpResponseBadRequest("Empty preference value")
+        coder.update_or_get_setting(field, is_yes(value))
     elif name == "bookmark":
         action = request.POST.get("action")
         path = request.POST.get("path")
@@ -2165,6 +2221,75 @@ def change(request):
 
 
 def search(request, **kwargs):
+    try:
+        return _search(request, **kwargs)
+    except ValidationError as error:
+        return HttpResponseBadRequest("; ".join(error.messages))
+
+
+def _matching_field_options(values, text, *, is_live):
+    seen = set()
+    term = (text or "").casefold()
+    for value in values:
+        if is_live and isinstance(value, (dict, list)):
+            continue
+        key = json.dumps(value, sort_keys=True, ensure_ascii=False)
+        searchable = value if isinstance(value, str) else key
+        if key in seen or (term and term not in searchable.casefold()):
+            continue
+        seen.add(key)
+        yield value
+
+
+def _live_standings_field_options(rows, lookup, text, page):
+    # Treat a missing key and a JSON null as one suggestion.
+    rows = rows.annotate(option=Coalesce(F(lookup), Cast(Value("null"), JSONField()))).alias(
+        option_type=Func(F("option"), function="jsonb_typeof", output_field=TextField())
+    )
+    # Arbitrary JSON objects and arrays are not selectable during an ongoing contest.
+    rows = rows.filter(option_type__in=("string", "number", "boolean", "null"))
+    if text:
+        option_text = Func(F("option"), template="(%(expressions)s #>> '{}')", output_field=TextField())
+        rows = rows.alias(option_text=Coalesce(option_text, Value("null"), output_field=TextField()))
+        rows = rows.filter(option_text__icontains=text)
+    return rows.order_by("option").values_list("option", flat=True).distinct()[page]
+
+
+def _standings_field_options(contest, field, text, page, *, is_live, view_private_fields):
+    field = {"badge": "badges", "league": "leagues"}.get(field, field)
+    if field in {"languages", "verdicts", "badges", "leagues"}:
+        values = list(_matching_field_options(contest.info.get(field, []), text, is_live=is_live))
+        if field != "leagues":
+            values.insert(0, "any")
+        return values[page]
+    if field == "rating":
+        return ["rated", "unrated"][page]
+
+    private_key = f"_{field}"
+    if private_key in contest.info:
+        if not view_private_fields:
+            raise ValidationError("You have no permission to view this field")
+        options = _matching_field_options(contest.info[private_key], text, is_live=is_live)
+        return list(options)[page]
+    if is_private_field(field) and private_key in contest.info.get("fields", []):
+        rows = contest.statistics_set.order_by().values_list(f"addition__{private_key}", flat=True).distinct()
+        values = (v for row in rows.iterator() if row is not None for v in (row if isinstance(row, list) else [row]))
+        return sorted(_matching_field_options(values, text, is_live=is_live))[page]
+    if field not in contest.info.get("fields", []):
+        raise ValidationError("Invalid field")
+
+    lookup = f"addition__{field}"
+    rows = contest.statistics_set.all()
+    if is_live:
+        if field == "url":
+            rows = rows.filter(addition__url__regex=rf"^{ROUND_STANDINGS_URL_PATTERN}$")
+        return _live_standings_field_options(rows, lookup, text, page)
+    if text:
+        rows = rows.filter(**{f"{lookup}__icontains": text})
+    return rows.order_by(lookup).values_list(lookup, flat=True).distinct(lookup)[page]
+
+
+def _search(request, **kwargs):
     query = request.GET.get("query", None)
     if not query or not isinstance(query, str):
         return HttpResponseBadRequest("invalid query")
@@ -2177,6 +2302,7 @@ def search(request, **kwargs):
     if count < 1 or page < 1:
         return HttpResponseBadRequest("count and page must be positive integers")
     count = min(count, django_settings.DEFAULT_COUNT_LIMIT_)
+    text = request.GET.get("text", "")
 
     if query == "themes":
         ret = {}
@@ -2198,11 +2324,11 @@ def search(request, **kwargs):
         if is_yes(request.GET.get("has_statistics_logs")):
             qs = get_objects_for_user(request.user, "view_statistics_logs", qs)
         order = list(qs.query.order_by)
-        if query := request.GET.get("text"):
-            qs = qs.filter(get_iregex_filter(query, "host__icontains", "short_host", suffix=""))
+        if text:
+            qs = qs.filter(Q(host__icontains=text) | Q(short_host__icontains=text))
             qs = qs.annotate(
                 is_short=Case(
-                    When(short_host=query, then=Value(True)),
+                    When(short_host=text, then=Value(True)),
                     default=Value(False),
                     output_field=BooleanField(),
                 )
@@ -2212,11 +2338,9 @@ def search(request, **kwargs):
         qs = qs[(page - 1) * count : page * count]
         ret = [{"id": r.id, "host": r.host, "text": r.host, "icon": r.icon_file.name} for r in qs]
     elif query == "contests":
-        qs = Contest.objects.select_related("resource")
-        if title_regex := request.GET.get("regex"):
-            qs = qs.filter(get_iregex_filter(title_regex, "title"))
-        if title_text := request.GET.get("text"):
-            qs = qs.filter(get_icontains_filter(title_text, "title"))
+        qs = Contest.objects.for_viewer(request.user).select_related("resource")
+        if text:
+            qs = qs.filter(title__icontains=text)
         if is_yes(request.GET.get("has_problems")):
             qs = qs.filter(info__problems__isnull=False, stage__isnull=True).exclude(info__problems__exact=[])
         if is_yes(request.GET.get("has_submissions")):
@@ -2262,15 +2386,15 @@ def search(request, **kwargs):
     elif query == "series":
         qs = ContestSeries.objects.all()
         qs = qs.annotate(n_contests=SubqueryCount("contest"))
-        if text := request.GET.get("text"):
+        if text:
             qs = qs.filter(get_icontains_filter(text, "name", "short"))
         qs = qs.order_by("-n_contests", "-pk")
         qs = qs[(page - 1) * count : page * count]
         ret = [{"id": r.id, "slug": r.slug, "text": r.text, "short": r.short, "name": r.name} for r in qs]
     elif query == "tags":
         qs = ProblemTag.objects.all()
-        if "regex" in request.GET:
-            qs = qs.filter(get_iregex_filter(request.GET["regex"], "name"))
+        if text:
+            qs = qs.filter(name__icontains=text)
         resources = request.get_filtered_list("resources[]")
         if resources:
             qs = qs.annotate(has_resource=Exists("problems", filter=Q(problem__resource_id__in=resources)))
@@ -2297,8 +2421,8 @@ def search(request, **kwargs):
                 )
             )
         )
-        if "regex" in request.GET:
-            qs = qs.filter(get_iregex_filter(request.GET["regex"], "host"))
+        if text:
+            qs = qs.filter(host__icontains=text)
         qs = qs.order_by("disabled", "pk")
 
         qs = qs[(page - 1) * count : page * count]
@@ -2347,72 +2471,49 @@ def search(request, **kwargs):
         qs = qs[(page - 1) * count : page * count]
         ret = [{"id": c, "text": n} for c, n in qs]
     elif query == "notpast":
-        qs = Contest.objects.filter(end_time__gte=timezone.now())
-        regex = request.GET.get("regex")
-        if regex:
-            qs = qs.filter(title__iregex=verify_regex(regex))
+        qs = Contest.objects.for_viewer(request.user).filter(end_time__gte=timezone.now())
+        if text:
+            qs = qs.filter(title__icontains=text)
         qs = qs.order_by("-end_time", "-id")
         qs = qs[(page - 1) * count : page * count]
         ret = [{"id": c.id, "text": c.title} for c in qs]
     elif query == "party":
-        name = request.GET.get("name")
-        qs = Party.objects.filter(name__iregex=verify_regex(name))
+        qs = Party.objects.for_user(request.user)
+        if text:
+            qs = qs.filter(name__icontains=text)
         qs = qs[(page - 1) * count : page * count]
         ret = [{"id": c.id, "text": c.name} for c in qs]
     elif query == "field-to-select":
-        contest = get_object_or_404(Contest, pk=request.GET.get("cid"))
-        text = request.GET.get("text")
+        contest = get_object_or_404(
+            Contest.objects.for_viewer(request.user, published_stages=True), pk=request.GET.get("cid")
+        )
         field = request.GET.get("field")
-        assert "__" not in field
+        if not field or "__" in field:
+            return HttpResponseBadRequest("Invalid field")
+        is_live = not contest.is_over()
+        if is_live and field in (django_settings.PROBLEM_API_IGNORE_FIELDS | {"problems", "_division_addition"}):
+            return HttpResponseBadRequest("Invalid field")
 
         view_private_fields = request.has_contest_perm("view_private_fields", contest)
         if (field.startswith("_") or is_private_field(field)) and not view_private_fields:
             return HttpResponseBadRequest("You have no permission to view this field")
 
-        mapping_fields = {"badge": "badges", "league": "leagues"}
-        field = mapping_fields.get(field, field)
-        without_any = {"leagues"}
-
-        if field in ["languages", "verdicts", "badges", "leagues"]:
-            qs = contest.info.get(field, [])
-            qs = [q for q in qs if not text or text.lower() in q.lower()]
-            if field not in without_any:
-                qs = ["any", *qs]
-        elif field == "rating":
-            qs = ["rated", "unrated"]
-        elif f"_{field}" in contest.info:
-            if not view_private_fields:
-                return HttpResponseBadRequest("You have no permission to view this field")
-            qs = contest.info.get(f"_{field}")
-            qs = [v for v in qs if not text or text.lower() in str(v).lower()]
-        elif is_private_field(field) and f"_{field}" in contest.info.get("fields", []):
-            values = contest.statistics_set.order_by().values_list(f"addition___{field}", flat=True).distinct()
-            options = set()
-            for value in values.iterator():
-                if value is not None:
-                    options.update(value if isinstance(value, list) else [value])
-            qs = sorted(v for v in options if not text or text.lower() in str(v).lower())
-        elif field in contest.info.get("fields", []):
-            field = f"addition__{field}"
-            qs = contest.statistics_set
-            if text:
-                qs = qs.filter(**{f"{field}__icontains": text})
-            qs = qs.distinct(field).values_list(field, flat=True)
-        else:
-            return HttpResponseBadRequest("Invalid field")
-
-        qs = qs[(page - 1) * count : page * count]
-        ret = [{"id": f, "text": f} for f in qs]
+        values = _standings_field_options(
+            contest,
+            field,
+            text,
+            slice((page - 1) * count, page * count),
+            is_live=is_live,
+            view_private_fields=view_private_fields,
+        )
+        ret = [{"id": value, "text": value} for value in values]
     elif query == "problem-field-to-select":
         resource = get_object_or_404(Resource, pk=request.GET.get("resource"))
-        problems_fields_types = resource.problems_fields_types
         field = request.GET.get("field")
-        if field in problems_fields_types:
-            field = f"info__{field}"
-        elif "__" in field:
+        if not field or field not in resource.problems_fields_types or "__" in field:
             return HttpResponseBadRequest("Invalid field")
-        qs = resource.problem_set.all()
-        text = request.GET.get("text")
+        field = f"info__{field}"
+        qs = resource.problem_set.filter(visible=True)
         if text:
             qs = qs.filter(**{f"{field}__icontains": text})
         qs = qs.distinct(field).values_list(field, flat=True)
@@ -2427,7 +2528,6 @@ def search(request, **kwargs):
         field = model._meta.get_field(field_name)
 
         qs = model.objects.distinct(field_name)
-        text = request.GET.get("text")
         if text:
             if field.related_model:
                 preset_related_fields = {"auth.user": "username"}
@@ -2457,7 +2557,8 @@ def search(request, **kwargs):
         qs = Coder.objects.select_related("user")
 
         if contest_id := request.GET.get("contest"):
-            qs = qs.annotate(has_contest=Exists("account", filter=Q(account__statistics__contest_id=contest_id)))
+            contests = Contest.objects.for_viewer(request.user, published_stages=True).filter(pk=contest_id)
+            qs = qs.annotate(has_contest=Exists("account", filter=Q(account__statistics__contest__in=contests)))
             qs = qs.filter(has_contest=True)
         if resource_id := request.GET.get("resource"):
             qs = qs.annotate(has_resource=Exists("account", filter=Q(account__resource_id=resource_id)))
@@ -2494,7 +2595,8 @@ def search(request, **kwargs):
     elif query == "accounts":
         qs = Account.objects
         if contests := (request.get_filtered_list("contest") or request.get_filtered_list("contests[]")):
-            qs = qs.filter(statistics__contest_id__in=contests)
+            contests = Contest.objects.for_viewer(request.user, published_stages=True).filter(pk__in=contests)
+            qs = qs.filter(statistics__contest__in=contests)
             order = ["statistics__place_as_int", "-statistics__solving"]
             with_resource = False
         elif resources := (request.get_filtered_list("resource") or request.get_filtered_list("resources[]")):
@@ -2572,8 +2674,11 @@ def unsubscribe(request):
 
 
 @login_required
+@require_http_methods(["GET", "POST"])
 def party_action(request, secret_key, action):
     party = get_object_or_404(Party, secret_key=secret_key)
+    if request.method == "GET":
+        return render(request, "party_action.html", {"party": party, "action": action})
     coder = request.user.coder
     if coder.party_set.filter(pk=party.id).exists():
         if action == "join":
@@ -2742,14 +2847,14 @@ def parties(request):
 def party_contests(request, slug):
     party = get_object_or_404(Party.objects.for_user(request.user), slug=slug)
 
-    action = request.GET.get("action")
+    action = request.POST.get("action")
     if action is not None:
         if (
             action == "party-contest-toggle"
             and request.user.is_authenticated
             and party.has_permission_toggle_contests(request.user.coder)
         ):
-            contest = get_object_or_404(Contest, pk=request.GET.get("pk"))
+            contest = get_object_or_404(Contest, pk=request.POST.get("pk"))
             rating, created = Rating.objects.get_or_create(contest=contest, party=party)
             if not created:
                 rating.delete()
@@ -2975,8 +3080,9 @@ def filter_contests_with_advanced_to_stats(request, params):
     if not contests_ids:
         return None
 
-    contests = Contest.objects.filter(pk__in=contests_ids)
+    contests = Contest.objects.for_viewer(request.user, published_stages=True).filter(pk__in=contests_ids)
     params["contests"] = contests
+    contests_ids = [contest.pk for contest in contests]
 
     contest_filter = Q(contest__in=contests_ids)
     contest_filter &= Q(addition___no_update_n_contests__isnull=True) | Q(addition___no_update_n_contests=False)
@@ -3174,7 +3280,7 @@ def accounts(request, template="accounts.html"):
     if list_uuids:
         accounts_filter = CoderList.accounts_filter(list_uuids, coder=coder, logger=request.logger)
         accounts = accounts.filter(accounts_filter)
-        accounts_annotate = CoderList.accounts_annotate(list_uuids)
+        accounts_annotate = CoderList.accounts_annotate(list_uuids, coder=coder)
         accounts = accounts.annotate(value_instead_key=accounts_annotate)
 
     # qualifiers

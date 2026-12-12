@@ -16,6 +16,7 @@ from django.db import transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils.timezone import now
+from django_ical.views import ICalFeed
 from filelock import FileLock, Timeout
 from requests.exceptions import ConnectionError
 from telegram.error import BadRequest, ChatMigrated, Forbidden, InvalidToken, NetworkError
@@ -25,7 +26,7 @@ from clist.models import Contest, Resource
 from clist.templatetags.extras import md_url
 from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from notification.management.commands.sendout_tasks import Command
-from notification.models import Notification, NotificationMessage, Subscription, Task
+from notification.models import Calendar, Notification, NotificationMessage, Subscription, Task
 from notification.rendering import format_inbox_link
 from notification.utils import (
     CUSTOM_MESSAGE_PLACEHOLDERS,
@@ -93,6 +94,52 @@ class InboxRenderingTest(TestCase):
         }, links
         assert current.find("img", title=resource.host)
         assert "player" in current.get_text()
+
+
+@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
+class CalendarFeedTest(TestCase):
+    def test_overlapping_subscriptions_render_their_own_calendar(self):
+        urls = []
+        for name in ("alpha", "beta"):
+            resource = Resource(host=f"{name}.example", enable=True)
+            Resource.objects.bulk_create([resource])
+            Contest.objects.create(
+                resource=resource,
+                title=name,
+                key=name,
+                host=resource.host,
+                url=f"https://{resource.host}/contest",
+                start_time=now(),
+                end_time=now() + timedelta(days=1),
+            )
+            calendar = Calendar.objects.create(
+                coder=Coder.objects.create(username=name),
+                name=f"{name} calendar",
+                resources=[resource.pk],
+                descriptions=[Calendar.EventDescription.HOST if name == "alpha" else Calendar.EventDescription.URL],
+            )
+            urls.append(reverse("notification:calendar", args=[calendar.uuid]))
+
+        first, second = urls
+        render_feed = ICalFeed.__call__
+
+        def interleave(feed, request):
+            if request.path == first:
+                response = self.client.get(second)
+                self.assertContains(response, "X-WR-CALNAME:beta calendar")
+                self.assertContains(response, "SUMMARY:beta")
+                self.assertContains(response, "DESCRIPTION:Link: https://beta.example/contest")
+                self.assertContains(response, f"URL:{settings.HTTPS_HOST_URL_}")
+                self.assertNotContains(response, "alpha")
+            return render_feed(feed, request)
+
+        with patch.object(ICalFeed, "__call__", interleave):
+            response = self.client.get(first)
+        self.assertContains(response, "X-WR-CALNAME:alpha calendar")
+        self.assertContains(response, "SUMMARY:alpha")
+        self.assertContains(response, "DESCRIPTION:Host: alpha.example")
+        self.assertContains(response, "URL:https://alpha.example/contest")
+        self.assertNotContains(response, "beta")
 
 
 class UpdateGoogleCalendarsTest(SimpleTestCase):

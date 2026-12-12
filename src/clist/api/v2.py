@@ -21,7 +21,7 @@ from clist.api.common import is_true_value
 from clist.api.paginator import EstimatedCountPaginator
 from clist.api.serializers import ContestAtomSerializer, use_in_atom_format
 from clist.models import Contest, Resource
-from clist.templatetags.extras import format_time, hr_timedelta, media_size
+from clist.templatetags.extras import filtered_statistic_fields, format_time, hr_timedelta, media_size
 from clist.templatetags.extras import timezone as set_timezone
 from pyclist.context_processors import coder_time_info
 from ranking.models import Account, Statistics
@@ -256,8 +256,11 @@ class ContestResource(BaseModelResource):
         qs = super().apply_filters(request, applicable_filters)
         qs = qs.select_related("resource")
 
-        if filtered is not None and request.user:
-            filter_ = request.user.coder.get_contest_filter([category])
+        if filtered is not None:
+            coder = getattr(request.user, "coder", None)
+            if coder is None:
+                raise BadRequest("A coder profile is required for filtered contests")
+            filter_ = coder.get_contest_filter([category])
             if not is_true_value(filtered):
                 filter_ = ~filter_
             qs = qs.filter(filter_)
@@ -296,7 +299,7 @@ class StatisticsResource(BaseModelResource):
 
     class Meta(BaseModelResource.Meta):
         abstract = False
-        queryset = Statistics.objects.all()
+        queryset = Statistics.objects.filter(contest__invisible=False)
         resource_name = "statistics"
         excludes = ("total_count", "with_problems", "with_more_fields", "coder_id")
         filtering: ClassVar = {
@@ -370,21 +373,23 @@ class StatisticsResource(BaseModelResource):
         bundle.data.pop("with_more_fields", None)
 
         problems = bundle.data["problems"]
-        if problems:
-            for problem in problems.values():
-                for k in list(problem.keys()):
-                    if k.startswith("_"):
-                        problem.pop(k, None)
-                for k in settings.PROBLEM_API_IGNORE_FIELDS:
-                    problem.pop(k, None)
-
         more_fields = bundle.data["more_fields"]
-        if more_fields:
-            for k in list(more_fields.keys()):
-                if k.startswith("_") or k in bundle.data:
-                    more_fields.pop(k, None)
-            for k in "problems", "solved":
-                more_fields.pop(k, None)
+        if problems or more_fields:
+            excluded = settings.PROBLEM_API_IGNORE_FIELDS
+            if not bundle.obj.contest.is_over():
+                excluded = excluded | {"url"}
+            if problems:
+                bundle.data["problems"] = {
+                    key: filtered_statistic_fields(problem, excluded, hide_private=True)
+                    for key, problem in problems.items()
+                }
+            if more_fields:
+                more_fields = {
+                    key: value
+                    for key, value in more_fields.items()
+                    if key not in bundle.data and key not in {"problems", "solved"}
+                }
+                bundle.data["more_fields"] = filtered_statistic_fields(more_fields, excluded, hide_private=True)
         return bundle
 
 
@@ -514,7 +519,7 @@ class CoderResource(BaseModelResource):
         me = applicable_filters.pop("me", None)
         qs = super().apply_filters(request, applicable_filters)
         if me:
-            qs = qs.filter(pk=request.user.coder.pk)
+            qs = qs.filter(user=request.user) if request.user.is_authenticated else qs.none()
         qs = qs.select_related("user")
 
         fake_bundle = type("obj", (object,), {"request": request})

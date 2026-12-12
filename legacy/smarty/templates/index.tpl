@@ -3,7 +3,7 @@
     <head>
         <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
         <title>Contests list.{if isset($title)}{$title}{/if}</title>
-        <meta name="description" content="List of competitions for sports programming.{if isset($description)}{$description}{/if}">
+        <meta name="description" content="List of competitions for sports programming.{if isset($description)}{$description|escape:'html'}{/if}">
         <link rel="icon" href="/images/favicon.png" type="image/x-icon" />
         <link rel="shortcut icon" href="/images/favicon.png" type="image/x-icon"/>
 

@@ -161,33 +161,26 @@ class db
 
     /**
      * @param string $table
-     * @param string|false $where
-     * @param array|false $references
+     * @param string $where
      * @return mixed
      */
-    public function delete($table, $where = false, $references = false): mixed
+    public function delete($table, $where): mixed
     {
-        $sql = 'delete from ' . $table . '';
-        if ($where) {
-            $sql .= ' where ' . $where;
-            if ($references) {
-                foreach ($references as $ref_table => $ref_field) {
-                    $delete_from_sql =
-                        'delete from ' .
-                        $ref_table .
-                        ' where ' .
-                        $ref_field .
-                        ' in (select id from ' .
-                        $table .
-                        ' where ' .
-                        $where .
-                        ')';
-                    $sql = $delete_from_sql . '; ' . $sql;
-                }
-            }
+        // Leave referenced rows and their dependents untouched.
+        $sql = "DELETE FROM $table WHERE $where RETURNING *";
+        // Keep the result object on failure so we can distinguish an FK violation from other DB errors.
+        if (!pg_send_query($this->link, $sql)) {
+            $this->fail('Could not send legacy cleanup query');
         }
-
-        return $this->query($sql);
+        $result = pg_get_result($this->link);
+        pg_get_result($this->link);
+        if ($result && pg_result_status($result) === PGSQL_TUPLES_OK) {
+            return $result;
+        }
+        if ($result && pg_result_error_field($result, PGSQL_DIAG_SQLSTATE) === '23503') {
+            return false;
+        }
+        $this->fail('Legacy cleanup query failed');
     }
 
     /**

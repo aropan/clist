@@ -220,7 +220,7 @@ switch ($_GET['type']) {
         break;
 }
 $resource_ids = '{' . implode(',', $arid) . '}';
-$where = 'NOT (clist_contest.resource_id = ANY($1::integer[]))';
+$where = 'clist_contest.invisible = false AND NOT (clist_contest.resource_id = ANY($1::integer[]))';
 
 $resources = $db->getArray('SELECT host FROM clist_resource WHERE NOT (id = ANY($1::integer[])) ORDER BY host', [$resource_ids]);
 $desc_header = '';
@@ -382,7 +382,7 @@ switch ($view) {
                     $state = 'pending';
                 }
                 if (count($desc_contests) < 10) {
-                    $desc_contests[] = str_replace('"', "'", $contest['title']);
+                    $desc_contests[] = $contest['title'];
                 }
             }
 
@@ -456,7 +456,7 @@ if (isset($data)) {
 
 switch ($view) {
     case 'rss':
-        $smarty->caching = 1;
+        $smarty->caching = 0;
         $smarty->display('rss.xml');
         break;
 

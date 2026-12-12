@@ -1837,14 +1837,34 @@ $(() => {
     visible_standings();
   }
 
+  $(".standings-display-preference").click(function (event) {
+    if (coder_pk === undefined) {
+      return;
+    }
+    event.preventDefault();
+    const button = this;
+    $(button).prop("disabled", true);
+    $.post(change_url, {
+      pk: coder_pk,
+      name: "standings-" + button.name,
+      value: button.value,
+    })
+      .done(() => {
+        $(button).prop("disabled", false);
+        button.form.requestSubmit(button);
+      })
+      .fail(log_ajax_error_callback)
+      .always(() => $(button).prop("disabled", false));
+  });
+
   $(".standings-auto-reload").click(function (event) {
     event.preventDefault();
 
     var $btn = $(this);
     var autoreload_new_value = $btn.data("value");
-    update_urls_params({ autoreload: autoreload_new_value });
-
     function success() {
+      update_urls_params({ autoreload: autoreload_new_value });
+      $btn.siblings('input[name="autoreload"]').val(autoreload_new_value).prop("disabled", false);
       $(".standings-auto-reload").toggleClass("hidden");
       with_autoreload = !with_autoreload;
     }

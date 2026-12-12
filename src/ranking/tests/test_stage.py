@@ -9,8 +9,8 @@ from django.test import TestCase
 from django.utils import timezone
 
 from clist.models import Contest, Resource
-from ranking.models import Account, AccountRenaming, Stage, Statistics
-from ranking.utils import rename_account, update_stage
+from ranking.models import Account, AccountRenaming, Module, Stage, Statistics
+from ranking.utils import account_update_contest_additions, rename_account, update_stage
 
 
 class StageScoringTest(TestCase):
@@ -68,6 +68,76 @@ class StageScoringTest(TestCase):
 
         self.stage.score_params["scoring"]["use_score_factor"] = False
         assert self.result().solving == 175
+
+    def test_zero_round_never_divides_by_zero(self):
+        self.stage.score_params["filter_zero_points"] = False
+        self.statistic(self.rounds[0], self.team, 0, 1)
+        for enabled in (True, False):
+            self.stage.score_params["scoring"]["use_score_factor"] = enabled
+            assert self.result().solving == 0
+
+    def test_ongoing_retains_significant_contest_filters(self):
+        now = timezone.now()
+        Module.objects.create(
+            resource=self.resource, max_delay_after_end=timedelta(days=1), delay_on_error=timedelta(minutes=1)
+        )
+        Contest.objects.update(start_time=now - timedelta(hours=1), end_time=now + timedelta(hours=1))
+        Contest.objects.filter(pk=self.rounds[0].pk).update(invisible=True)
+        Contest.objects.filter(pk=self.rounds[1].pk).update(related=self.rounds[0])
+        assert set(Contest.ongoing_objects.all()) == set(self.rounds[2:])
+
+    def test_recent_additions_include_the_exact_cutoff(self):
+        now = timezone.now()
+        limit = timedelta(days=1)
+        for offset, contest in zip((-1, 0, 1), self.rounds[:3], strict=True):
+            stat = self.statistic(contest, self.team, 1, 1)
+            Statistics.objects.filter(pk=stat.pk).update(modified=now - limit + timedelta(seconds=offset))
+        for bound, expected in ((limit, self.rounds[1:3]), (None, self.rounds[:3])):
+            updates = {c.key: {"tag": "updated"} for c in self.rounds[:3]}
+            with mock.patch("ranking.utils.timezone.now", return_value=now):
+                account_update_contest_additions(self.team, updates, timedelta_limit=bound)
+            assert set(
+                self.team.statistics_set.filter(addition__tag="updated").values_list("contest_id", flat=True)
+            ) == {c.pk for c in expected}
+
+    def test_old_participations_cannot_trigger_a_rename_or_missing_rank(self):
+        updates = {}
+        for contest in self.rounds[:3]:
+            self.statistic(contest, self.team, 1, 1)
+            self.statistic(contest, self.other, 1, 1)
+            updates[contest.key] = {"_rank": "1"}
+        self.team.statistics_set.update(skip_in_stats=False, modified=timezone.now() - timedelta(days=2))
+        updates[self.rounds[0].key]["_group"] = "round"
+        alternate = self.rounds[3]
+        updates[alternate.key] = {"_rank": "1", "_group": "round", "_with_create": True}
+
+        account_update_contest_additions(
+            self.team, updates, timedelta_limit=timedelta(days=1), try_renaming_check=True, try_fill_missed_ranks=True
+        )
+
+        assert self.other.statistics_set.count() == 3
+        assert not self.team.statistics_set.filter(contest=alternate).exists()
+
+    def test_rating_cleanup_respects_explicit_cutoff(self):
+        now = timezone.now()
+        limit = timedelta(days=1)
+        for offset, contest in zip((-1, 0, 1), self.rounds[:3], strict=True):
+            stat = self.statistic(contest, self.team, 1, 1, new_rating=1500)
+            Statistics.objects.filter(pk=stat.pk).update(modified=now - limit + timedelta(seconds=offset))
+        account_update_contest_additions(self.team, {}, clear_rating_change=True)
+        assert self.team.statistics_set.filter(addition__new_rating=1500).count() == 3
+
+        retained = self.rounds[2]
+        updates = {retained.key: {"new_rating": 1600}}
+        with mock.patch("ranking.utils.timezone.now", return_value=now):
+            account_update_contest_additions(self.team, updates, timedelta_limit=limit, clear_rating_change=True)
+        ratings = self.team.statistics_set.filter(addition__new_rating__isnull=False)
+        assert dict(ratings.values_list("contest_id", "addition__new_rating")) == {
+            self.rounds[0].pk: 1500,
+            retained.pk: 1600,
+        }
+        account_update_contest_additions(self.team, updates, clear_rating_change=True)
+        assert dict(ratings.values_list("contest_id", "addition__new_rating")) == {retained.pk: 1600}
 
     def test_filter_excludes_unofficial_scores_and_recalculates_ranks_and_team_count(self):
         self.statistic(self.rounds[0], self.other, 10, 1, out_of_competition=True)

@@ -12,10 +12,12 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.log import log_response
 
+from clist.models import Contest, Resource
+from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from events.models import Event, Participant
 from pyclist.middleware import LocalhostCookieMiddleware, UpdateCoderLastActivity
 from pyclist.sentry import prepare_event, prepare_transaction, sample_http_trace
-from true_coders.models import Coder
+from true_coders.models import Coder, Party
 
 COOKIE_NAMES = (settings.SESSION_COOKIE_NAME, settings.CSRF_COOKIE_NAME, "_skip_promotion_id")
 
@@ -250,3 +252,58 @@ class ChartDeleteTest(TransactionTestCase):
         Participant.objects.create(pk=child.pk, event_id=selected.pk)
         assert client.post(selection, confirmation, secure=True, **csrf).status_code == 400
         assert Event.objects.filter(pk=selected.pk).exists()
+
+
+@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
+class BrowserMutationTest(TestCase):
+    def setUp(self):
+        self.client = Client(enforce_csrf_checks=True)
+        self.user = User.objects.create_user("browser-user")
+        self.coder = Coder.objects.create(user=self.user, username=self.user.username)
+
+    def test_lightrope_requires_csrf_and_explicit_endpoint(self):
+        url = reverse("lightrope")
+        self.client.force_login(self.user)
+        assert self.client.get(url, {"lightrope": "on"}).status_code == 405
+        csrf = self.client.cookies[settings.CSRF_COOKIE_NAME].value
+        self.client.post(reverse("privacy"), {"lightrope": "on"}, HTTP_X_CSRFTOKEN=csrf)
+        assert self.client.post(url, {"lightrope": "on"}).status_code == 403
+        self.coder.refresh_from_db()
+        assert "lightrope" not in self.coder.settings
+        assert "lightrope" not in self.client.session
+        self.client.post(url, {"lightrope": "on"}, HTTP_X_CSRFTOKEN=csrf)
+        self.coder.refresh_from_db()
+        assert self.coder.settings["lightrope"] == "on"
+
+    def test_calendar_and_party_actions_only_mutate_on_post(self):
+        self.client.force_login(self.user)
+        with patch.object(Resource, "update_icon"):
+            resource = Resource.objects.create(host="actions.example", url="https://actions.example/", enable=True)
+        now = timezone.now()
+        contest = Contest.objects.create(
+            resource=resource,
+            title="Actions",
+            key="actions",
+            url=resource.url,
+            start_time=now - timedelta(hours=2),
+            end_time=now - timedelta(hours=1),
+        )
+        party = Party.objects.create(author=self.coder, name="Group", slug="group")
+        for url, data, changed in (
+            (reverse("coder:party-action", args=[party.secret_key, "join"]), {}, party.coders.exists),
+            (
+                reverse("clist:main"),
+                {"action": "hide-contest-toggle", "pk": contest.pk},
+                lambda: self.coder.filter_set.exists(),
+            ),
+            (
+                reverse("coder:party-contests", args=[party.slug]),
+                {"action": "party-contest-toggle", "pk": contest.pk},
+                party.rating_set.exists,
+            ),
+        ):
+            self.client.get(url, query_params=data)
+            assert not changed(), url
+            token = self.client.cookies[settings.CSRF_COOKIE_NAME].value
+            self.client.post(url, data, HTTP_X_CSRFTOKEN=token)
+            assert changed(), url

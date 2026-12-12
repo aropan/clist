@@ -271,7 +271,7 @@ function redirect_url($url)
     return $url;
 }
 
-function schedule_cached_status(string $page): int
+function schedule_cached_status(string $page, ?int &$body_offset = null): int
 {
     $status = 0;
     $offset = 0;
@@ -280,7 +280,7 @@ function schedule_cached_status(string $page): int
         if ($end === false) {
             break;
         }
-        $offset = $end + 4;
+        $body_offset = $offset = $end + 4;
         $code = (int) $line[1];
         if ($code < 200 || ($code === 200 && strcasecmp(trim($line[2]), 'Connection established') === 0)) {
             continue;
@@ -373,9 +373,11 @@ function curlexec(&$url, $postfields = null, $params = [])
     if (!isset($params['no_logmsg'])) {
         logmsg('URL: ' . (CURLEXEC_CACHE_MODE === 'replay' ? '[replay] ' : (CACHE ? '[cached] ' : '')) . "`$url`");
     }
-    $sep = strrpos($page, "\r\n\r\n");
-    $header = substr($page, 0, $sep);
-    $header = http_parse_headers($header);
+    $body_offset = 0;
+    if (!isset($params['no_header'])) {
+        schedule_cached_status($page, $body_offset);
+    }
+    $header = $body_offset ? http_parse_headers(substr($page, 0, $body_offset)) : [];
 
     $header_ = [];
     foreach ($header as $k => $v) {
@@ -384,7 +386,7 @@ function curlexec(&$url, $postfields = null, $params = [])
     $header = $header_;
 
     if (isset($params['json_output'])) {
-        $json_decode_page = json_decode(substr($page, $sep + 4), true);
+        $json_decode_page = json_decode(substr($page, $body_offset), true);
         if ($json_decode_page !== null) {
             $page = $json_decode_page;
         }

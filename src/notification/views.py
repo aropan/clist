@@ -60,6 +60,10 @@ class EventFeed(ICalFeed):
         return item.modified
 
 
+def calendar_feed(request, uuid):
+    return EventFeed()(request, uuid)
+
+
 @login_required
 def messages(request):
     coder = request.as_coder or request.user.coder

@@ -204,6 +204,7 @@ foreach ($resources as $resource) {
             'rid' => (int) $resource['id'],
             'host' => $resource['host'],
             'n_contests_parsed' => count($contests) - $preCountContests,
+            'n_contests_upserted' => 0,
             'elapsed' => round($elapsed_time, 3),
         ];
     }
@@ -328,12 +329,17 @@ function is_locked_contest($resource_id, $contest_key)
 function delete_contest($query)
 {
     global $db;
-    return $db->delete('clist_contest', $query, [
-        'clist_problem' => 'contest_id',
-        'clist_problem_contests' => 'contest_id',
-        'ranking_statistics' => 'contest_id',
-        'ranking_stagecontest' => 'contest_id',
-    ]);
+    $db->query('BEGIN');
+    $target = $db->getRow("SELECT id FROM clist_contest WHERE $query FOR UPDATE");
+    // Unlike the other contest references, this FK has ON DELETE CASCADE in PostgreSQL.
+    if ($target && $db->getValue("SELECT EXISTS (SELECT 1 FROM true_coders_filter WHERE contest_id = {$target['id']})") === 't') {
+        $db->query('ROLLBACK');
+        return false;
+    }
+    $db->query('SET CONSTRAINTS ALL IMMEDIATE');
+    $result = $db->delete('clist_contest', $target ? "id = {$target['id']}" : 'FALSE');
+    $db->query($result ? 'COMMIT' : 'ROLLBACK');
+    return $result;
 }
 
 function rename_contest($resource_id, $old_key, $key)
@@ -380,14 +386,6 @@ foreach ($contests as $i => $contest) {
     //$contest['end_time'] -= $timezone_offset;
 
     $contest['title'] = trim(strip_tags(html_decode($contest['title'])));
-    $contest['title'] = preg_replace_callback(
-        '/(&#[0-9]+;)/',
-        function ($m) {
-            return mb_convert_encoding($m[1], 'UTF-8', 'HTML-ENTITIES');
-        },
-        $contest['title'],
-    );
-
     if (empty($contest['start_time']) || empty($contest['end_time'])) {
         continue;
     }
@@ -475,7 +473,12 @@ foreach ($contests as $i => $contest) {
     $delete_key = pop_item($contest, 'delete_key');
     if ($delete_key && $to_update) {
         $delete_query = "$update and key = '{$delete_key}'";
-        delete_contest($delete_query);
+        if (delete_contest($delete_query) === false) {
+            error_log("Skipping contest replacement on resource $contest_rid: $delete_key is still referenced (new key: {$contest['key']})");
+            $skipped_resources[$contest_rid][] = $delete_key;
+            $skipped_resources[$contest_rid][] = $contest['key'];
+            continue;
+        }
     }
 
     $contest['is_auto_added'] = 1;
@@ -508,22 +511,32 @@ foreach ($contests as $i => $contest) {
         $to_update = false;
     }
 
+    $written = false;
     if ($to_update) {
+        $write_result = false;
         if ($to_delete) {
-            $db->query("DELETE FROM clist_contest WHERE resource_id = {$contest_rid} and key = '{$contest['key']}'", true);
+            $write_result = delete_contest("resource_id = {$contest_rid} and key = '{$contest['key']}'");
         } elseif ($to_update_only) {
-            $db->query("UPDATE clist_contest SET $update WHERE resource_id = {$contest_rid} and key = '{$contest['key']}'", true);
+            $write_result = $db->query("UPDATE clist_contest SET $update WHERE resource_id = {$contest_rid} and key = '{$contest['key']}'", true);
         } else {
-            $db->query("INSERT INTO clist_contest ($fields) values ($values) ON CONFLICT (resource_id, key) DO UPDATE SET $update");
+            $write_result = $db->query("INSERT INTO clist_contest ($fields) values ($values) ON CONFLICT (resource_id, key) DO UPDATE SET $update", true);
         }
-        if ($parse_stats_enabled && !$to_delete && isset($parse_stats[$contest_rid])) {
+        if (!$write_result) {
+            error_log($to_delete
+                ? "Keeping FK-referenced contest on resource $contest_rid: {$contest['key']} (manual review)"
+                : "Skipping failed contest write on resource $contest_rid");
+            $skipped_resources[$contest_rid][] = $contest['key'];
+            continue;
+        }
+        $written = pg_affected_rows($write_result) > 0;
+        if (!$to_delete && $parse_stats_enabled && isset($parse_stats[$contest_rid]) && $written) {
             $parse_stats[$contest_rid]['n_contests_upserted'] = ($parse_stats[$contest_rid]['n_contests_upserted'] ?? 0) + 1;
         }
     } else {
         $skipped_resources[$contest_rid][] = $contest['key'];
     }
 
-    if (!$inherit_stage && $to_update) {
+    if (!$inherit_stage && $written) {
         $updated_resources[$contest_rid] = true;
     }
 
@@ -581,10 +594,17 @@ if (count($updated_resources)) {
                 "{$contest['title']} [{$contest['key']}] <{$contest['url']}></span><br>\n";
         }
         if (!DEBUG) {
-            $result = delete_contest($query);
             $deleted = [];
-            while ($row = pg_fetch_array($result)) {
-                $deleted[] = $row;
+            foreach ($to_be_removed as $contest) {
+                $id = (int) $contest['id'];
+                $result = delete_contest("id = $id AND ($query)");
+                if ($result === false) {
+                    error_log("Keeping FK-referenced stale contest id=$id");
+                    continue;
+                }
+                if ($row = pg_fetch_assoc($result)) {
+                    $deleted[] = $row;
+                }
             }
             if (count($deleted)) {
                 file_put_contents("$log_name-deleted.txt", print_r($deleted, true));

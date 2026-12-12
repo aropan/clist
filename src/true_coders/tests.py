@@ -7,6 +7,7 @@ from unittest import mock
 from django.conf import settings as django_settings
 from django.contrib.auth.models import AnonymousUser, User
 from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, transaction
 from django.db.models.signals import pre_delete
 from django.middleware.csrf import CsrfViewMiddleware
@@ -437,6 +438,25 @@ class SearchPaginationTest(SimpleTestCase):
             for value in (0, -1):
                 with self.subTest(field=field, value=value):
                     assert self.get_response(**{field: value}).status_code == 400
+
+
+class ProblemFieldSuggestionsTest(TestCase):
+    def test_only_declared_fields_of_visible_problems_are_returned(self):
+        with mock.patch.object(Resource, "update_icon"):
+            resource = Resource.objects.create(
+                host="fields.example",
+                url="https://fields.example/",
+                enable=True,
+                problems_fields={"types": {"topic": ["str"]}},
+            )
+        for key, visible in (("graphs", True), ("geometry", False)):
+            resource.problem_set.create(key=key, name=key.title(), visible=visible, info={"topic": key})
+        params = {"query": "problem-field-to-select", "resource": resource.pk}
+        factory = RequestFactory()
+        assert search(factory.get("/search/", params)).status_code == 400
+        assert search(factory.get("/search/", {**params, "field": "info"})).status_code == 400
+        response = search(factory.get("/search/", {**params, "field": "topic"}))
+        assert json.loads(response.content)["items"] == [{"id": "graphs", "text": "graphs"}]
 
 
 class ProfileLookupTest(TestCase):
@@ -933,10 +953,81 @@ class AccountBindingTest(TestCase):
     def verify_account(self, account):
         verification = AccountVerification.objects.create(coder=self.coder, account=account)
         self.lookup.return_value = [{"info": {"firstName": verification.text()}}]
+        return self.request_verification(self.user, account)
+
+    def request_verification(self, user, account):
         request = self.factory.post("/verification/", {"action": "verify"})
-        request.user = self.user
-        with mock.patch("true_coders.views.get_usage", return_value={"should_limit": False}):
-            return account_verification(request, key=account.key, host=self.resource.host)
+        request.user = user
+        return account_verification(request, key=account.key, host=self.resource.host)
+
+    def test_exclusive_transfer_revokes_old_proof_and_text(self):
+        new_user = User.objects.create_user(username="next-owner")
+        new_owner = Coder.objects.create(user=new_user, username=new_user.username)
+        account = Account.objects.create(resource=self.resource, key="transferred", need_verification=True)
+        assert self.verify_account(account).status_code == 200
+        old = AccountVerification.objects.get(coder=self.coder, account=account)
+        challenge = AccountVerification.objects.create(coder=new_owner, account=account)
+        self.lookup.return_value = [{"info": {"name": challenge.text()}}]
+        assert self.request_verification(new_user, account).status_code == 200
+        assert list(account.verified_accounts.values_list("coder_id", flat=True)) == [new_owner.pk]
+        self.lookup.return_value = [{"info": {"name": old.text()}}]
+        assert self.request_verification(self.user, account).status_code == 400
+        assert list(account.coders.all()) == [new_owner]
+
+    def test_challenge_invalidated_during_external_lookup(self):
+        account = Account.objects.create(resource=self.resource, key="contested", need_verification=True)
+        other_user = User.objects.create_user(username="concurrent-owner")
+        other = Coder.objects.create(user=other_user, username=other_user.username)
+        earlier = AccountVerification.objects.create(coder=self.coder, account=account)
+        later = AccountVerification.objects.create(coder=other, account=account)
+
+        def finish_other_claim(**kwargs):
+            self.lookup.side_effect = None
+            self.lookup.return_value = [{"info": {"name": later.text()}}]
+            assert self.request_verification(other_user, account).status_code == 200
+            return [{"info": {"name": earlier.text()}}]
+
+        self.lookup.side_effect = finish_other_claim
+        response = self.request_verification(self.user, account)
+        assert response.status_code == 400
+        assert list(account.coders.all()) == [other]
+        assert list(account.verified_accounts.values_list("coder_id", flat=True)) == [other.pk]
+
+    def test_solution_upload_requires_both_link_and_proof(self):
+        now = timezone.now()
+        contest = Contest.objects.create(
+            resource=self.resource, key="contest", start_time=now, end_time=now, duration_in_secs=0
+        )
+        account = Account.objects.create(resource=self.resource, key="uploader")
+        statistic = Statistics.objects.create(
+            resource=self.resource, contest=contest, account=account, addition={"problems": {"A": {}}}
+        )
+
+        def upload():
+            request = self.factory.post(
+                "/change/",
+                {
+                    "pk": self.coder.pk,
+                    "name": "standings-upload-solution",
+                    "statistic-id": statistic.pk,
+                    "problem-short": "A",
+                    "file": SimpleUploadedFile("solution.txt", b"sample"),
+                },
+            )
+            request.user = self.user
+            return change(request)
+
+        account.coders.add(self.coder)
+        assert upload().status_code == 400
+        account.coders.remove(self.coder)
+        VerifiedAccount.objects.create(coder=self.coder, account=account)
+        assert upload().status_code == 400
+        statistic.refresh_from_db()
+        assert "user_solution" not in statistic.addition["problems"]["A"]
+        account.coders.add(self.coder)
+        assert upload().status_code == 200
+        statistic.refresh_from_db()
+        assert statistic.addition["problems"]["A"]["user_solution"] == "sample"
 
     def test_exact_local_account_does_not_use_discovery(self):
         account = Account.objects.create(resource=self.resource, key="missing")
@@ -1313,7 +1404,8 @@ class AccountBindingTest(TestCase):
         self.lookup.return_value = [{"info": {"rating": 1500}, "canonical_key": "missing"}]
         response = self.add_account()
         account = Account.objects.get(resource=self.resource, key="missing")
-        self.assert_verification_redirect(response, account)
+        assert response.status_code == 400
+        assert response.content.decode() == f"Only one account on {self.resource.host} is allowed."
         assert account.rating == 1500
         request = self.factory.post("/verification/", {"action": "verify"})
         request.user = self.user
@@ -1325,6 +1417,16 @@ class AccountBindingTest(TestCase):
         assert list(self.coder.account_set.values_list("pk", flat=True)) == [existing.pk]
         assert not AccountVerification.objects.exists()
         self.lookup.assert_called_once()
+
+    def test_owned_rated_account_on_multi_account_resource_requires_proof(self):
+        self.resource.has_multi_account = True
+        self.resource.has_account_verification = False
+        self.resource.save(update_fields=["has_multi_account", "has_account_verification"])
+        account = Account.objects.create(resource=self.resource, key="missing", info={"rating": 1500})
+        owner = Coder.objects.create(username="rated-owner")
+        account.coders.add(owner)
+        assert self.add_account(account=account).status_code == 400
+        assert list(account.coders.all()) == [owner]
 
     def test_kep_canonical_case_returns_local_suggestion(self):
         account = Account.objects.create(resource=self.resource, key="Missing")
@@ -1393,28 +1495,40 @@ class AccountBindingTest(TestCase):
         assert Account.objects.count() == 1
         self.lookup.assert_called_once()
 
-    def test_verified_owner_can_rebind_discovered_account(self):
-        self.add_account()
-        account = Account.objects.get(resource=self.resource, key="missing")
+    def test_unlink_requires_fresh_verification_before_rebinding(self):
+        account = Account.objects.create(resource=self.resource, key="missing")
+        assert self.add_account().status_code == 200
         assert self.verify_account(account).status_code == 200
+        old = AccountVerification.objects.get(coder=self.coder, account=account)
+        request = self.factory.post(
+            "/settings/change/", {"pk": self.coder.pk, "name": "delete-account", "id": account.pk}
+        )
+        request.user = self.user
+        assert change(request).status_code == 200
+        assert not account.verified_accounts.exists()
+        assert not account.accountverification_set.exists()
+        account.refresh_from_db()
+        assert account.need_verification
+        self.assert_verification_redirect(self.add_account(account=account), account)
 
-        for request_account in (None, account):
-            with self.subTest(account=request_account):
-                request = self.factory.post(
-                    "/settings/change/", {"pk": self.coder.pk, "name": "delete-account", "id": account.pk}
-                )
-                request.user = self.user
-                assert change(request).status_code == 200
+        self.lookup.return_value = [{"info": {"name": old.text()}}]
+        assert self.request_verification(self.user, account).status_code == 400
+        assert not account.coders.exists()
+        fresh = AccountVerification.objects.get(coder=self.coder, account=account)
+        self.lookup.return_value = [{"info": {"name": fresh.text()}}]
+        assert self.request_verification(self.user, account).status_code == 200
+        assert account.coders.filter(pk=self.coder.pk).exists()
+        assert account.verified_accounts.filter(coder=self.coder).exists()
 
-                response = self.add_account(account=request_account)
-
-                assert response.status_code == 200
-                assert json.loads(response.content)["message"] == "add"
-                assert account.coders.filter(pk=self.coder.pk).exists()
-                assert VerifiedAccount.objects.filter(coder=self.coder, account=account).exists()
-                account.refresh_from_db()
-                assert account.need_verification
-        assert self.lookup.call_count == 2
+    def test_legacy_detached_proof_requires_fresh_verification(self):
+        account = Account.objects.create(resource=self.resource, key="missing")
+        VerifiedAccount.objects.create(coder=self.coder, account=account)
+        old = AccountVerification.objects.create(coder=self.coder, account=account)
+        self.assert_verification_redirect(self.add_account(account=account), account)
+        self.lookup.return_value = [{"info": {"name": old.text()}}]
+        assert self.request_verification(self.user, account).status_code == 400
+        assert not account.verified_accounts.exists()
+        assert not account.coders.exists()
 
     def test_unlink_schedules_only_when_the_coder_relationship_is_removed(self):
         account = Account.objects.create(
@@ -1422,6 +1536,8 @@ class AccountBindingTest(TestCase):
         )
         other = Coder.objects.create(username="other-account-coder")
         account.coders.add(other)
+        VerifiedAccount.objects.create(coder=other, account=account)
+        AccountVerification.objects.create(coder=other, account=account)
         identifiers = ({"id": account.pk}, {"resource": self.resource.host, "value": account.key})
         for identifier in identifiers:
             with self.subTest(identifier=identifier):
@@ -1447,6 +1563,8 @@ class AccountBindingTest(TestCase):
                 account.refresh_from_db()
                 assert account.updated == updated
         self.usage.assert_not_called()
+        assert account.verified_accounts.filter(coder=other).exists()
+        assert account.accountverification_set.filter(coder=other).exists()
 
     def test_another_user_cannot_reuse_discovered_account_verification(self):
         self.add_account()
@@ -1463,7 +1581,7 @@ class AccountBindingTest(TestCase):
         assert not VerifiedAccount.objects.filter(coder=self.coder, account=account).exists()
         assert self.lookup.call_count == 2
 
-    def test_verified_owner_can_rebind_after_rename(self):
+    def test_active_verification_survives_account_rename(self):
         self.add_account()
         account = Account.objects.get(resource=self.resource, key="missing")
         assert self.verify_account(account).status_code == 200
@@ -1471,14 +1589,8 @@ class AccountBindingTest(TestCase):
 
         account = rename_account(account, canonical)
         assert VerifiedAccount.objects.filter(coder=self.coder, account=account).exists()
-        account.coders.remove(self.coder)
-        response = self.add_account(value="canonical")
-
-        assert response.status_code == 200
         assert account.coders.filter(pk=self.coder.pk).exists()
-        account.refresh_from_db()
         assert account.need_verification
-        assert self.lookup.call_count == 2
 
     def test_canonical_key_is_used_for_creation_and_redirect(self):
         self.lookup.return_value = [{"info": {"handle": "canonical"}, "rename": "canonical"}]

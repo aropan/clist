@@ -1,6 +1,6 @@
 import json
-import random
 import re
+import secrets
 import string
 from copy import deepcopy
 from datetime import timedelta
@@ -34,7 +34,7 @@ LAST_OAUTH_PROVIDER_COOKIE = "last_oauth_provider"
 
 
 def generate_state(size=20, chars=string.ascii_uppercase + string.digits):
-    return "".join(random.choice(chars) for _ in range(size))
+    return "".join(secrets.choice(chars) for _ in range(size))
 
 
 def _clear_token_context(request):
@@ -362,6 +362,7 @@ def signup(request, action=None):
     return render(request, "signup.html", context)
 
 
+@require_POST
 def logout(request):
     if request.user.is_authenticated:
         auth.logout(request)

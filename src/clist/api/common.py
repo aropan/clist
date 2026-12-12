@@ -1,3 +1,4 @@
+import logging
 from typing import ClassVar
 
 from django.conf import settings
@@ -8,6 +9,9 @@ from tastypie.resources import NamespacedModelResource as ModelResource
 
 from clist.api.authentication import ApiKeyAuthentication, OAuth2ScopedAuthentication
 from clist.api.throttle import CustomCacheThrottle
+from utils.regex import validate_query_regex
+
+logger = logging.getLogger(__name__)
 
 
 def is_true_value(value):
@@ -25,6 +29,12 @@ def build_content_type(format, encoding="utf-8"):
 
 class BaseModelResource(ModelResource):
     id = fields.IntegerField("id")
+
+    def apply_filters(self, request, applicable_filters):
+        for lookup, pattern in applicable_filters.items():
+            if lookup.endswith(("__regex", "__iregex")):
+                validate_query_regex(pattern)
+        return super().apply_filters(request, applicable_filters)
 
     def create_response(self, request, data, response_class=HttpResponse, **response_kwargs):
         """
@@ -56,5 +66,6 @@ class BaseModelResource(ModelResource):
         )
 
     def _handle_500(self, request, exception):
-        data = {"error_message": str(exception)}
+        logger.error("REST API request failed", exc_info=exception)
+        data = {"error_message": str(exception) if settings.DEBUG else "Internal server error"}
         return self.error_response(request, data, response_class=http.HttpApplicationError)

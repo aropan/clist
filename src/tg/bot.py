@@ -747,9 +747,11 @@ class Bot:
         if len(msg["text"]) > MAX_MESSAGE_LENGTH:
             msg["text"] = msg["text"][: MAX_MESSAGE_LENGTH - 3] + "..."
 
-        if "chat_id" not in msg:
-            chat_id = chat_id or self.from_id
-            if ":" in chat_id:
+        if "chat_id" in msg:
+            chat_id = msg["chat_id"]
+        else:
+            chat_id = chat_id if chat_id is not None else getattr(self, "from_id", None)
+            if isinstance(chat_id, str) and ":" in chat_id:
                 chat_id, thread_id = chat_id.split(":", 1)
                 thread_id = as_number(thread_id)
                 if thread_id is not None:
@@ -773,7 +775,7 @@ class Bot:
         except Exception as e:
             self.logger.warning("Telegram message delivery failed (%s)", type(e).__name__)
             error_message = str(e).lower()
-            if CHAT_NOT_FOUND_ERROR in error_message:
+            if CHAT_NOT_FOUND_ERROR in error_message and chat_id is not None:
                 delete_info = Chat.objects.filter(chat_id=chat_id).delete()
                 self.logger.warning(f"Chat {chat_id} not found. Deleted {delete_info}")
                 raise e

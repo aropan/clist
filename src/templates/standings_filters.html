@@ -50,21 +50,21 @@
 
     {% include "field_to_input.html" with field="n_advanced" default=standings_options.n_highlight type="number" min="1" %}
 
-    {% if not request.user.is_authenticated and request.GET.detail %}
+    {% if request.GET.detail is not None %}
     <input type="hidden" name="detail" value="{% if with_detail %}true{% else %}false{% endif %}"/>
     {% endif %}
     <div class="input-group input-group-sm">
-      <button class="btn btn-default btn-sm{% if with_detail %} active{% endif %}" name="detail" value="{% if with_detail %}false{% else %}true{% endif %}"{% if disable_switches %} disabled{% endif %}>
+      <button class="standings-display-preference btn btn-default btn-sm{% if with_detail %} active{% endif %}" name="detail" value="{% if with_detail %}false{% else %}true{% endif %}"{% if disable_switches %} disabled{% endif %}>
         {% icon_to 'detail_info' default='Detail' %}
       </button>
     </div>
 
     {% if contest.upload_solved_problems_solutions %}
-    {% if not request.user.is_authenticated and request.GET.solution %}
+    {% if request.GET.solution is not None %}
     <input type="hidden" name="solution" value="{% if with_solution %}true{% else %}false{% endif %}"/>
     {% endif %}
     <div class="input-group input-group-sm">
-      <button class="btn btn-default btn-sm{% if with_solution %} active{% endif %}" name="solution" value="{% if with_solution %}false{% else %}true{% endif %}"{% if disable_switches %} disabled{% endif %}>
+      <button class="standings-display-preference btn btn-default btn-sm{% if with_solution %} active{% endif %}" name="solution" value="{% if with_solution %}false{% else %}true{% endif %}"{% if disable_switches %} disabled{% endif %}>
         {% icon_to 'solution_info' default='Solution' %}
       </button>
     </div>
@@ -123,9 +123,7 @@
     </div>
 
     <div class="input-group input-group-sm">
-      {% if not request.user.is_authenticated and request.GET.autoreload %}
-      <input type="hidden" name="autoreload" value="{{ request.GET.autoreload }}"/>
-      {% endif %}
+      <input type="hidden" name="autoreload" value="{% if with_autoreload %}true{% else %}false{% endif %}"{% if request.GET.autoreload is None %} disabled{% endif %}/>
       <button href="#" class="standings-auto-reload btn btn-default btn-sm{% if not with_autoreload%} hidden{% endif %}" data-value="off">{% icon_to "on" "Disable auto reload" %}</button>
       <button href="#" class="standings-auto-reload btn btn-default btn-sm{% if with_autoreload%} hidden{% endif %}" data-value="on">{% icon_to "off" "Enable auto reload" %}</button>
     </div>

@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}{{ action|capfirst }} {{ party.name }}{% endblock %}
+{% block content %}
+<form method="post">{% csrf_token %}
+  <button class="btn btn-primary" type="submit">{{ action|capfirst }} {{ party.name }}</button>
+</form>
+{% endblock %}

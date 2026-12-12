@@ -60,12 +60,14 @@ class VirtualStartTest(TestCase):
         url = reverse("ranking:virtual_start")
         params = {"resource": self.contest.resource_id, "contest": self.contest.pk}
 
-        response = self.client.get(url, {**params, "action": "start"})
+        self.client.get(url, {**params, "action": "start"})
+        assert not VirtualStart.objects.filter(coder=self.coder).exists()
+        response = self.client.post(url, {**params, "action": "start"})
 
         self.assertRedirects(response, self.contest.url, fetch_redirect_response=False)
         assert VirtualStart.objects.filter(coder=self.coder, contest=self.contest).count() == 1
 
-        response = self.client.get(url, {**params, "action": "start"})
+        response = self.client.post(f"{url}?{urlencode(params)}", {"action": "start"})
 
         self.assertRedirects(response, f"{url}?{urlencode(params)}", fetch_redirect_response=False)
         assert VirtualStart.objects.filter(coder=self.coder, contest=self.contest).count() == 1

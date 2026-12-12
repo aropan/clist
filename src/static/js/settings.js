@@ -370,7 +370,7 @@ $(() => {
         placeholder: "Select contest",
         theme: "bootstrap",
         allowClear: true,
-        ajax: select2_ajax_conf("notpast", "regex"),
+        ajax: select2_ajax_conf("notpast", "text"),
         minimumInputLength: 2,
       });
 
@@ -380,7 +380,7 @@ $(() => {
         placeholder: "Select party",
         theme: "bootstrap",
         allowClear: true,
-        ajax: select2_ajax_conf("party", "name"),
+        ajax: select2_ajax_conf("party", "text"),
         minimumInputLength: 2,
       });
 
@@ -1513,7 +1513,7 @@ $(() => {
   $search_resource.select2({
     width: "40%",
     allowClear: true,
-    placeholder: "Search resource by regex",
+    placeholder: "Search resource",
     data: SELECTED_RESOURCE,
     templateResult: formatAccountResource,
     templateSelection: formatAccountResource,
@@ -1523,7 +1523,7 @@ $(() => {
       delay: 314,
       data: (params) => ({
         query: "resources-for-add-account",
-        regex: params.term,
+        text: params.term,
         page: params.page || 1,
       }),
       processResults: (data) => ({

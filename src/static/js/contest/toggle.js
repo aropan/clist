@@ -2,7 +2,7 @@ function toggle_hide_contest(ev, el) {
   ev.preventDefault();
   var icon = $(el);
   $.ajax({
-    type: "GET",
+    type: "POST",
     url: document.URL,
     data: {
       pk: icon.attr("data-contest-id"),
@@ -32,7 +32,7 @@ function toggle_party_contest(e) {
   e.preventDefault();
   var icon = $(this);
   $.ajax({
-    type: "GET",
+    type: "POST",
     url: document.URL,
     data: {
       pk: icon.attr("data-contest-id"),

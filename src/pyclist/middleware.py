@@ -1,4 +1,5 @@
 import json
+import re
 import zlib
 from datetime import timedelta
 from functools import partial
@@ -9,8 +10,12 @@ from django.db import connection
 from django.db.models import Q
 from django.http import HttpResponse, HttpResponseForbidden
 from django.middleware import csrf
+from django.middleware.gzip import GZipMiddleware
 from django.shortcuts import redirect
 from django.utils import timezone
+from django.utils.cache import patch_vary_headers
+from django.utils.text import compress_string
+from django_brotli.middleware import compress as compress_brotli
 from el_pagination.decorators import PAGE_LABEL, QS_KEY
 
 from clist.templatetags.extras import redirect_login
@@ -92,24 +97,6 @@ def SetUpCSRFToken(get_response):
     return middleware
 
 
-def Lightrope(get_response):
-    def middleware(request):
-        lightrope = request.POST.get("lightrope")
-        if lightrope in ["on", "off", "disable"]:
-            request.session["lightrope"] = lightrope
-            if request.user.is_authenticated:
-                coder = request.user.coder
-                if coder.settings.get("lightrope") != lightrope:
-                    coder.settings["lightrope"] = lightrope
-                    coder.save()
-            return HttpResponse("ok")
-
-        response = get_response(request)
-        return response
-
-    return middleware
-
-
 def SetAsCoder(get_response):
     def middleware(request):
         if request.GET.get("as_coder") and request.user.has_perm("true_coders.as_coder"):
@@ -181,22 +168,99 @@ def NonHtmlDebugToolbarMiddleware(get_response):
     return middleware
 
 
+_MIN_COMPRESSION_BYTES = 200
+_QUALITY_PARAMETER = re.compile(r"\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)\s*")
+
+# Earlier encodings take precedence when the client gives them equal weight.
+_COMPRESSORS = {
+    "br": compress_brotli,
+    "zstd": lambda body: zstd.ZstdCompressor().compress(body),
+    "gzip": lambda body: compress_string(body, max_random_bytes=GZipMiddleware.max_random_bytes),
+    "deflate": zlib.compress,
+}
+
+
+def _can_compress(response):
+    if response.streaming:
+        return False
+    media_type = response.get("Content-Type", "").partition(";")[0].strip().lower()
+    return (
+        media_type.startswith("text/")
+        or media_type.endswith(("+json", "+xml"))
+        or media_type in {"application/json", "application/xml", "application/javascript"}
+    )
+
+
+def _parse_encoding_qualities(accept_encoding: str) -> dict[str, float]:
+    qualities = {}
+    for entry in accept_encoding.lower().split(","):
+        encoding, separator, parameter = entry.partition(";")
+        quality = 1.0
+        if separator:
+            match = _QUALITY_PARAMETER.fullmatch(parameter)
+            quality = float(match[1]) if match else 0.0
+        qualities[encoding.strip()] = quality
+    return qualities
+
+
+def _preferred_encoding(qualities: dict[str, float]) -> str | None:
+    wildcard_quality = qualities.get("*", 0.0)
+    best_encoding = None
+    best_quality = 0.0
+    for encoding in _COMPRESSORS:
+        quality = qualities.get(encoding, wildcard_quality)
+        if quality > best_quality:
+            best_encoding = encoding
+            best_quality = quality
+    if qualities.get("identity", 0.0) > best_quality:
+        return None
+    return best_encoding
+
+
+def _not_acceptable(response):
+    response.status_code = 406
+    if response.streaming:
+        response.streaming_content = ()
+    else:
+        response.content = b""
+    for header in ("Content-Type", "Content-Disposition", "Content-Range", "ETag", "Last-Modified"):
+        del response[header]
+    response["Content-Length"] = "0"
+    return response
+
+
 class CompressionMiddleware:
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
         response = self.get_response(request)
+        if response.status_code < 200 or response.status_code in {204, 205, 304}:
+            return response
+        if "Content-Encoding" in response or (not response.streaming and not response.content):
+            return response
 
-        if not response.streaming and "Content-Encoding" not in response:
-            encodings = request.META.get("HTTP_ACCEPT_ENCODING", "")
-            if "zstd" in encodings:
-                zstd_compressor = zstd.ZstdCompressor()
-                response.content = zstd_compressor.compress(response.content)
-                response["Content-Encoding"] = "zstd"
-            elif "deflate" in encodings:
-                response.content = zlib.compress(response.content)
-                response["Content-Encoding"] = "deflate"
-            response["Content-Length"] = str(len(response.content))
+        patch_vary_headers(response, ("Accept-Encoding",))
+        qualities = _parse_encoding_qualities(request.headers.get("Accept-Encoding", ""))
+        identity_allowed = qualities.get("identity", qualities.get("*", 1.0)) > 0
+        encoding = _preferred_encoding(qualities) if _can_compress(response) else None
+        if encoding is None:
+            return response if identity_allowed else _not_acceptable(response)
 
+        body = response.content
+        if identity_allowed and len(body) < _MIN_COMPRESSION_BYTES:
+            return response
+        if request.method == "HEAD":
+            # The original length may differ from the negotiated GET representation.
+            del response["Content-Length"]
+            return response
+        compressed_body = _COMPRESSORS[encoding](body)
+        if identity_allowed and len(compressed_body) >= len(body):
+            return response
+
+        response.content = compressed_body
+        response["Content-Length"] = str(len(compressed_body))
+        response["Content-Encoding"] = encoding
+        if (etag := response.get("ETag", "")).startswith('"'):
+            response["ETag"] = "W/" + etag
         return response

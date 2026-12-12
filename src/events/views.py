@@ -5,9 +5,11 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.staticfiles.storage import staticfiles_storage
+from django.core.exceptions import ValidationError
 from django.core.mail import EmailMessage
+from django.db import DatabaseError, transaction
 from django.db.models import Prefetch, Q
-from django.http import HttpResponse, HttpResponseNotFound
+from django.http import HttpResponse, HttpResponseForbidden, HttpResponseNotFound
 from django.shortcuts import get_object_or_404, redirect, render, resolve_url
 from django.template.loader import get_template
 from django.utils.timezone import now, timedelta
@@ -16,14 +18,13 @@ from django.views.decorators.clickjacking import xframe_options_exempt
 from django.views.decorators.csp import csp_override
 from django_countries import countries
 from el_pagination.decorators import page_templates
-from phonenumber_field.phonenumber import PhoneNumber
 
 import true_coders.views
 from clist.models import Resource
 from clist.views import get_timeformat, get_timezone
 from events.models import Event, JoinRequest, Participant, Team, TeamStatus, TshirtSize
 from ranking.models import Account
-from true_coders.models import Organization
+from true_coders.models import Coder, Organization
 from utils.regex import get_iregex_filter
 
 
@@ -34,6 +35,119 @@ def events(request):
     return render(request, "events.html", context)
 
 
+@transaction.atomic
+def _register_participant(request, event, coder, team, *, is_coach):
+    coder = Coder.objects.select_for_update().get(pk=coder.pk)
+    if not is_coach and Participant.objects.filter(coder=coder, event=event).exists():
+        messages.info(request, "You have already joined the event")
+        return
+    if is_coach:
+        team = (
+            Team._base_manager
+            .select_for_update(of=("self",))
+            .filter(pk=team.pk, event=event, status=TeamStatus.ADD_COACH, author__coder=coder, author__event=event)
+            .first()
+            if team
+            else None
+        )
+        if team is None:
+            raise ValidationError("First you need to create a team")
+
+    participant_fields = [
+        "first_name",
+        "last_name",
+        "email",
+        "first_name_native",
+        "last_name_native",
+        "middle_name_native",
+        "phone_number",
+        "tshirt_size",
+    ]
+    extra_fields = []
+    if not is_coach:
+        participant_fields.extend(["date_of_birth", "country", "organization"])
+        extra_fields = [field["name"] for field in event.fields_info.get("addition_fields", [])]
+    disabled = set(event.fields_info.get("disabled_fields", []))
+    participant = Participant(event=event, coder=None if is_coach else coder, is_coach=is_coach)
+    organization_name = None
+    for attr in participant_fields:
+        name = attr.replace("_", "-")
+        if name in disabled:
+            continue
+        value = request.POST.get(name, "").strip()
+        if not value and attr != "middle_name_native":
+            raise ValidationError("You must specify all the information")
+        if attr == "organization":
+            organization_name = Organization._meta.get_field("name").clean(value, None)
+        else:
+            if attr == "tshirt_size":
+                if value not in {str(size) for size in TshirtSize.labels}:
+                    raise ValidationError("Invalid T-shirt size")
+                value = int(value)
+            setattr(participant, attr, value)
+    participant.clean_fields(exclude={"event", "coder", "team", "organization"})
+    if not is_coach and "email" not in disabled and not coder.token_set.filter(email=participant.email).exists():
+        raise ValidationError("Invalid email. Check that the account with this email is connected")
+    for field in extra_fields:
+        if field in disabled:
+            continue
+        value = request.POST.get(field, "").strip()
+        if not value:
+            raise ValidationError("You must specify all the information")
+        participant.addition_fields[field] = value
+
+    if organization_name:
+        participant.organization, _ = Organization.objects.get_or_create(
+            name=organization_name, defaults={"name_ru": organization_name, "author": coder}
+        )
+    participant.save()
+    if is_coach:
+        team.coach = participant
+        team.status = TeamStatus.PENDING
+        team.save(update_fields=["coach", "status"])
+
+
+def _skip_coach(event, actor, team):
+    if not team or team.author != actor:
+        raise ValidationError("First you need to create a team")
+    # Only advance the current pending transition; a concurrent registration may have completed it.
+    if not Team._base_manager.filter(pk=team.pk, event=event, author=actor, status=TeamStatus.ADD_COACH).update(
+        status=TeamStatus.PENDING, modified=now()
+    ):
+        raise ValidationError("Not necessary skip coach")
+
+
+@transaction.atomic
+def _resolve_join_request(event, actor, request_id, *, accept):
+    team = (
+        Team._base_manager
+        .select_for_update(of=("self",))
+        .filter(Q(author=actor) | Q(coach=actor), event=event, joinrequest__pk=request_id)
+        .first()
+    )
+    pending = (
+        JoinRequest.objects
+        .select_related("participant")
+        .select_for_update(of=("self",))
+        .filter(pk=request_id, team=team, participant__event=event)
+        .first()
+    )
+    if not pending:
+        raise ValidationError("First you need to create a join request")
+    if accept:
+        applicant = pending.participant
+        if applicant.is_coach:
+            if team.coach_id:
+                raise ValidationError("Team already has coach")
+            team.coach = applicant
+            team.save(update_fields=["coach"])
+        elif team.participants.count() >= event.team_size:
+            raise ValidationError("Too many team participants")
+        else:
+            team.participants.add(applicant)
+    pending.delete()
+
+
 @page_templates((
     ("team-participants.html", "teams"),
     ("participants.html", "participants"),
@@ -41,6 +155,9 @@ def events(request):
     ("participants-admin.html", "participants-admin"),
 ))
 def event(request, slug, tab=None, template="event.html", extra_context=None):
+    admin_view = tab == "admin" or template in {"team-participants-admin.html", "participants-admin.html"}
+    if admin_view and not request.user.has_perm("events.change_team"):
+        return HttpResponseForbidden()
     event = get_object_or_404(Event, slug=slug)
     if tab is not None and tab not in ["information", "registration", "teams", "participants", "admin"]:
         return HttpResponseNotFound()
@@ -70,154 +187,20 @@ def event(request, slug, tab=None, template="event.html", extra_context=None):
     if query is not None and not end_registration and coder:
         if not request.META.get("HTTP_REFERER"):
             return redirect(resolve_url("events:event-tab", slug=event.slug, tab="registration"))
-        JoinRequest.objects.delete_expired(event)
+        if query in {"delete-team", "register", "accept-team", "reject-team"} and participant is None:
+            return HttpResponseForbidden()
         if query == "skip-coach":
-            if not team or team.author != participant:
-                messages.error(request, "First you need to create a team")
-            elif team.status != TeamStatus.ADD_COACH:
-                messages.error(request, "Not necessary skip coach")
-            else:
-                team.status = TeamStatus.PENDING
-                team.save()
-        elif query in ["join", "add-coach"]:  # 'join-as-coach'
-            is_coach = query == "add-coach"
-            ok = True
-            if not is_coach and participant:
-                messages.info(request, "You have already joined the event")
-                ok = False
-            if is_coach and (not team or team.status != TeamStatus.ADD_COACH):
-                messages.error(request, "First you need to create a team")
-                ok = False
-            else:
-                active_fields = [
-                    "first-name",
-                    "last-name",
-                    "email",
-                    "first-name-native",
-                    "last-name-native",
-                    "phone-number",
-                    "tshirt-size",
-                ]
-                if not is_coach:
-                    active_fields.append("date-of-birth")
-                    active_fields.append("organization")
-                    active_fields.append("country")
-                    for field in event.fields_info.get("addition_fields", []):
-                        active_fields.append(field["name"])
-
-                active_fields = [f for f in active_fields if f not in event.fields_info.get("disabled_fields", [])]
-
-                for field in active_fields:
-                    if not request.POST.get(field, ""):
-                        messages.error(request, "You must specify all the information")
-                        ok = False
-                        break
-                else:
-                    if not is_coach and not coder.token_set.filter(email=request.POST["email"]).exists():
-                        messages.error(request, "Invalid email. Check that the account with this email is connected")
-                        ok = False
-                active_fields.append("middle-name-native")
-
-                if "phone-number" in active_fields:
-                    try:
-                        phone_number = PhoneNumber.from_string(phone_number=request.POST.get("phone-number"))
-                        assert phone_number.is_valid()
-                    except Exception:
-                        messages.error(request, "Invalid phone number")
-                        ok = False
-
-                handle = request.POST.get("codeforces-handle")
-                if handle and not is_coach:
-                    error = None
-                    resource = Resource.objects.get(host="codeforces.com")
-                    account = Account.objects.filter(key=handle, resource=resource).first()
-                    if not account:
-                        error = f"Codeforces handle {handle} not found"
-                    elif coder.account_set.filter(resource=resource).exists():
-                        error = f"Codeforces handle {handle} is already connect"
-                    else:
-                        if resource.with_single_account():
-                            if coder.account_set.filter(resource=resource).exists():
-                                error = "Allow only one account for this resource"
-                            elif account.coders.count():
-                                error = "Account is already connect"
-                    if error:
-                        messages.error(request, error)
-                        ok = False
-                    else:
-                        account.coders.add(coder)
-                        account.save()
-            if is_coach:
-                participant = Participant.objects.create(event=event, is_coach=True)
-            else:
-                participant, _ = Participant.objects.get_or_create(coder=coder, event=event)
-
-            org_created = False
             try:
-                data = dict(list(request.POST.items()))
-                for field in active_fields:
-                    if data.get(field):
-                        data[field] = data[field].strip()
-                if "phone-number" in active_fields:
-                    data["phone-number"] = phone_number.as_e164
-                if "tshirt-size" in active_fields:
-                    data["tshirt-size"] = int(data["tshirt-size"])
-
-                if not is_coach and "organization" in data:
-                    organization_name = data["organization"]
-                    organization, org_created = Organization.objects.get_or_create(name=organization_name)
-                    if org_created:
-                        organization.name_ru = organization_name
-                        organization.author = coder
-                        organization.save()
-                    data["organization"] = organization
-
-                for object_, attr in (
-                    (user, "first_name"),
-                    (user, "last_name"),
-                    (user, "email"),
-                    (coder, "first_name_native"),
-                    (coder, "last_name_native"),
-                    (coder, "middle_name_native"),
-                    (coder, "phone_number"),
-                    (coder, "country"),
-                    (coder, "date_of_birth"),
-                    (coder, "organization"),
-                    (coder, "tshirt_size"),
-                ):
-                    field = attr.replace("_", "-")
-                    if field not in active_fields:
-                        continue
-                    value = data[field]
-                    setattr(participant, attr, value)
-                    if not is_coach and object_:
-                        if attr == "tshirt_size":
-                            value = participant.tshirt_size_value
-                        setattr(object_, attr, value or getattr(object_, attr))
-
-                for field in event.fields_info.get("addition_fields", []):
-                    field = field["name"]
-                    if field not in active_fields:
-                        continue
-                    value = data[field]
-                    coder.addition_fields[field] = value
-                    participant.addition_fields[field] = value
-
-                participant.save()
-                user.save()
-                coder.save()
-                if is_coach:
-                    team.coach = participant
-                    team.status = TeamStatus.PENDING
-                    team.save()
-            except Exception as e:
-                messages.error(request, str(e))
-                ok = False
-
-            if not ok:
-                participant.delete()
-                if org_created:
-                    organization.delete()
+                _skip_coach(event, participant, team)
+            except ValidationError as error:
+                messages.error(request, error.message)
+        elif query in {"join", "add-coach"}:
+            try:
+                _register_participant(request, event, coder, team, is_coach=query == "add-coach")
+            except ValidationError as error:
+                messages.error(request, "; ".join(error.messages))
+            except DatabaseError:
+                messages.error(request, "Could not save registration. Please try again.")
         elif query == "create-team":
             team_name = request.POST.get("team")
             team_name_limit = event.limits.get("team_name_length")
@@ -236,6 +219,7 @@ def event(request, slug, tab=None, template="event.html", extra_context=None):
                 team.participants.add(participant)
                 team.save()
         elif query == "join-team":
+            JoinRequest.objects.delete_expired(event)
             is_coach = participant and participant.is_coach
             if not is_coach and (team or has_join_requests):
                 messages.error(request, "You have already committed an action")
@@ -250,50 +234,30 @@ def event(request, slug, tab=None, template="event.html", extra_context=None):
             else:
                 join_request_id = request.POST.get("request_id")
                 JoinRequest.objects.filter(pk=join_request_id, participant=participant).delete()
-        elif query in ["accept-team", "reject-team"]:
-            request_id = int(request.POST.get("request_id"))
-            join_request = (
-                JoinRequest.objects
-                .filter(pk=request_id)
-                .filter(Q(team__author=participant) | Q(team__coach=participant))
-                .first()
-            )
-            if not join_request:
-                messages.error(request, "First you need to create a join request")
-            else:
-                participant = join_request.participant
-                team = join_request.team
-                if query == "accept-team":
-                    if participant.is_coach:
-                        if team.coach:
-                            messages.error(request, "Team already has coach")
-                        else:
-                            team.coach = participant
-                            team.save()
-                            join_request.delete()
-                    else:
-                        if team.participants.count() >= event.team_size:
-                            messages.error(request, "Too many team participants")
-                        else:
-                            team.participants.add(participant)
-                            join_request.delete()
+        elif query in {"accept-team", "reject-team"}:
+            try:
+                _resolve_join_request(event, participant, request.POST.get("request_id"), accept=query == "accept-team")
+            except ValidationError as error:
+                messages.error(request, error.message)
         elif query in ["register", "delete-team"]:
-            team_id = int(request.POST.get("team_id"))
-            team = Team.objects.filter(pk=team_id).filter(Q(author=participant) | Q(coach=participant)).first()
-            if not team:
-                messages.error(request, "First you need to create a team")
-            elif team.status != TeamStatus.NEW:
-                messages.error(request, "Team already registered")
-            elif query == "delete-team":
-                team.delete()
-            elif not 0 < team.participants.count() <= event.team_size:
-                messages.error(request, "Team should be consists of one to three participants")
-            else:
-                if team.coach:
-                    team.status = TeamStatus.PENDING
+            with transaction.atomic():
+                team = (
+                    Team._base_manager
+                    .select_for_update()
+                    .filter(Q(author=participant) | Q(coach=participant), pk=request.POST.get("team_id"), event=event)
+                    .first()
+                )
+                if not team:
+                    messages.error(request, "First you need to create a team")
+                elif team.status != TeamStatus.NEW:
+                    messages.error(request, "Team already registered")
+                elif query == "delete-team":
+                    team.delete()
+                elif not 0 < team.participants.count() <= event.team_size:
+                    messages.error(request, "Team should be consists of one to three participants")
                 else:
-                    team.status = TeamStatus.ADD_COACH
-                team.save()
+                    team.status = TeamStatus.PENDING if team.coach_id else TeamStatus.ADD_COACH
+                    team.save()
         elif query == "cancel-registration":
             if has_join_requests:
                 request.logger.error("Cancel join requests before cancel registration")

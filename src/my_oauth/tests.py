@@ -401,7 +401,9 @@ class OAuthLoginProviderHintTest(TestCase):
                 client = Client()
                 self.complete_login(client, self.google_token)
                 if ending == "logout":
-                    response = client.get("/logout/")
+                    client.get("/logout/")
+                    assert SESSION_KEY in client.session
+                    response = client.post("/logout/")
                     assert response.status_code == 302
                     assert LAST_OAUTH_PROVIDER_COOKIE not in response.cookies
                 else:
@@ -419,7 +421,7 @@ class OAuthLoginProviderHintTest(TestCase):
 
     def test_missing_cookie_after_login_is_not_reconstructed(self):
         self.complete_login(self.client, self.google_token)
-        self.client.get("/logout/")
+        self.client.post("/logout/")
         # Browsers omit cookies after expiry or clearing site data.
         self.client.cookies.pop(LAST_OAUTH_PROVIDER_COOKIE)
 
@@ -434,20 +436,20 @@ class OAuthLoginProviderHintTest(TestCase):
         self.complete_login(first, self.google_token)
         self.complete_login(second, self.github_token)
         for client, provider in ((first, "google"), (second, "github")):
-            client.get("/logout/")
+            client.post("/logout/")
             response = client.get("/login/")
             assert response.context["last_oauth_provider"] == provider
             self.assertContains(response, "Last used", count=1)
 
     def test_another_account_replaces_hint_in_shared_browser(self):
         self.complete_login(self.client, self.google_token)
-        self.client.get("/logout/")
+        self.client.post("/logout/")
         another_user = User.objects.create_user(username="another-login-hint-user")
         self.github_token.coder = Coder.objects.create(user=another_user)
         self.github_token.save(update_fields=["coder"])
 
         self.complete_login(self.client, self.github_token)
-        self.client.get("/logout/")
+        self.client.post("/logout/")
         response = self.client.get("/login/")
 
         assert response.context["last_oauth_provider"] == "github"

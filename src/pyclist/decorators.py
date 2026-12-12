@@ -66,7 +66,7 @@ def inject_contest():
     def decorator(view):
         @wraps(view)
         def decorated(request, title_slug=None, contest_id=None, contests_ids=None, *args, **kwargs):
-            contests = Contest.objects.annotate_favorite(request.user)
+            contests = Contest.objects.for_viewer(request.user, published_stages=True).annotate_favorite(request.user)
             to_canonical = False
             contest = None
             if contest_id is not None:
@@ -89,7 +89,10 @@ def inject_contest():
                     if cid not in contests_ids:
                         contests_ids.append(cid)
                 contest = contests.filter(pk=contests_ids[0]).first()
-                kwargs["other_contests"] = list(contests.filter(pk__in=contests_ids[1:]))
+                others = contests.in_bulk(contests_ids[1:])
+                if len(others) != len(contests_ids) - 1:
+                    return HttpResponseNotFound()
+                kwargs["other_contests"] = [others[pk] for pk in contests_ids[1:]]
 
             if contest is None:
                 return HttpResponseNotFound()

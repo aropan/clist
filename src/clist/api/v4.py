@@ -117,7 +117,7 @@ class ProblemResource(BaseModelResource):
 
     class Meta(BaseModelResource.Meta):
         abstract = False
-        queryset = Problem.objects.all()
+        queryset = Problem.objects.filter(visible=True)
         excludes = ("total_count", "solved", "reject")
         filtering: ClassVar = {
             "total_count": ["exact"],
@@ -164,16 +164,16 @@ class ProblemResource(BaseModelResource):
 
     def get_object_list(self, request):
         problems = super().get_object_list(request)
-        problems = problems.annotate_favorite(request.user)
-        problems = problems.annotate_note(request.user)
+        coder = getattr(request.user, "coder", None)
+        problems = problems.annotate_favorite(coder)
+        problems = problems.annotate_note(coder)
         problems = problems.select_related("resource")
 
-        contests = Contest.objects.filter(problem_set__id=OuterRef("pk"))
+        contests = Contest.objects.filter(problem_set__id=OuterRef("pk"), invisible=False)
         contests = contests.values("problem_set__id").annotate(ids=ArrayAgg("id")).values("ids")
         problems = problems.annotate(contest_ids=Subquery(contests, output_field=ArrayField(models.IntegerField())))
 
         content_type = ContentType.objects.get_for_model(Problem)
-        coder = request.user.coder if request.user.is_authenticated else None
         activities = Activity.objects.filter(coder=coder, content_type=content_type, object_id=OuterRef("pk"))
         problems = problems.annotate(user_todo=Exists(activities.filter(activity_type=Activity.Type.TODO)))
         problems = problems.annotate(user_solved=Exists(activities.filter(activity_type=Activity.Type.SOLVED)))

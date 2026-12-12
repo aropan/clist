@@ -28,7 +28,7 @@ from django.template.base import Node
 from django.template.defaultfilters import floatformat, slugify, stringfilter
 from django.urls import NoReverseMatch, reverse
 from django.utils.functional import keep_lazy
-from django.utils.html import conditional_escape, format_html
+from django.utils.html import conditional_escape, format_html, format_html_join
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.safestring import mark_safe
 from django.utils.timezone import now
@@ -1266,7 +1266,7 @@ def title_field(value):
 
 @register.filter
 def title_field_div(value, split=False):
-    return mark_safe("".join([f"<div>{f}</div>" for f in _title_field(value.strip("_"))]))
+    return format_html_join("", "<div>{}</div>", ((field,) for field in _title_field(value.strip("_"))))
 
 
 def normalize_field(k):
@@ -1729,10 +1729,10 @@ def is_private_field(field):
 
 
 @register.simple_tag
-def statistic_addition_field(request, statistic, field):
+def statistic_addition_field(request, statistic, field, addition):
     if is_private_field(field) and not request.has_contest_perm("view_private_fields", statistic.contest):
         return None
-    return get_item(statistic.addition, field)
+    return get_item(addition, field)
 
 
 @register.filter
@@ -2394,6 +2394,78 @@ def standings_statistic_problem_detail(context, small, stat=None, scoreformat_ca
     return mark_safe(" ".join(result_html))
 
 
+# update_stage stores round navigation in the same field as submission links.
+ROUND_STANDINGS_URL_PATTERN = r"/standings/[0-9]+/\?find_me=[0-9]+"
+
+
+def is_round_standings_url(url):
+    return isinstance(url, str) and re.fullmatch(ROUND_STANDINGS_URL_PATTERN, url) is not None
+
+
+def filtered_statistic_fields(value, excluded, *, hide_private=False):
+    """Project parser data for display without modifying stored statistics."""
+    if isinstance(value, dict):
+        return {
+            k: filtered_statistic_fields(v, excluded, hide_private=hide_private)
+            for k, v in value.items()
+            if (k not in excluded or (k == "url" and is_round_standings_url(v)))
+            and not (hide_private and k.startswith("_"))
+        }
+    if isinstance(value, list):
+        return [filtered_statistic_fields(v, excluded, hide_private=hide_private) for v in value]
+    return value
+
+
+def standings_result_contest(context):
+    if contests := context.get("contests_by_id"):
+        return contests.get(context["statistic"].contest_id)
+    return context.get("contest")
+
+
+def can_view_standings_solution(context, contest):
+    return (
+        getattr(context["statistic"], "my_stat", False)
+        or getattr(context.get("user"), "is_superuser", False)
+        or (contest and contest.is_over())
+    )
+
+
+def live_statistic_fields(value):
+    # Raw problem and division dictionaries have their own permission-aware rendering.
+    excluded = settings.PROBLEM_API_IGNORE_FIELDS | {"problems", "_division_addition", "url"}
+    return filtered_statistic_fields(value, excluded)
+
+
+@register.simple_tag(takes_context=True)
+def standings_participant_url(context):
+    url = context["statistic"].addition.get("url")
+    if url and (is_round_standings_url(url) or can_view_standings_solution(context, standings_result_contest(context))):
+        return safe_href(url)
+    return ""
+
+
+@register.simple_tag(takes_context=True)
+def profile_statistic_values(context):
+    statistic = context["statistic"]
+    addition = statistic.addition
+    if statistic.contest.is_over():
+        return addition
+    values = live_statistic_fields(addition)
+    if problems := addition.get("problems"):
+        excluded = settings.PROBLEM_API_IGNORE_FIELDS | {"url"}
+        values["problems"] = {key: filtered_statistic_fields(result, excluded) for key, result in problems.items()}
+    return values
+
+
+@register.simple_tag(takes_context=True)
+def standings_column_values(context, addition):
+    if (not context.get("fields") and not context.get("field_instead_key")) or can_view_standings_solution(
+        context, standings_result_contest(context)
+    ):
+        return addition
+    return live_statistic_fields(addition)
+
+
 @register.simple_tag(takes_context=True)
 def standings_statistic_problem(context, scoreformat_cache=None):
     stat = get_default_dict(context["stat"], "")
@@ -2403,9 +2475,7 @@ def standings_statistic_problem(context, scoreformat_cache=None):
     request = context["request"]
     statistic = context["statistic"]
     key = context["key"]
-    my_stat = getattr(statistic, "my_stat", None)
     perms = context.get("perms")
-    contest = context.get("contest")
     with_detail = context.get("with_detail")
     with_admin_url = context.get("with_admin_url")
     standings_options = context.get("standings_options")
@@ -2458,30 +2528,24 @@ def standings_statistic_problem(context, scoreformat_cache=None):
         )
         html_parts.append('<span class="detail-alternative-result">')
 
-    can_show_link = (contest and (contest.is_over() or contest.is_stage())) or my_stat or stat.get("standings_url")
-    has_link_target = (
-        stat.get("url") or stat.get("solution") or stat.get("external_solution") or stat.get("standings_url")
-    )
-    has_safe_link = False
-    if can_show_link and has_link_target:
-        if stat.get("standings_url"):
-            link_url = stat["standings_url"]
-        elif stat.get("url"):
-            link_url = stat["url"]
-        else:
+    result_contest = standings_result_contest(context)
+    url = stat.get("url")
+    standings_url = stat.get("standings_url")
+    if not standings_url and is_round_standings_url(url):
+        standings_url = url
+    has_solution = stat.get("solution") or stat.get("external_solution")
+    link_url = standings_url
+    if not link_url and (url or has_solution) and can_view_standings_solution(context, result_contest):
+        link_url = url or reverse("ranking:solution", args=[statistic.pk, key])
+    if link_url and (link_url := safe_href(link_url)):
+        html_parts.append('<a target="_blank" rel="noopener noreferrer"')
+        if has_solution and not standings_url and not (result_contest and result_contest.is_stage()):
+            html_parts.append(' class="solution"')
+            html_parts.append(' onClick="viewSolution(this, event)"')
+            html_parts.append(f' data-url="{html.escape(link_url)}"')
             link_url = reverse("ranking:solution", args=[statistic.pk, key])
-
-        link_url = safe_href(link_url)
-        if link_url:
-            has_safe_link = True
-            html_parts.append('<a target="_blank" rel="noopener noreferrer"')
-            if not (contest and contest.is_stage()) and (stat.get("solution") or stat.get("external_solution")):
-                html_parts.append(' class="solution"')
-                html_parts.append(' onClick="viewSolution(this, event)"')
-                html_parts.append(f' data-url="{html.escape(link_url)}"')
-                link_url = reverse("ranking:solution", args=[statistic.pk, key])
-            html_parts.append(f' href="{html.escape(link_url)}"')
-            html_parts.append(">")
+        html_parts.append(f' href="{html.escape(link_url)}"')
+        html_parts.append(">")
 
     if stat.get("icon"):
         icon_title = (
@@ -2554,7 +2618,7 @@ def standings_statistic_problem(context, scoreformat_cache=None):
             f'<span class="text-muted small text-weight-normal"> ({html.escape(str(stat["result_rank"]))})</span>'
         )
 
-    if has_safe_link:
+    if link_url:
         html_parts.append("</a>")
 
     if has_alternative_result:

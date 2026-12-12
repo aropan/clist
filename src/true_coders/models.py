@@ -72,20 +72,15 @@ class Coder(BaseModel):
             if not isinstance(categories, (list, tuple, set)):
                 categories = (categories,)
             filter_categories = Q()
-            filter_categories_with_coder = Q()
-            for c in categories:
-                if "@" in c:
-                    c, coder = c.split("@", 1)
-                    filter_categories_with_coder |= Q(coder__username=coder, categories__contains=[c])
-                else:
-                    filter_categories |= Q(categories__contains=[c])
-            if ignores:
-                filter_categories &= ~Q(id__in=ignores)
-
-            if filter_categories_with_coder:
-                filters = Filter.objects.filter(filter_categories_with_coder, enabled=True)
-            elif self is not None:
+            for category in categories:
+                name, separator, owner = category.partition("@")
+                if separator and (self is None or owner != self.username):
+                    continue
+                filter_categories |= Q(categories__contains=[name])
+            if self is not None and (filter_categories or not categories):
                 filters = self.filter_set.filter(filter_categories, enabled=True)
+                if ignores:
+                    filters = filters.exclude(pk__in=ignores)
             else:
                 filters = []
         elif filters is not None:
@@ -224,11 +219,18 @@ class Coder(BaseModel):
                 self.auto_detect_country = True
                 self.save(update_fields=["country", "auto_detect_country"])
 
+    def lock_account_for_binding(self, account):
+        # Serialize the per-resource limit for this coder and competing claims to this account.
+        Coder.objects.select_for_update().only("pk").get(pk=self.pk)
+        return type(account).objects.select_for_update(of=("self",)).select_related("resource").get(pk=account.pk)
+
     def add_account(self, account):
         coder = self
         resource = account.resource
 
         if resource.with_single_account(account):
+            account.verified_accounts.exclude(coder=coder).delete()
+            account.accountverification_set.exclude(coder=coder).delete()
             virtual = account.coders.filter(is_virtual=True).first()
             if virtual:
                 accounts = list(virtual.account_set.all())
@@ -562,8 +564,9 @@ class CoderList(BaseModel):
         return coders, accounts
 
     @staticmethod
-    def accounts_annotate(uuids):
-        groups = ListGroup.objects.filter(coder_list__uuid__in=uuids, coder_list__custom_names=True, name__isnull=False)
+    def accounts_annotate(uuids, coder=None):
+        authorized = CoderList.filter_for_coder(coder).filter(uuid__in=uuids)
+        groups = ListGroup.objects.filter(coder_list__in=authorized, coder_list__custom_names=True, name__isnull=False)
         groups = groups.filter(Q(values__account=OuterRef("pk")) | Q(values__coder__account=OuterRef("pk")))
         annotation = Subquery(groups.values("name")[:1])
         return annotation

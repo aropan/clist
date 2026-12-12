@@ -1,13 +1,19 @@
-from django.conf import settings
-from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from datetime import timedelta
 
-from true_coders.models import Coder
+from django.contrib.auth import get_user_model
+from django.test import RequestFactory, TestCase, override_settings
+from django.utils import timezone
+from oauth2_provider.models import AccessToken
+
+from clist.api.common import BaseModelResource
+from clist.models import Contest, Resource
+from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
+from true_coders.models import Coder, Filter
 
 
 @override_settings(
     CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
-    MIDDLEWARE=[m for m in settings.MIDDLEWARE if m != "pyclist.middleware.DebugPermissionOnlyMiddleware"],
+    MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING,
 )
 class CoderApiTest(TestCase):
     def test_list_serializes_coders_with_missing_fields(self):
@@ -33,3 +39,52 @@ class CoderApiTest(TestCase):
                     assert schema.status_code == 200, (schema.status_code, schema.content)
                     properties = schema.json()["models"]["coder"]["properties"]
                     assert properties["display_name"]["required"] is False
+
+    def test_regex_and_default_contest_filters(self):
+        user = get_user_model().objects.create_user("query-viewer")
+        Coder.objects.create(user=user, username=user.username)
+        self.client.force_login(user)
+        resource = Resource(host="query.example", enable=True)
+        Resource.objects.bulk_create([resource])
+        now = timezone.now()
+        contest = Contest.objects.create(
+            resource=resource, title="Example", key="one", start_time=now, end_time=now + timedelta(days=1)
+        )
+        invalid_regex = "(?P<n>Example)"  # Accepted by Python, rejected by PostgreSQL.
+        assert self.client.get("/api/v2/contest/", {"event__iregex": invalid_regex}).status_code == 400
+        assert self.client.get("/api/v2/contest/", {"event__iregex": ""}).status_code == 400
+        response = self.client.get("/api/v2/contest/", {"event__iregex": r"\mExample\M"})
+        assert [row["id"] for row in response.json()["objects"]] == [contest.pk]
+        Filter.objects.create(coder=user.coder, categories=["api"], contest=contest, to_show=False)
+        assert self.client.get("/api/v1/contest/", {"filtered": "true"}).json()["objects"] == []
+
+    def test_session_api_response_cannot_be_loaded_as_jsonp(self):
+        user = get_user_model().objects.create_user("jsonp-viewer")
+        Coder.objects.create(user=user, username=user.username)
+        self.client.force_login(user)
+        response = self.client.get("/api/v4/coder/me/", {"format": "jsonp", "callback": "testCallback"})
+        assert "javascript" not in response.headers["Content-Type"]
+        assert b"testCallback(" not in response.content
+
+    def test_production_errors_hide_exception_details(self):
+        with self.settings(DEBUG=False), self.assertLogs("clist.api.common", level="ERROR"):
+            response = BaseModelResource()._handle_500(
+                RequestFactory().get("/api/v2/contest/"), RuntimeError("internal detail")
+            )
+            assert response.status_code == 500
+            assert b"internal detail" not in response.content
+
+    def test_userless_and_user_bound_bearer_requests(self):
+        expires = timezone.now() + timedelta(days=1)
+        app_token = AccessToken.objects.create(token="fixture-app", expires=expires, scope="read")
+        bearer = {"HTTP_AUTHORIZATION": f"Bearer {app_token.token}"}
+        for version in (1, 4):
+            assert self.client.get(f"/api/v{version}/contest/", {"filtered": "true"}, **bearer).status_code == 400
+        assert self.client.get("/api/v4/coder/me/", **bearer).status_code == 404
+        assert self.client.get("/api/v4/problem/", **bearer).status_code == 200
+        user = get_user_model().objects.create_user("throttle-viewer")
+        Coder.objects.create(user=user, username=user.username, settings={"api_throttle_at": 1})
+        token = AccessToken.objects.create(user=user, token="fixture-user", expires=expires, scope="read")
+        bearer = {"HTTP_AUTHORIZATION": f"Bearer {token.token}"}
+        assert self.client.get("/api/v4/contest/", **bearer).status_code == 200
+        assert self.client.get("/api/v4/contest/", **bearer).status_code == 429

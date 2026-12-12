@@ -23,6 +23,7 @@ from django.http import Http404
 from django.urls import reverse
 from django.utils.timezone import now as timezone_now
 from django_ltree.fields import PathField
+from guardian.shortcuts import get_objects_for_user
 from PIL import Image
 
 from clist.templatetags.extras import get_item, get_problem_key, slug
@@ -582,7 +583,15 @@ class Resource(BaseModel):
 
 
 class BaseContestManager(BaseManager):
-    pass
+    def for_viewer(self, user, *, published_stages=False):
+        allowed = Q(invisible=False)
+        if published_stages:
+            allowed |= Q(stage__isnull=False, n_statistics__gt=0, resource__module__isnull=False)
+        if user.is_authenticated:
+            if user.has_perm("clist.view_contest"):
+                return self.all()
+            allowed |= Q(pk__in=get_objects_for_user(user, "clist.view_contest", self.model, accept_global_perms=False))
+        return self.filter(allowed)
 
 
 class VisibleContestManager(BaseContestManager):
@@ -598,7 +607,7 @@ class SignificantContestManager(VisibleContestManager):
 class OngoingContestManager(SignificantContestManager):
     def get_queryset(self):
         ret = super().get_queryset()
-        ret = Contest.objects.annotate(duration_time=Epoch(F("end_time") - F("start_time"))).filter(
+        ret = ret.annotate(duration_time=Epoch(F("end_time") - F("start_time"))).filter(
             resource__module__isnull=False,
             duration_time__lt=Epoch("resource__module__long_contest_idle"),
             start_time__lt=timezone_now() + timedelta(hours=1),

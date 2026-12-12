@@ -322,11 +322,14 @@ class Command(BaseCommand):
                             params = data.pop("contest_addition_update_params", {})
                             contest_addition_update = data.pop("contest_addition_update", params.pop("update", {}))
                             contest_addition_update_by = data.pop("contest_addition_update_by", params.pop("by", None))
-                            if contest_addition_update or params.get("clear_rating_change"):
+                            if contest_addition_update:
+                                bounded_refresh = (
+                                    account.info and regular_update and not params.get("clear_rating_change")
+                                )
                                 account_update_contest_additions(
                                     account,
                                     contest_addition_update,
-                                    timedelta_limit=timedelta(days=31) if account.info and regular_update else None,
+                                    timedelta_limit=timedelta(days=31) if bounded_refresh else None,
                                     by=contest_addition_update_by,
                                     **params,
                                 )

@@ -2,10 +2,11 @@
 {% lazy_paginate 10,100 statistics using "contest_page" %}
 
 {% for statistic in statistics %}
+{% profile_statistic_values as addition %}
 {% with contest=statistic.contest resource=statistic.contest.resource account_type=statistic.account.get_account_type_display|lower %}
-<tr class="contest{% if statistic.addition.medal %} {{ statistic.addition.medal|lower }}-medal{% endif %}{% if contest.is_running %} success{% endif %}" id="cid-{{ contest.id }}">
+<tr class="contest{% if addition.medal %} {{ addition.medal|lower }}-medal{% endif %}{% if contest.is_running %} success{% endif %}" id="cid-{{ contest.id }}">
     <td class="hidden-xs">
-    {% with division=statistic.addition.division %}
+    {% with division=addition.division %}
     {% with n_total=contest.info.problems.n_statistics|get_item:division|default:contest.n_statistics %}
         {% if n_total and statistic.place_as_int %}
         {% with percent=statistic.place_as_int|multiply:100|divide:n_total %}
@@ -20,10 +21,10 @@
     {% endwith %}
     </td>
     <td class="rank">
-        {% if statistic.addition.url %}<a href="{{ statistic.addition.url }}">{% endif %}
+        {% if addition.url %}<a href="{{ addition.url }}">{% endif %}
         <div data-toggle="tooltip" data-placement="top" data-html="true" title="
             handle: {{ statistic.account.key }}<br/>
-            {% for k, v in statistic.addition.items|sort %}
+            {% for k, v in addition.items|sort %}
                 {% call_method statistic 'is_special_addition_field' k as is_special %}
                 {% if not is_special and v|get_type != 'dict' %}
                     {{ k|lower }}: {{ v }}<br/>
@@ -36,7 +37,7 @@
                 <small class='text-muted'>&mdash;</small>
             {% endif %}
         </div>
-        {% if statistic.addition.url %}</a>{% endif %}
+        {% if addition.url %}</a>{% endif %}
     </td>
 
     <td>
@@ -48,12 +49,12 @@
     </td>
 
     <td>
-        {% with rating_value=resource|get_new_rating_value:statistic.addition with_rating_change=statistics_fields.values|contains:"rating_change"|iffalse %}
+        {% with rating_value=resource|get_new_rating_value:addition with_rating_change=statistics_fields.values|contains:"rating_change"|iffalse %}
         {% if rating_value is None and statistic.rating_prediction.new_rating is not None and contest.is_rated is not False and not has_rating_prediction_field %}
             <span class="rating-prediction-label">{% icon_to "rating_prediction" %}</span>
-            {% include "field_value.html" with statistic=statistic addition=statistic.addition resource=resource field="rating_prediction_new_rating" value=statistic.rating_prediction.new_rating with_rating_change=True %}
+            {% include "field_value.html" with statistic=statistic resource=resource field="rating_prediction_new_rating" value=statistic.rating_prediction.new_rating with_rating_change=True %}
         {% else %}
-            {% include "field_value.html" with statistic=statistic addition=statistic.addition resource=resource field="new_rating" value=rating_value with_rating_change=with_rating_change %}
+            {% include "field_value.html" with statistic=statistic resource=resource field="new_rating" value=rating_value with_rating_change=with_rating_change %}
         {% endif %}
         {% endwith %}
     </td>
@@ -80,9 +81,9 @@
         {% elif field in statistic_fields %}
         {% define statistic|get_item:field as value %}
         {% else %}
-        {% statistic_addition_field request statistic field as value %}
+        {% statistic_addition_field request statistic field addition as value %}
         {% endif %}
-        {% include "field_value.html" with statistic=statistic addition=statistic.addition %}
+        {% include "field_value.html" with statistic=statistic %}
     </td>
     {% endfor %}
     {% endwith %}
@@ -93,8 +94,8 @@
 
         {% if contest.invisible %}<i class="far fa-eye-slash"></i>{% endif %}
         <a href="{% url 'ranking:standings' contest.title|slug contest.pk %}{% if statistic.account.account_type != resource.default_account_type %}?account_type={{ account_type }}{% if not without_findme %}&amp;find_me={{ statistic.pk }}{% endif %}{% elif not without_findme %}?find_me={{ statistic.pk }}{% endif %}">{{ contest.title }}</a>
-        {% if statistic.addition.hack %}
-        {% with hack=statistic.addition.hack %}
+        {% if addition.hack %}
+        {% with hack=addition.hack %}
         <span class="badge progress-bar-warning"{% if hack.title %} data-toggle="tooltip" data-placement="top" title="{{ hack.title|title }}"{% endif %}>
             {{ hack.successful|default:"0" }} : {% if hack.unsuccessful %}-{{ hack.unsuccessful }}{% else %}0{% endif %}
         </span>
@@ -104,7 +105,7 @@
         <a href="{% url 'submissions:submissions' contest.title|slug contest.pk %}?account={{ statistic.account_id }}">{% icon_to "submissions" %}</a>
         {% endif %}
         <span class="problems display-block-xs">
-            {% with problems=statistic.addition.problems %}
+            {% with problems=addition.problems %}
             {% if problems and contest.info.problems %}
               {% for problem in contest|get_division_problems:statistic.addition %}
                 {% with key=problem|get_problem_short  %}

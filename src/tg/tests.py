@@ -266,6 +266,22 @@ class TelegramWebhookCommandTest(SimpleTestCase):
 @override_settings(TELEGRAM_TOKEN="123456:test-token", TELEGRAM_WEBHOOK_SECRET="test-webhook-secret")
 @modify_settings(MIDDLEWARE={"remove": "pyclist.middleware.DebugPermissionOnlyMiddleware"})
 class TelegramPairingTest(TransactionTestCase):
+    def test_delivery_cleanup_preserves_pending_pairings(self):
+        coder = Coder.objects.create(username="delivery")
+        pending = Chat.objects.create(coder=coder)
+        other = Chat.objects.create(coder=coder, chat_id="99")
+        failed = Chat.objects.create(coder=coder, chat_id="42")
+        transport = Mock()
+        transport.request.side_effect = BadRequest("Chat not found")
+        bot = Bot(transport=transport)
+        with pytest.raises(BadRequest):
+            bot.send_message({"text": "test", "chat_id": None})
+        assert set(coder.chat_set.all()) == {pending, other, failed}
+
+        with pytest.raises(BadRequest):
+            bot.send_message({"text": "test", "chat_id": failed.chat_id})
+        assert set(coder.chat_set.all()) == {pending, other}
+
     def pairing_key(self, coder):
         self.client.force_login(coder.user)
         response = self.client.get(reverse("telegram:me"))

@@ -13,6 +13,7 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
+from django.contrib.contenttypes.models import ContentType
 from django.db import connections, models
 from django.db.models import Avg, Case, Count, Exists, F, OuterRef, Prefetch, Q, Subquery, Value, When
 from django.db.models.expressions import RawSQL
@@ -86,6 +87,7 @@ from utils.timetools import parse_datetime
 def standings_list(request, template="standings_list.html"):
     contests = (
         Contest.objects
+        .for_viewer(request.user, published_stages=True)
         .annotate_favorite(request.user)
         .annotate_active_executions()
         .select_related("resource", "stage")
@@ -103,7 +105,6 @@ def standings_list(request, template="standings_list.html"):
 
     switch = request.GET.get("switch")
     if (bool(all_standings) == bool(switch) and switch != "all") or switch == "parsed":
-        contests = contests.filter(Q(invisible=False) | Q(stage__isnull=False))
         contests = contests.filter(n_statistics__gt=0, has_module=True)
         if request.user.is_authenticated:
             contests = contests.filter(coder.get_contest_filter(["list"]))
@@ -844,7 +845,7 @@ def render_standings_paging(contest, statistics, with_detail=True):
         if per_page > len(statistics):
             n_total = len(statistics)
             statistics = statistics[:per_page]
-        statistics = Statistics.objects.filter(pk__in=statistics)
+        statistics = contest.statistics_set.filter(pk__in=statistics)
 
     order = contest.get_statistics_order()
     statistics = statistics.order_by(*order)
@@ -911,6 +912,7 @@ def render_standings_paging(contest, statistics, with_detail=True):
 
 
 def update_standings_socket(contest, statistics):
+    # Shared updates must render without any viewer-specific solution access.
     rendered = render_standings_paging(contest, statistics)
     channel_layer = get_channel_layer()
     context = {
@@ -1167,9 +1169,12 @@ def standings(request, contest, other_contests=None, template="standings.html", 
     with_autoreload = is_optional_yes(request.GET.get("autoreload"))
     if request.user.is_authenticated:
         coder = request.user.coder
-        with_detail = coder.update_or_get_setting("standings_with_detail", with_detail)
-        with_solution = coder.update_or_get_setting("standings_with_solution", with_solution)
-        with_autoreload = coder.update_or_get_setting("standings_with_autoreload", with_autoreload)
+        if with_detail is None:
+            with_detail = coder.settings.get("standings_with_detail")
+        if with_solution is None:
+            with_solution = coder.settings.get("standings_with_solution")
+        if with_autoreload is None:
+            with_autoreload = coder.settings.get("standings_with_autoreload")
     else:
         coder = None
     with_detail = with_detail if with_detail is not None else settings.STANDINGS_WITH_DETAIL_DEFAULT
@@ -1842,7 +1847,7 @@ def standings(request, contest, other_contests=None, template="standings.html", 
     # field_instead_key
     field_instead_key = request.GET.get("field_instead_key")
     if field_instead_key in contest_fields and (view_private_fields or not is_private_field(field_instead_key)):
-        context["field_instead_key"] = f"addition__{field_instead_key}"
+        context["field_instead_key"] = field_instead_key
 
     relative_problem_time = contest.resource.info.get("standings", {}).get("relative_problem_time")
     relative_problem_time = contest.info.get("standings", {}).get("relative_problem_time", relative_problem_time)
@@ -1889,6 +1894,7 @@ def standings(request, contest, other_contests=None, template="standings.html", 
         "division": division,
         "contests_ids": contests_ids,
         "other_contests": other_contests,
+        "contests_by_id": {c.pk: c for c in contests} if other_contests else {},
         "contests_timelines": contests_timelines,
         "statistics": statistics,
         "my_statistics": my_statistics,
@@ -1969,7 +1975,17 @@ def solutions(request, sid, problem_key):
         if is_modal:
             return HttpResponseForbidden()
         return redirect_login(request)
-    statistic = get_object_or_404(Statistics.objects.select_related("account", "contest", "contest__resource"), pk=sid)
+    statistic = get_object_or_404(
+        Statistics.objects.select_related("account", "contest", "contest__resource"),
+        pk=sid,
+        contest__in=Contest.objects.for_viewer(request.user, published_stages=True),
+    )
+    if (
+        not statistic.contest.is_over()
+        and not request.user.is_superuser
+        and not statistic.account.coders.filter(user=request.user).exists()
+    ):
+        return HttpResponseForbidden()
     problems = statistic.addition.get("problems", {})
     if problem_key not in problems:
         return HttpResponseNotFound()
@@ -2021,7 +2037,10 @@ def solutions(request, sid, problem_key):
 def score_history(request, statistic_id):
     is_modal = request.is_ajax()
     qs = Statistics.objects.select_related("account__resource", "contest")
-    qs = qs.filter(addition___score_history__isnull=False)
+    qs = qs.filter(
+        contest__in=Contest.objects.for_viewer(request.user, published_stages=True),
+        addition___score_history__isnull=False,
+    )
     statistic = get_object_or_404(qs, pk=statistic_id)
 
     score_history = statistic.addition["_score_history"]
@@ -2078,7 +2097,10 @@ def score_histories(request, statistic_ids):
     statistic_ids = statistic_ids.split(",")
     is_modal = request.is_ajax()
     qs = Statistics.objects.select_related("account__resource", "contest")
-    qs = qs.filter(addition___score_history__isnull=False)
+    qs = qs.filter(
+        contest__in=Contest.objects.for_viewer(request.user, published_stages=True),
+        addition___score_history__isnull=False,
+    )
     statistics = qs.filter(pk__in=statistic_ids)
 
     statistic = statistics.first()
@@ -2531,40 +2553,46 @@ def virtual_start(request, template="virtual_start.html"):
     coder = request.as_coder or request.user.coder
     context = {"navbar_admin_model": VirtualStart}
     params = context.setdefault("params", {})
-    resource = request.GET.get("resource")
+    resource = request.POST.get("resource", request.GET.get("resource"))
     virtual_starts = VirtualStart.filter_by_content_type(Contest).filter(coder=coder).order_by("-start_time")
     if resource:
         resource = Resource.get_object(resource)
         params["resources"] = [resource]
         virtual_starts = virtual_starts.filter(contest__resource=resource)
-    contest = request.GET.get("contest")
-    if (contest == "auto" or not contest) and resource:
-        contest = resource.contest_set.filter(start_time__lt=timezone.now(), stage__isnull=True, invisible=False)
-        contest = contest.annotate(disabled=VirtualStart.contests_filter(coder))
-        contest = contest.order_by("-start_time").first()
-        if contest and contest.disabled:
-            contest = None
-    elif contest and contest.isdigit():
-        contest = Contest.objects.get(pk=contest)
+    contest = request.POST.get("contest", request.GET.get("contest"))
+    starting = request.POST.get("action") == "start"
+    started_contests = Contest.visible.filter(start_time__lt=timezone.now()).annotate(
+        disabled=VirtualStart.contests_filter(coder)
+    )
+    if not contest or contest == "auto":
+        if starting:
+            return HttpResponseBadRequest("Select a contest to start")
+        contest = started_contests.filter(resource=resource).order_by("-start_time").first() if resource else None
+    elif contest.isdigit():
+        contest = get_object_or_404(started_contests, pk=contest)
         if resource and contest.resource_id != resource.id:
             return allowed_redirect(url_transform(request, contest=None, with_remove=True))
-    elif contest:
+    else:
         return HttpResponseBadRequest("Invalid contest")
-    if contest:
+    if contest and not contest.disabled:
         params["contests"] = [contest]
 
-    action = request.GET.get("action")
-    if action == "start":
+    if starting:
         if request.as_coder:
             return HttpResponseForbidden("You cannot start virtual participation as another coder")
         return_redirect = allowed_redirect(url_transform(request, action=None, with_remove=True))
-        if not contest:
-            request.logger.error("No contest to start")
+        if contest.disabled:
+            request.logger.error("This contest is no longer available for virtual participation")
             return return_redirect
-        if VirtualStart.objects.filter(coder=coder, contest=contest).exists():
+        _, created = VirtualStart.objects.get_or_create(
+            coder=coder,
+            content_type=ContentType.objects.get_for_model(contest),
+            object_id=contest.pk,
+            defaults={"start_time": timezone.now()},
+        )
+        if not created:
             request.logger.error("Already started")
             return return_redirect
-        VirtualStart.objects.create(coder=coder, entity=contest, start_time=timezone.now())
         return redirect(contest.url)
 
     context["virtual_starts"] = virtual_starts

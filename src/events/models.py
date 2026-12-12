@@ -73,7 +73,7 @@ class ParticipantManager(models.Manager):
 class Participant(BaseModel):
     coder = models.ForeignKey(Coder, null=True, blank=True, on_delete=models.CASCADE)
     event = models.ForeignKey(Event, on_delete=models.CASCADE)
-    team = models.ForeignKey("Team", related_name="participants", null=True, blank=True, on_delete=models.CASCADE)
+    team = models.ForeignKey("Team", related_name="participants", null=True, blank=True, on_delete=models.SET_NULL)
     first_name = models.CharField(max_length=255, blank=True)
     last_name = models.CharField(max_length=255, blank=True)
     first_name_native = models.CharField(max_length=255, blank=True)

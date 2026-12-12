@@ -57,6 +57,11 @@ class OAuth20Authentication(Authentication):
             log.error("OAuth authentication failed (%s).", type(error).__name__)
             return False
 
+    def get_identifier(self, request):
+        if request.user.is_authenticated:
+            return request.user.get_username()
+        return super().get_identifier(request)
+
     def verify_access_token(self, key, request, **kwargs):
         token_checksum = hashlib.sha256(key.encode("utf-8")).hexdigest()
         try:

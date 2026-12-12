@@ -2,10 +2,23 @@ import functools
 import operator
 import re
 
+from django.core.exceptions import ValidationError
+from django.db import DataError, connection, transaction
 from django.db.models import Q
 from sql_util.utils import Exists
 
 from utils.timetools import parse_datetime
+
+
+def validate_query_regex(regex):
+    if not isinstance(regex, str) or not regex:
+        raise ValidationError("A regular expression is required")
+    try:
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute("SELECT '' ~ %s", [regex])
+    except (DataError, ValueError) as error:
+        raise ValidationError("Invalid regular expression") from error
+    return regex
 
 
 def verify_regex(regex, logger=None):
@@ -69,7 +82,8 @@ def get_iregex_filter(
                                 r = verify_regex(r, logger=logger)
                             n_exists += 1
                             field = f"exists{n_exists}"
-                            queryset = queryset.annotate(**{field: Exists(exists, filter=Q(**{fs[0]: r}))})
+                            exists_filter = Q(**{fs[0]: r}) & mapped.get("filter", Q())
+                            queryset = queryset.annotate(**{field: Exists(exists, filter=exists_filter)})
                             fs = [field]
                             r = True
                     except Exception as e:

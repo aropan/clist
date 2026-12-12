@@ -43,6 +43,7 @@ from clist.templatetags.extras import (
     get_custom_country,
     get_geo_country_code,
     get_new_rating_value,
+    title_field_div,
 )
 from clist.views import get_view_contests
 from pyclist.indexes import GinIndexTrgrmOps
@@ -95,6 +96,9 @@ class CountryTemplateTagsTest(SimpleTestCase):
 
 
 class StandingsFormattingTest(SimpleTestCase):
+    def test_column_title_escapes_markup(self):
+        assert title_field_div("_first_<name>_") == "<div>First</div><div>&lt;Name&gt;</div>"
+
     def test_format_score_reuses_request_cache(self):
         cache = {}
         with mock.patch("clist.templatetags.extras.scoreformat", return_value="formatted") as scoreformat:

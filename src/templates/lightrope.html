@@ -23,7 +23,7 @@
       }
       update_timer = setTimeout(
         function() {
-          $.post('/', {'lightrope': value}).fail(function (response) {
+          $.post("{% url 'lightrope' %}", {'lightrope': value}).fail(function (response) {
             log_ajax_error(response)
           })
         },

@@ -2,6 +2,7 @@ from typing import ClassVar
 
 from pytimeparse.timeparse import timeparse
 from tastypie import fields
+from tastypie.exceptions import BadRequest
 from tastypie.resources import ALL_WITH_RELATIONS
 
 from clist.api.common import BaseModelResource
@@ -73,7 +74,7 @@ class ContestResource(BaseModelResource):
         filters = filters or {}
 
         filtered = filters.pop("filtered", None)
-        category = filters.pop("category", "api")
+        category = filters.pop("category", ["api"])
 
         filters = super().build_filters(filters, *args, **kwargs)
 
@@ -98,8 +99,11 @@ class ContestResource(BaseModelResource):
 
         query_set = super().apply_filters(request, applicable_filters)
 
-        if filtered is not None and request.user:
-            filter_ = request.user.coder.get_contest_filter([category])
+        if filtered is not None:
+            coder = getattr(request.user, "coder", None)
+            if coder is None:
+                raise BadRequest("A coder profile is required for filtered contests")
+            filter_ = coder.get_contest_filter([category])
             if not filtered:
                 filter_ = ~filter_
             query_set = query_set.filter(filter_)

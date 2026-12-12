@@ -1,8 +1,9 @@
 import pytest
 from django.test import TestCase
+from django.utils import timezone
 
-from clist.models import Resource
-from ranking.models import Account, AccountRenaming
+from clist.models import Contest, Resource
+from ranking.models import Account, AccountRenaming, Statistics
 from ranking.utils import rename_account
 
 
@@ -34,6 +35,64 @@ class RenameAccountStateTest(TestCase):
     def setUpTestData(cls):
         cls.resource = Resource(host="rename-state.example", enable=True)
         Resource.objects.bulk_create([cls.resource])
+
+    def test_merge_counts_surviving_results_and_distinct_writer_links(self):
+        now = timezone.now()
+        common, other = [
+            Contest.objects.create(resource=self.resource, key=key, title=key, start_time=now, end_time=now)
+            for key in ("common", "other")
+        ]
+        cases = (
+            (
+                "disjoint",
+                (("old", common, False, "gold", 2), ("new", other, False, "silver", 5)),
+                {(common.pk, "gold"), (other.pk, "silver")},
+                2,
+                7,
+            ),
+            (
+                "overlap",
+                (("old", common, False, "gold", 2), ("new", common, False, "silver", 5)),
+                {(common.pk, "silver")},
+                1,
+                5,
+            ),
+            (
+                "mixed",
+                (
+                    ("old", common, False, "gold", 2),
+                    ("new", common, True, "silver", 5),
+                    ("old", other, True, "bronze", 3),
+                ),
+                {(common.pk, "gold"), (other.pk, "bronze")},
+                1,
+                5,
+            ),
+        )
+        for name, rows, expected, n_contests, total in cases:
+            with self.subTest(scenario=name):
+                accounts = {
+                    key: Account.objects.create(resource=self.resource, key=f"{key}-{name}") for key in ("old", "new")
+                }
+                for key, contest, skipped, medal, score in rows:
+                    Statistics.objects.create(
+                        account=accounts[key],
+                        contest=contest,
+                        resource=self.resource,
+                        skip_in_stats=skipped,
+                        solving=score,
+                        addition={"medal": medal, "problems": {str(i): {"result": "+"} for i in range(score)}},
+                    )
+                    contest.writers.add(accounts[key])
+
+                merged = rename_account(accounts["old"], accounts["new"])
+                merged.refresh_from_db()
+                assert set(merged.statistics_set.values_list("contest_id", "addition__medal")) == expected
+                assert merged.n_contests == n_contests
+                assert merged.n_medals == len(expected)
+                assert merged.n_writers == len(expected)
+                assert merged.solving == merged.total_solving == total
+                assert merged.n_solved == merged.n_total_solved == total
 
     def test_deleted_source_does_not_change_target_state_or_rating(self):
         for index, deleted in enumerate((None, False)):

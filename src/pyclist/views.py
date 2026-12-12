@@ -14,7 +14,7 @@ from django.core.exceptions import FieldError, ValidationError
 from django.db import IntegrityError, OperationalError, connections, router, transaction
 from django.db.models import Q
 from django.db.models.deletion import Collector
-from django.http import HttpResponseBadRequest, HttpResponseRedirect, JsonResponse
+from django.http import HttpResponse, HttpResponseBadRequest, HttpResponseRedirect, JsonResponse
 from django.urls import NoReverseMatch, reverse
 from django.utils.timezone import now
 from django.views.decorators.http import require_http_methods
@@ -25,6 +25,19 @@ from pyclist.decorators import context_pagination, extra_context_without_paginat
 from utils.chart import make_chart
 from utils.db import get_order_by
 from utils.timetools import parse_duration
+
+
+@require_http_methods(["POST"])
+def lightrope(request):
+    value = request.POST.get("lightrope")
+    if value not in {"on", "off", "disable"}:
+        return HttpResponseBadRequest("Invalid lightrope preference")
+    request.session["lightrope"] = value
+    coder = getattr(request.user, "coder", None)
+    if coder and coder.settings.get("lightrope") != value:
+        coder.settings["lightrope"] = value
+        coder.save(update_fields=["settings"])
+    return HttpResponse("ok")
 
 
 def create_field_to_select(**kwargs):

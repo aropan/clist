@@ -298,19 +298,21 @@ def main(request, party=None):
 
     time_format = get_timeformat(request)
 
-    action = request.GET.get("action")
+    action = request.POST.get("action")
     if action is not None:
-        if request.as_coder:
+        if request.as_coder or not request.user.is_authenticated:
             return HttpResponseBadRequest("forbidden")
         if action == "party-contest-toggle" and request.user.is_authenticated:
-            party = get_object_or_404(Party.objects.for_user(request.user), slug=request.GET.get("party"), author=coder)
-            contest = get_object_or_404(Contest, pk=request.GET.get("pk"))
+            party = get_object_or_404(
+                Party.objects.for_user(request.user), slug=request.POST.get("party"), author=coder
+            )
+            contest = get_object_or_404(Contest, pk=request.POST.get("pk"))
             rating, created = Rating.objects.get_or_create(contest=contest, party=party)
             if not created:
                 rating.delete()
             return HttpResponse("ok")
         if action == "hide-contest-toggle":
-            contest = get_object_or_404(Contest, pk=request.GET.get("pk"))
+            contest = get_object_or_404(Contest, pk=request.POST.get("pk"))
             filt, created = Filter.objects.get_or_create(coder=coder, contest=contest, to_show=False)
             if not created:
                 filt.delete()
@@ -819,7 +821,7 @@ def resource(request, resource, template="resource.html", extra_context=None):
     if list_uuids:
         accounts_filter = CoderList.accounts_filter(list_uuids, coder=coder, logger=request.logger)
         accounts = accounts.filter(accounts_filter)
-        accounts_annotate = CoderList.accounts_annotate(list_uuids)
+        accounts_annotate = CoderList.accounts_annotate(list_uuids, coder=coder)
         accounts = accounts.annotate(value_instead_key=accounts_annotate)
         mute_country_rating = True
         has_requested_account_filters = True
@@ -992,15 +994,17 @@ def resources_dumpdata(request):
 ))
 @context_pagination()
 def problems(request, template="problems.html"):
-    contests = [r for r in request.GET.getlist("contest") if r]
-    problems = Problem.objects if contests else Problem.visible_objects
+    contest_ids = [r for r in request.GET.getlist("contest") if r]
+    visible_contests = Contest.objects.for_viewer(request.user, published_stages=True)
+    contests = list(visible_contests.filter(pk__in=contest_ids)) if contest_ids else []
+    problems = Problem.objects if contests and request.user.has_perm("clist.view_problem") else Problem.visible_objects
 
     problems = problems.annotate_favorite(request.user).annotate_note(request.user)
     problems = problems.select_related("resource", "resource__module")
-    problems_contests = Contest.objects.order_by("invisible", "-end_time", "-id")
+    problems_contests = visible_contests.order_by("invisible", "-end_time", "-id")
     problems = problems.prefetch_related(Prefetch("contests", queryset=problems_contests))
     problems = problems.prefetch_related("tags")
-    problems = problems.annotate(min_contest_id=SubqueryMin("contests__id"))
+    problems = problems.annotate(min_contest_id=SubqueryMin("contests__id", filter=Q(contest__in=visible_contests)))
     problems = problems.annotate(date=F("time"))
     problems = problems.order_by(F("time").desc(nulls_last=True), "-min_contest_id", "rating", "index", "short")
 
@@ -1047,6 +1051,7 @@ def problems(request, template="problems.html"):
 
     if participation := request.GET.get("participation"):
         participation_operator, participation_contests = get_participation_contests(request, participation)
+        participation_contests = participation_contests.filter(pk__in=visible_contests)
         problems = getattr(problems, participation_operator)(contests__in=participation_contests)
 
     show_tags_value = str(request.GET.get("show_tags", "")).lower()
@@ -1065,10 +1070,19 @@ def problems(request, template="problems.html"):
                 "key": {"fields": ["key__iexact"]},
                 "index": {"fields": ["index"]},
                 "short": {"fields": ["short"]},
-                "contest": {"fields": ["contest__title__iregex"], "exists": "contests"},
+                "contest": {
+                    "fields": ["contest__title__iregex"],
+                    "exists": "contests",
+                    "filter": Q(contest__in=visible_contests),
+                },
                 "resource": {"fields": ["resource__host__iregex"]},
                 "tag": {"fields": ["problemtag__name"], "exists": "tags"},
-                "cid": {"fields": ["contest__pk"], "exists": "contests", "func": lambda v: int(v)},
+                "cid": {
+                    "fields": ["contest__pk"],
+                    "exists": "contests",
+                    "func": int,
+                    "filter": Q(contest__in=visible_contests),
+                },
                 "rid": {"fields": ["resource_id"], "func": lambda v: int(v)},
                 "pid": {"fields": ["id"], "func": lambda v: int(v)},
                 "n_accepted": {"fields": ["n_accepted"]},
@@ -1090,10 +1104,9 @@ def problems(request, template="problems.html"):
             problem_rating_accounts = problem_rating_accounts.filter(resource__in=resources)
 
     contest_problems = None
-    if contests:
+    if contest_ids:
         problems = problems.annotate(has_contests=Exists("contests", filter=Q(contest__in=contests)))
         problems = problems.filter(Q(has_contests=True) | Q(contest__in=contests))
-        contests = list(Contest.objects.filter(pk__in=contests))
         if len(contests) == 1:
             contest_problems = {}
             for problem in contests[0].full_problems_list:
@@ -1106,14 +1119,14 @@ def problems(request, template="problems.html"):
     series = request.get_filtered_list("series")
     if series:
         series = list(ContestSeries.objects.filter(slug__in=series))
-        problems = problems.filter(contest__series__in=series)
+        problems = problems.filter(contest__in=visible_contests.filter(series__in=series))
 
     if len(resources) == 1:
         selected_resource = resources[0]
     elif len(contests) == 1:
         selected_resource = contests[0].resource
     elif len(series) == 1:
-        selected_resource = Resource.objects.filter(contest__series__in=series).first()
+        selected_resource = Resource.objects.filter(contest__in=visible_contests.filter(series__in=series)).first()
     else:
         selected_resource = None
 

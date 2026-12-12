@@ -140,8 +140,6 @@ INSTALLED_APPS = (
 
 MIDDLEWARE = (
     "pyclist.middleware.CompressionMiddleware",
-    "django.middleware.gzip.GZipMiddleware",
-    "django_brotli.middleware.BrotliMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.locale.LocaleMiddleware",
@@ -160,7 +158,6 @@ MIDDLEWARE = (
     "pyclist.middleware.ForbidPostPaginationMiddleware",
     "pyclist.middleware.RedirectMiddleware",
     "pyclist.middleware.SetAsCoder",
-    "pyclist.middleware.Lightrope",
     "pyclist.middleware.StatementTimeoutMiddleware",
 )
 
@@ -354,7 +351,7 @@ MEDIA_URL = "/media/"
 MEDIA_ROOT = os.path.join(BASE_DIR, "mediafiles")
 MEDIA_SIZES_PATHDIR = "sizes/"
 
-TASTYPIE_DEFAULT_FORMATS = ["json", "jsonp", "yaml", "xml", "plist"]
+TASTYPIE_DEFAULT_FORMATS = ["json", "yaml", "xml", "plist"]
 
 HIGHLIGHT_STYLES_FOLDER = os.path.join(REPO_STATIC_ROOT, "highlight/styles")
 HIGHLIGHT_STYLE_SUFFIX = ".min.css"

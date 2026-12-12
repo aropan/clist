@@ -130,7 +130,7 @@
                         <li><a href="{% url 'clist:links' %}"><i class="fas fa-link"></i>&nbsp;Links</a></li>
                         {% if user.is_authenticated %}
                         <li role="separator" class="divider"></li>
-                        <li><a href="{% url 'auth:logout' %}"><i class="fa fa-sign-out-alt"></i> Log out</a></li>
+                        <li><form method="post" action="{% url 'auth:logout' %}">{% csrf_token %}<button class="btn btn-link" type="submit"><i class="fa fa-sign-out-alt"></i> Log out</button></form></li>
                         {% endif %}
                     </ul>
                 </li>

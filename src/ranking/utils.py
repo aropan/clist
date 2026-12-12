@@ -302,8 +302,9 @@ def account_update_contest_additions(
         fields = [fields]
 
     base_qs = Statistics.objects.filter(account=account)
-    if timedelta_limit is not None and not clear_rating_change:
-        base_qs.filter(modified__lte=timezone.now() - timedelta_limit)
+    modified_since = None
+    if timedelta_limit is not None:
+        modified_since = timezone.now() - timedelta_limit
 
     grouped_contest_keys = defaultdict(list)
     for contest_key, update in contest_addition_update.items():
@@ -313,6 +314,7 @@ def account_update_contest_additions(
 
     iteration = 0
     renaming_contest_keys = set(contest_keys)
+    # An empty update can mean that the parser did not receive rating history.
     while contest_keys:
         iteration += 1
 
@@ -321,6 +323,8 @@ def account_update_contest_additions(
 
         if clear_rating_change:
             qs_clear = base_qs.exclude(condition)
+            if modified_since is not None:
+                qs_clear = qs_clear.filter(modified__gte=modified_since)
             qs_clear = qs_clear.filter(
                 Q(addition__rating_change__isnull=False)
                 | Q(addition__new_rating__isnull=False)
@@ -334,10 +338,22 @@ def account_update_contest_additions(
                 s.save(update_fields=["addition"])
             clear_rating_change = False
 
-        stat_qs = base_qs.filter(condition).select_related("contest")
+        stat_qs = base_qs.filter(condition)
+        if modified_since is not None:
+            # Older participations still resolve contest keys for rename and missing-rank checks.
+            contest_fields = [f"contest__{field}" for field in fields]
+            old_rows = stat_qs.filter(modified__lt=modified_since).values_list(*contest_fields)
+            for row in old_rows:
+                for key in row:
+                    if key in contest_keys:
+                        group = contest_addition_update[key].get("_group")
+                        matched_keys = grouped_contest_keys.pop(group, [key])
+                        contest_keys.difference_update(matched_keys)
+                        renaming_contest_keys.difference_update(matched_keys)
+            stat_qs = stat_qs.filter(modified__gte=modified_since)
 
         total = 0
-        for stat in stat_qs:
+        for stat in stat_qs.select_related("contest"):
             contest = stat.contest
             for field in fields:
                 key = get_item(contest, field)
@@ -707,8 +723,10 @@ def update_stage(self):
                     if scoring["name"] == "general":
                         if rank is None:
                             continue
-                        score_factor = stat.solving / max_solving if scoring.get("use_score_factor", True) else 1
-                        rank_factor = (n_effective - rank + 1) / n_effective
+                        score_factor = 1
+                        if scoring.get("use_score_factor", True):
+                            score_factor = stat.solving / max_solving if max_solving else 0
+                        rank_factor = (n_effective - rank + 1) / n_effective if n_effective else 0
                         norm_score = scoring["factor"] * score_factor * rank_factor
                         score += norm_score
                         stage_values["score_factor"] = score_factor

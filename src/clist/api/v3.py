@@ -116,7 +116,7 @@ class CoderResource(BaseModelResource):
         me = applicable_filters.pop("me", None)
         qs = super().apply_filters(request, applicable_filters)
         if me:
-            qs = qs.filter(pk=request.user.coder.pk)
+            qs = qs.filter(user=request.user) if request.user.is_authenticated else qs.none()
         qs = qs.select_related("user")
 
         fake_bundle = type("obj", (object,), {"request": request})

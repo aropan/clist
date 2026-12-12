@@ -14,6 +14,7 @@
 
 {% with statistic_id=statistic.id statistic_my_stat=statistic.my_stat statistic_floating=statistic.floating statistic_virtual_start=statistic.virtual_start %}
 {% with addition=statistic.addition_replacement|default:statistic.addition place=statistic.addition_replacement.place|default:statistic.place|default:unspecified_place %}
+{% standings_column_values addition as column_values %}
 {% if statistic_my_stat and statistic_floating and not rev %}{% include "standings_paging_next.html" %}{% endif %}
 <tr
     class="stat-cell {{ statistic_id }}{% if statistic_my_stat %} my-stat info starred{% endif %}{% if statistic_floating %} floating hidden{% endif %}{% if statistic_id == find_me %} find-me-row info starred{% endif %}{% if versus_statistic_id == statistic_id %} success{% endif %}{% if statistic_virtual_start %} info starred virtual-start-statistic{% endif %}"
@@ -147,7 +148,7 @@ data-place="{{ place }}"
   {% elif field in statistic_fields %}
   {% define statistic|get_item:field as value %}
   {% else %}
-  {% define addition|get_item:field as value %}
+  {% define column_values|get_item:field as value %}
   {% endif %}
   <td{% if field in resource.RATING_FIELDS %} class="rating-cell"{% else %} class="addition-{{ field }}-cell"{% endif %}>
     <span{% if field == 'advance' and advance_medal %} class="trophy {{ advance_medal|lower }}-trophy"{% endif %}>

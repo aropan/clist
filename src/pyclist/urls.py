@@ -10,7 +10,7 @@ from django.views.generic import RedirectView, TemplateView
 
 from pyclist.paths import TELEGRAM_ROUTE_PREFIX
 from pyclist.sitemaps import sitemaps
-from pyclist.views import change_debug_toolbar, change_environment, charts
+from pyclist.views import change_debug_toolbar, change_environment, charts, lightrope
 
 admin.autodiscover()
 
@@ -24,6 +24,7 @@ urlpatterns = [
     re_path(r"", include("notification.urls")),
     re_path(r"", include("submissions.urls")),
     re_path(r"", include("donation.urls")),
+    path("preferences/lightrope/", lightrope, name="lightrope"),
     re_path(r"charts/", charts, name="charts"),
     re_path(r"change-environment/", change_environment, name="change_environment"),
     re_path(r"change-debug-toolbar/", change_debug_toolbar, name="change_debug_toolbar"),

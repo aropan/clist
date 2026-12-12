@@ -3,7 +3,6 @@ from urllib.parse import parse_qs
 from asgiref.sync import sync_to_async
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
-from django.shortcuts import get_object_or_404
 
 from clist.models import Contest
 from logify.access import can_view_live_event_log, serialize_live_event_log
@@ -12,8 +11,8 @@ from logify.models import EventLog
 
 
 @database_sync_to_async
-def get_contest(pk):
-    return get_object_or_404(Contest, pk=pk)
+def get_contest(user, pk):
+    return Contest.objects.for_viewer(user, published_stages=True).filter(pk=pk).first()
 
 
 @database_sync_to_async
@@ -29,15 +28,23 @@ def get_live_event_log(user, pk):
 
 class ContestConsumer(AsyncJsonWebsocketConsumer):
     async def connect(self):
-        params = parse_qs(self.scope["query_string"].decode())
-        self.contest = await get_contest(pk=params["pk"][0])
-        self.user = self.scope["user"]
+        try:
+            pk = int(parse_qs(self.scope["query_string"].decode())["pk"][0])
+        except KeyError, ValueError:
+            await self.close(code=4400)
+            return
+        self.contest = await get_contest(self.scope["user"], pk)
+        if self.contest is None:
+            await self.close(code=4404)
+            return
 
         await self.channel_layer.group_add(self.group_name, self.channel_name)
+        self.joined = True
         await self.accept()
 
     async def disconnect(self, close_code):
-        await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        if getattr(self, "joined", False):
+            await self.channel_layer.group_discard(self.group_name, self.channel_name)
 
     @property
     def group_name(self):
