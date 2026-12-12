@@ -13,7 +13,7 @@ from lxml import etree
 from clist.templatetags.extras import as_number, slug
 from logify import live as tqdm
 from ranking.management.modules.common import LOG, REQ, BaseModule, parsed_table
-from ranking.management.modules.excepts import ExceptionParseStandings, FailOnGetResponse
+from ranking.management.modules.excepts import ExceptionParseAccounts, ExceptionParseStandings, FailOnGetResponse
 
 
 class Statistic(BaseModule):
@@ -324,8 +324,12 @@ class Statistic(BaseModule):
                     return user, None, None
                 return user, False, None
 
-            tables = re.findall(r"<table[^>]*>.*?</table>", page, re.DOTALL)
-            t = parsed_table.ParsedTable(html=tables[-1])
+            table = parsed_table.ParsedTable(
+                html=page,
+                xpath="//table[.//th[normalize-space()='Contest'] and .//th[normalize-space()='Rating']]//tr",
+            )
+            if not table.table:
+                raise ExceptionParseAccounts("Missing ratings table on Toph profile")
             ratings = {}
             info = {}
             for url in etree.HTML(page).xpath("//link[@rel='canonical']/@href"):
@@ -334,7 +338,7 @@ class Statistic(BaseModule):
                 if match and match.group("username").lower() == user.lower():
                     info["_canonical_key"] = match.group("username")
                     break
-            for row in t:
+            for row in table:
                 href = row["Contest"].column.node.xpath(".//a/@href")[0]
                 key = href.rstrip("/").split("/")[-1]
                 rating = int(row["Rating"].value)
