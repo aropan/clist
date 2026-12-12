@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 
-import json
-import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor as PoolExecutor
 from datetime import timedelta
 
-from ranking.management.modules.common import REQ, BaseModule
-from ranking.management.modules.excepts import ExceptionParseStandings
+from clist.templatetags.extras import get_item
+from ranking.management.modules.common import REQ, BaseModule, get_json_script
+from ranking.management.modules.excepts import ExceptionParseAccounts, ExceptionParseStandings
 from utils.ratelimiter import RateLimiter
 
 
@@ -101,22 +100,24 @@ class Statistic(BaseModule):
         def fetch_profile(handle):
             profile_url = resource.profile_url.format(account=handle)
             profile_page = REQ.get(profile_url, n_attempts=3)
-            search_result = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(?P<json>[^<]*)</script>', profile_page)
-            profile_data = json.loads(search_result.group("json"))
-            profile_data = profile_data["props"]["pageProps"]
+            profile_data = get_item(get_json_script(profile_page, "__NEXT_DATA__"), "props.pageProps")
+            if not isinstance(profile_data, dict) or "user" not in profile_data:
+                raise ExceptionParseAccounts("Missing solved.ac Arena profile data")
             data = profile_data["user"]
             if data is None:
                 return True, None
+            history = get_item(profile_data, "contests.items")
+            if not isinstance(data, dict) or "profileImageUrl" not in data or not isinstance(history, list):
+                raise ExceptionParseAccounts("Incomplete solved.ac Arena profile data")
             if "arenaRating" in data:
                 data["rating"] = data["arenaRating"]
             data["avatar_url"] = (
                 data.pop("profileImageUrl") or "https://static.solved.ac/misc/360x360/default_profile.png"
             )
-            history = profile_data["contests"]["items"]
             return data, history
 
         with PoolExecutor(max_workers=8) as executor:
-            profiles = executor.map(fetch_profile, users)
+            profiles = executor.map(fetch_profile, users, buffersize=8)
             for _user, (data, history) in zip(users, profiles):
                 if pbar:
                     pbar.update()

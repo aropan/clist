@@ -14,6 +14,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 
 import pytz
+from lxml import etree
 
 from clist.templatetags.extras import as_number, get_item
 from ranking.management.modules.excepts import ExceptionParseStandings
@@ -41,6 +42,19 @@ DOT = "."
 UNCHANGED = "__unchanged__"
 
 LOG = logging.getLogger("ranking.management.modules")
+
+
+def get_json_script(page, script_id):
+    document = etree.HTML(page)
+    if document is None:
+        return None
+    scripts = document.xpath("//script[@id=$id]/text()", id=script_id)
+    if not scripts:
+        return None
+    try:
+        return json.loads(scripts[0])
+    except ValueError, RecursionError:
+        return None
 
 
 def apply_result_additions(

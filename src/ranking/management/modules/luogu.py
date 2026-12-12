@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 
 import json
-import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor as PoolExecutor
+from datetime import timedelta
 from urllib.parse import urljoin
 
 from clist.templatetags.extras import camel_to_snake, get_item
-from ranking.management.modules.common import REQ, BaseModule
+from ranking.management.modules.common import REQ, BaseModule, get_json_script
 from ranking.management.modules.excepts import ExceptionParseStandings, FailOnGetResponse
 from utils.ratelimiter import RateLimiter
 
@@ -202,10 +202,11 @@ class Statistic(BaseModule):
                 page = Statistic._get(url)
             except FailOnGetResponse:
                 return False
-            match = re.search(r'<script[^>]*id="lentille-context"[^>]*>(?P<data>[^<]*)</script>', page)
-            data = json.loads(match.group("data"))
+            data = get_json_script(page, "lentille-context")
+            user_data = get_item(data, "data.user")
+            if not isinstance(user_data, dict) or not user_data:
+                return None
             ret["ratings"] = get_item(data, "data.elo") or []
-            user_data = get_item(data, "data.user") or {}
             if user_data.get("uid") is not None:
                 ret["_canonical_key"] = str(user_data["uid"])
 
@@ -225,11 +226,11 @@ class Statistic(BaseModule):
             for user, data in zip(users, profiles):
                 if pbar:
                     pbar.update()
-                if not data:
-                    if data is None:
-                        yield {"delete": True}
-                    else:
-                        yield {"skip": True}
+                if data is None:
+                    yield {"skip": True, "delta": timedelta(days=1)}
+                    continue
+                if data is False:
+                    yield {"skip": True}
                     continue
 
                 assert user == data.pop("username")
