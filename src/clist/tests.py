@@ -1,8 +1,10 @@
 import io
 import json
+import logging
 import os
 import tempfile
 from datetime import timedelta
+from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -1090,39 +1092,51 @@ class EstimatedCountPaginatorTest(TestCase):
 
 class CheckScheduleParsingTestCase(TestCase):
     def setUp(self):
-        # Resource.save() fetches the favicon over the network when icon_file is empty
         patcher = mock.patch.object(Resource, "update_icon")
         patcher.start()
         self.addCleanup(patcher.stop)
 
-        self.now = timezone.now()
-        # Create an enabled resource
+        self.now = timezone.now().replace(microsecond=0)
         self.enabled_resource = Resource.objects.create(
-            host="enabled.example.com",
-            enable=True,
-            url="https://enabled.example.com/",
+            host="enabled.example.com", enable=True, url="https://enabled.example.com/"
         )
-        # Create a disabled resource
         self.disabled_resource = Resource.objects.create(
-            host="disabled.example.com",
-            enable=False,
-            url="https://disabled.example.com/",
+            host="disabled.example.com", enable=False, url="https://disabled.example.com/"
         )
+        self.zero_warning = f"{self.enabled_resource.host}: no contests parsed"
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.stats_file = Path(temp_dir.name) / "stats.json"
+        self.cache_file = Path(temp_dir.name) / "cache.yaml"
 
-        # Create temporary files
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.stats_file = os.path.join(self.temp_dir.name, "stats.json")
-        self.cache_file = os.path.join(self.temp_dir.name, "cache.yaml")
+    def _seed_cache(self, **state):
+        self.cache_file.write_text(yaml.safe_dump({"resources": {self.enabled_resource.pk: state}}), encoding="utf-8")
 
-        # Set up a dummy stats JSON
-        self.stats_data = {
-            "finished_at": int(self.now.timestamp()),
+    def _create_contest(self, key, start_hours, end_hours, *, updated_hours=0, is_auto_added=True):
+        contest = Contest.objects.create(
+            resource=self.enabled_resource,
+            title=key,
+            key=key,
+            host=self.enabled_resource.host,
+            url=f"{self.enabled_resource.url}{key}",
+            start_time=self.now + timedelta(hours=start_hours),
+            end_time=self.now + timedelta(hours=end_hours),
+            duration_in_secs=(end_hours - start_hours) * 3600,
+            is_auto_added=is_auto_added,
+        )
+        Contest.objects.filter(pk=contest.pk).update(auto_updated=self.now + timedelta(hours=updated_hours))
+        return contest
+
+    def _check(self, *, parsed=0, upserted=0, now=None, finished_at=None, dryrun=True, **options):
+        now = now or self.now
+        stats = {
+            "finished_at": int((finished_at or now).timestamp()),
             "resources": [
                 {
                     "rid": self.enabled_resource.pk,
                     "host": self.enabled_resource.host,
-                    "n_contests_parsed": 10,
-                    "n_contests_upserted": 2,
+                    "n_contests_parsed": parsed,
+                    "n_contests_upserted": upserted,
                 },
                 {
                     "rid": self.disabled_resource.pk,
@@ -1132,116 +1146,77 @@ class CheckScheduleParsingTestCase(TestCase):
                 },
             ],
         }
-        with open(self.stats_file, "w", encoding="utf-8") as f:
-            json.dump(self.stats_data, f)
+        self.stats_file.write_text(json.dumps(stats), encoding="utf-8")
+        with (
+            mock.patch("clist.management.commands.check_schedule_parsing.timezone.now", return_value=now),
+            mock.patch("clist.management.commands.check_schedule_parsing.Bot") as bot,
+            self.assertLogs("clist.check_schedule_parsing", level="INFO") as logs,
+        ):
+            call_command(
+                "check_schedule_parsing",
+                stats_file=self.stats_file,
+                cache_file=self.cache_file,
+                dryrun=dryrun,
+                **options,
+            )
+        bot.assert_not_called()
+        return [record.getMessage() for record in logs.records if record.levelno >= logging.WARNING]
 
-    def tearDown(self):
-        self.temp_dir.cleanup()
+    def test_zero_alert_window(self):
+        self._create_contest("upcoming", 1, 2)
+        for age, expected in (
+            (timedelta(hours=3, minutes=59), []),
+            (timedelta(hours=4), [self.zero_warning]),
+            (timedelta(days=8), []),
+        ):
+            with self.subTest(age=age):
+                self._seed_cache(last_nonzero_at=int((self.now - age).timestamp()))
+                assert self._check() == expected
 
-    def test_run_command_success(self):
-        # Running the command with dryrun
-        call_command(
-            "check_schedule_parsing",
-            stats_file=self.stats_file,
-            cache_file=self.cache_file,
-            dryrun=True,
+    def test_running_contest_requires_evidence(self):
+        previous = self._create_contest("previous", -30, -20)
+        current = self._create_contest("running", -6, 1)
+        self._seed_cache(
+            last_nonzero_at=int((self.now - timedelta(hours=5)).timestamp()), parses_running_contests=False
         )
-        # Verify that cache file was NOT written in dryrun
-        assert not os.path.exists(self.cache_file)
+        for case, auto_remove_started, previous_updated, current_updated, expected in (
+            ("archive only", False, -15, -7, []),
+            ("configured", True, -15, -7, [self.zero_warning]),
+            ("running history", False, -25, -7, [self.zero_warning]),
+            ("current observation", False, -15, -5, [self.zero_warning]),
+        ):
+            with self.subTest(case=case):
+                self.enabled_resource.auto_remove_started = auto_remove_started
+                self.enabled_resource.save(update_fields=["auto_remove_started"])
+                Contest.objects.filter(pk=previous.pk).update(auto_updated=self.now + timedelta(hours=previous_updated))
+                Contest.objects.filter(pk=current.pk).update(auto_updated=self.now + timedelta(hours=current_updated))
+                assert self._check() == expected
 
-    def test_run_command_saves_cache_atomically(self):
-        # Running without dryrun
-        call_command(
-            "check_schedule_parsing",
-            stats_file=self.stats_file,
-            cache_file=self.cache_file,
-        )
-        # Verify cache file exists
-        assert os.path.exists(self.cache_file)
-        with open(self.cache_file, encoding="utf-8") as f:
-            cache = yaml.safe_load(f)
-        assert "resources" in cache
+    def test_cache_preserves_running_schedule_history(self):
+        previous = self._create_contest("previous", -240, -216, updated_hours=-228)
+        self._create_contest("upcoming", 1, 10)
+        self._create_contest("manual", 12, 20, is_auto_added=False)
 
-    def test_run_command_with_invalid_host(self):
-        # Passing an invalid host should raise CommandError
+        assert self._check(parsed=2, upserted=2) == []
+        assert not self.cache_file.exists()
+        self._seed_cache(parses_running_contests=False)
+        assert self._check(parsed=2, upserted=2, dryrun=False) == []
+        cache = self.cache_file.read_text(encoding="utf-8")
+        resources = yaml.safe_load(cache)["resources"]
+        assert set(resources) == {self.enabled_resource.pk}
+        assert resources[self.enabled_resource.pk]["parses_running_contests"]
+
+        Contest.objects.filter(pk=previous.pk).update(auto_updated=self.now)
+        assert self._check(now=self.now + timedelta(hours=5)) == [self.zero_warning]
+        assert self._check(now=self.now + timedelta(hours=11)) == []
+        assert self.cache_file.read_text(encoding="utf-8") == cache
+
+    def test_other_schedule_failures(self):
+        (warning,) = self._check(finished_at=self.now - timedelta(days=1))
+        assert "last schedule update finished" in warning
+        self._seed_cache(last_upserted_at=int(self.now.timestamp()))
+        assert self._check(parsed=10) == [f"{self.enabled_resource.host}: 10 contests parsed but none upserted"]
+
+    def test_invalid_resource(self):
         with pytest.raises(CommandError):
-            call_command(
-                "check_schedule_parsing",
-                stats_file=self.stats_file,
-                cache_file=self.cache_file,
-                resources=["nonexistent.example.com"],
-                dryrun=True,
-            )
-
-    def test_run_command_filters_disabled_resource(self):
-        # Run command with dryrun=False
-        call_command(
-            "check_schedule_parsing",
-            stats_file=self.stats_file,
-            cache_file=self.cache_file,
-        )
-        # Load cache
-        with open(self.cache_file, encoding="utf-8") as f:
-            cache = yaml.safe_load(f)
-        resources_cache = cache["resources"]
-        # Enabled resource should be present in cache
-        assert self.enabled_resource.pk in resources_cache
-        # Disabled resource should NOT be in cache because it was skipped during checking
-        assert self.disabled_resource.pk not in resources_cache
-
-    def _write_stats(self):
-        with open(self.stats_file, "w", encoding="utf-8") as f:
-            json.dump(self.stats_data, f)
-
-    def _seed_cache(self, resource_state):
-        state = {"resources": {self.enabled_resource.pk: resource_state}}
-        with open(self.cache_file, "w", encoding="utf-8") as f:
-            yaml.dump(state, f)
-
-    def _call_with_logs(self, **extra):
-        with self.assertLogs("clist.check_schedule_parsing", level="WARNING") as logs:
-            call_command(
-                "check_schedule_parsing",
-                stats_file=self.stats_file,
-                cache_file=self.cache_file,
-                dryrun=True,
-                **extra,
-            )
-        return logs.output
-
-    def test_alert_on_stale_stats(self):
-        self.stats_data["finished_at"] = int(self.now.timestamp()) - 24 * 60 * 60
-        self._write_stats()
-        output = self._call_with_logs()
-        assert any("last schedule update finished" in line for line in output)
-
-    def test_no_alert_on_recent_zero_parsed(self):
-        # Produced within the grace period, so a zero run must not alert yet
-        self._seed_cache({"last_nonzero_at": int(self.now.timestamp())})
-        self.stats_data["resources"][0]["n_contests_parsed"] = 0
-        self._write_stats()
-        with pytest.raises(AssertionError):  # no warnings expected
-            self._call_with_logs(zero_grace="1 hour")
-
-    def test_alert_on_sustained_zero_parsed(self):
-        # Produced within the window but nothing for longer than the grace period -> alert
-        self._seed_cache({"last_nonzero_at": int(self.now.timestamp()) - 2 * 60 * 60})
-        self.stats_data["resources"][0]["n_contests_parsed"] = 0
-        self._write_stats()
-        output = self._call_with_logs(zero_grace="1 hour")
-        assert any("enabled.example.com: no contests parsed" in line for line in output)
-
-    def test_no_alert_on_zero_parsed_long_inactive(self):
-        # Last produced outside the window, so a zero run must not alert even past the grace period
-        self._seed_cache({"last_nonzero_at": int(self.now.timestamp()) - 30 * 24 * 60 * 60})
-        self.stats_data["resources"][0]["n_contests_parsed"] = 0
-        self._write_stats()
-        with pytest.raises(AssertionError):  # no warnings expected
-            self._call_with_logs(zero_grace="1 hour")
-
-    def test_alert_on_parsed_but_not_upserted(self):
-        self._seed_cache({"last_upserted_at": int(self.now.timestamp())})
-        self.stats_data["resources"][0]["n_contests_upserted"] = 0
-        self._write_stats()
-        output = self._call_with_logs()
-        assert any("10 contests parsed but none upserted" in line for line in output)
+            self._check(resources=["nonexistent.example.com"])

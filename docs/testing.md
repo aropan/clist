@@ -327,12 +327,11 @@ response.
 
 ## Schedule parsing breakage detection
 
-`legacy/update.php` writes per-resource stats (`n_contests_parsed`,
-`n_contests_upserted`, `elapsed`) to `legacy/logs/update_stats.json` on every full
-run. The `check_schedule_parsing` management command (cron, every 15 minutes) reads
-it and alerts via Telegram admin message + `EventLog` when the run is stale, a
-resource that recently produced contests now parses zero, or parsed contests stop
-being upserted. Test it against a synthetic stats file:
+`check_schedule_parsing` checks `legacy/logs/update_stats.json` every 15 minutes
+and alerts on stale runs or failed upserts. Zero results alert after `--zero-grace`
+(4 hours), within `--window` (7 days), if an auto-added contest is still expected.
+Upcoming contests qualify, as do ongoing ones when `auto_remove_started` is enabled
+or the resource has cached or observed running-contest history. Completed contests are ignored.
 
 ```bash
 docker compose exec dev ./manage.py check_schedule_parsing --stats-file <path> --dryrun

@@ -9,7 +9,7 @@ from logging import getLogger
 
 import yaml
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import Max
+from django.db.models import Exists, F, Max, OuterRef, Q
 from django.utils import timezone
 from django_print_sql import print_sql_decorator
 
@@ -20,7 +20,7 @@ from tg.bot import Bot
 from utils.attrdict import AttrDict
 from utils.timetools import datetime_from_timestamp, parse_duration
 
-DEFAULT_ZERO_GRACE = "1 hour"
+DEFAULT_ZERO_GRACE = "4 hours"
 
 
 class Command(BaseCommand):
@@ -38,7 +38,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--zero-grace",
             default=DEFAULT_ZERO_GRACE,
-            help="alert on zero parsed only after a resource has produced nothing for this long",
+            help="alert on zero parsed after this long if the resource still has expected contests",
         )
         parser.add_argument("-r", "--resources", metavar="HOST", nargs="*", help="resources hosts")
         parser.add_argument("--verbose", action="store_true", help="verbose output")
@@ -111,6 +111,7 @@ class Command(BaseCommand):
 
             # Identify which resource IDs need to query the database to check if contests exists
             rids_to_query = []
+            rids_without_running_history = []
             for entry in stats.get("resources", []):
                 if not isinstance(entry, dict) or "rid" not in entry:
                     continue
@@ -123,6 +124,8 @@ class Command(BaseCommand):
                         rstate = {}
                     if "last_nonzero_at" not in rstate or "last_upserted_at" not in rstate:
                         rids_to_query.append(rid)
+                    if not rstate.get("parses_running_contests"):
+                        rids_without_running_history.append(rid)
             recent_produced_at = {}
             if rids_to_query:
                 recent_produced_at = dict(
@@ -132,6 +135,23 @@ class Command(BaseCommand):
                     .annotate(last=Max("auto_updated"))
                 )
 
+            parsed_while_running = Contest.objects.filter(
+                resource_id=OuterRef("pk"),
+                is_auto_added=True,
+                auto_updated__gte=F("start_time"),
+                auto_updated__lt=F("end_time"),
+            )
+            # Remember observations before archive updates can overwrite auto_updated.
+            running_resource_ids = set(
+                Resource.objects
+                .filter(pk__in=rids_without_running_history)
+                .filter(Exists(parsed_while_running))
+                .values_list("pk", flat=True)
+            )
+            unfinished_contests = Contest.objects.filter(is_auto_added=True, end_time__gt=now)
+            expected_contests = unfinished_contests.filter(
+                Q(start_time__gt=now) | Q(resource__auto_remove_started=True)
+            )
             for entry in stats.get("resources", []):
                 if not isinstance(entry, dict) or "rid" not in entry or "host" not in entry:
                     continue
@@ -152,6 +172,8 @@ class Command(BaseCommand):
                 if rid not in resources_state or not isinstance(resources_state[rid], dict):
                     resources_state[rid] = {}
                 resource_state = resources_state[rid]
+                if rid in running_resource_ids:
+                    resource_state["parses_running_contests"] = True
 
                 problem = None
                 if n_parsed == 0:
@@ -159,8 +181,14 @@ class Command(BaseCommand):
                         last_nonzero_at = datetime_from_timestamp(resource_state["last_nonzero_at"])
                     else:
                         last_nonzero_at = recent_produced_at.get(rid)
-                    # Alert only if it produced within the window but nothing for at least the grace period
-                    if last_nonzero_at is not None and now - window <= last_nonzero_at <= now - zero_grace:
+                    candidates = (
+                        unfinished_contests if resource_state.get("parses_running_contests") else expected_contests
+                    )
+                    if (
+                        last_nonzero_at is not None
+                        and now - window <= last_nonzero_at <= now - zero_grace
+                        and candidates.filter(resource_id=rid).exists()
+                    ):
                         problem = f"{host}: no contests parsed"
                 else:
                     resource_state["last_nonzero_at"] = stats["finished_at"]
