@@ -591,6 +591,9 @@ class BaseContestManager(BaseManager):
             if user.has_perm("clist.view_contest"):
                 return self.all()
             allowed |= Q(pk__in=get_objects_for_user(user, "clist.view_contest", self.model, accept_global_perms=False))
+            if coder := getattr(user, "coder", None):
+                participation = coder.verified_participations().filter(contest=OuterRef("pk"))
+                allowed |= Q(Exists(participation), kind=settings.INSIVIBLE_CONTEST_KIND)
         return self.filter(allowed)
 
 

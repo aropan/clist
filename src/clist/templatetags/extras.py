@@ -1690,10 +1690,13 @@ def submission_info_field(stat, field):
 
 @register.filter
 def has_update_statistics_permission(user, contest):
-    ret = user.has_perm("ranking.update_statistics") or user.has_perm("update_statistics", contest.resource)
-    if not ret and user.is_authenticated and contest.allow_updating_statistics_for_participants:
-        ret = contest.statistics_set.filter(account__coders=user.coder).exists()
-    return ret
+    if user.has_perm("ranking.update_statistics") or user.has_perm("update_statistics", contest.resource):
+        return True
+    if not user.is_authenticated or not contest.allow_updating_statistics_for_participants:
+        return False
+    if contest.kind == settings.INSIVIBLE_CONTEST_KIND:
+        return user.coder.verified_participations().filter(contest=contest).exists()
+    return contest.statistics_set.filter(account__coders=user.coder).exists()
 
 
 @register.simple_tag(takes_context=True)

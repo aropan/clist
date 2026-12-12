@@ -67,6 +67,12 @@ class Coder(BaseModel):
             self.cchat = list(self.chat_set.filter(is_group=False))
         return self.cchat[0] if self.cchat else None
 
+    def verified_participations(self):
+        Statistics = apps.get_model("ranking.Statistics")
+        return Statistics.objects.filter(
+            account__coders=self, account__verified_accounts__coder=self, skip_in_stats=False
+        )
+
     def get_contest_filter(self, categories=None, ignores=None, filters=None):
         if categories is not None:
             if not isinstance(categories, (list, tuple, set)):

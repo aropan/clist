@@ -233,19 +233,88 @@ class ContestVisibilityTest(TestCase):
         assign_perm("view_contest", self.user, self.private)
         assert self.client.get(f"/standings/{self.private.pk}/").status_code == 200
 
+    def test_hidden_standings_require_a_verified_link_to_the_participant(self):
+        self.client.force_login(self.user)
+        url = reverse("ranking:standings", args=[self.private.slug, self.private.pk])
+        listing = reverse("ranking:standings_list")
+        self.account.coders.add(self.coder)
+        self.account.verified_accounts.create(coder=Coder.objects.create(username="other"))
+        unrelated = Account.objects.create(key="unrelated", resource=self.resource)
+        unrelated.coders.add(self.coder)
+        unrelated.verified_accounts.create(coder=self.coder)
+        assert self.client.get(url).status_code == 404
+        self.assertNotContains(self.client.get(listing), url)
+
+        self.account.verified_accounts.create(coder=self.coder)
+        self.assertNotContains(self.client.get(url), 'id="update_statistics_btn"')
+        for switch in ("all", "parsed"):
+            self.assertContains(self.client.get(listing, {"switch": switch}), url)
+        assert self.client.get(f"/standings/{self.public.pk},{self.private.pk}/").status_code == 200
+        assert self.client.get(f"/submissions/{self.private.pk}/").status_code == 200
+
+        self.account.coders.remove(self.coder)
+        assert self.client.get(url).status_code == 404
+
+    def test_verified_participation_only_opens_hidden_competitions(self):
+        self.account.coders.add(self.coder)
+        self.account.verified_accounts.create(coder=self.coder)
+        self.private.statistics_set.update(skip_in_stats=True)
+        Contest.objects.filter(pk=self.public.pk).update(invisible=True, kind="algorithm")
+        contests = Contest.objects.for_viewer(self.user, published_stages=True)
+        assert not contests.filter(pk__in=[self.public.pk, self.private.pk]).exists()
+
+    @patch("true_coders.views.call_command_parse_statistics.delay")
+    def test_hidden_standings_update_requires_verified_participation_and_enabled_updates(self, delay):
+        self.client.force_login(self.user)
+        self.account.coders.add(self.coder)
+        reset_url = reverse("ranking:standings_action")
+        reset = {"action": "reset_contest_statistic_timing", "cid": self.private.pk}
+        update_url = reverse("coder:change")
+        update = {"pk": self.coder.pk, "name": "update-statistics", "id": self.private.pk}
+        contest = Contest.objects.filter(pk=self.private.pk)
+        contest.update(allow_updating_statistics_for_participants=True, statistic_timing=timezone.now())
+        assert self.client.post(reset_url, reset).status_code == 403
+        assert self.client.post(update_url, update).status_code == 400
+        delay.assert_not_called()
+
+        self.account.verified_accounts.create(coder=self.coder)
+        with CaptureQueriesContext(connection) as queries:
+            page = self.client.get(reverse("ranking:standings_by_id", args=[self.private.pk]))
+        self.assertContains(page, 'id="update_statistics_btn"')
+        assert sum("ranking_verifiedaccount" in q["sql"] for q in queries) <= 2
+        for response in (page, self.client.get(reverse("ranking:standings_list"))):
+            self.assertContains(response, f'data-contest-id="{self.private.pk}"')
+        assert self.client.post(reset_url, reset).status_code == 200
+        self.private.refresh_from_db()
+        assert self.private.statistic_timing is None
+        response = self.client.post(update_url, update)
+        assert response.status_code == 200
+        assert response.json()["can_view_live_log"] is False
+        delay.assert_called_once_with(contest_id=str(self.private.pk), job_id=response.json()["job_id"])
+        assert self.client.post(reverse("ranking:standings_list"), {"action": "reparse"}).status_code == 403
+
+        contest.update(allow_updating_statistics_for_participants=False)
+        assert self.client.post(reset_url, reset).status_code == 403
+        assert self.client.post(update_url, update).status_code == 400
+        delay.assert_called_once()
+
     def test_websocket_standings_access(self):
-        async def handshake(value):
+        async def handshake(value, user):
             ws = WebsocketCommunicator(ContestConsumer.as_asgi(), f"/?pk={value}")
-            ws.scope["user"] = AnonymousUser()
+            ws.scope["user"] = user
             accepted, _ = await ws.connect()
             await ws.disconnect()
             return accepted
 
         # Keep the TestCase transaction available to the consumer's async database adapter.
         with patch("channels.db.close_old_connections"):
-            assert async_to_sync(handshake)(self.stage.pk)
+            assert async_to_sync(handshake)(self.stage.pk, AnonymousUser())
             for value in (self.private.pk, "", "invalid"):
-                assert not async_to_sync(handshake)(value)
+                assert not async_to_sync(handshake)(value, AnonymousUser())
+            self.account.coders.add(self.coder)
+            assert not async_to_sync(handshake)(self.private.pk, self.user)
+            self.account.verified_accounts.create(coder=self.coder)
+            assert async_to_sync(handshake)(self.private.pk, self.user)
 
     def test_rating_and_score_history_respect_contest_visibility(self):
         self.client.force_login(self.user)

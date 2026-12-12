@@ -1951,9 +1951,7 @@ def standings(request, contest, other_contests=None, template="standings.html", 
 
     context.update(n_highlight_context)
     context["can_view_contest_live_log"] = can_view_live_related(request.user, contest)
-    context["show_update_statistics_log"] = context["can_view_contest_live_log"] or has_update_statistics_permission(
-        request.user, contest
-    )
+    context["can_update_statistics"] = has_update_statistics_permission(request.user, contest)
 
     if extra_context is not None:
         context.update(extra_context)

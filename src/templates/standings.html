@@ -152,7 +152,7 @@
 
       {% endif %}
 
-      {% if user|has_update_statistics_permission:contest %}
+      {% if can_update_statistics %}
       <a href="" id="update_statistics_btn" onclick="update_statistics(this); return false">
         {% icon_to 'update' default='Update statistics' %}
       </a>
@@ -453,8 +453,8 @@
   </div>
 </div>
 
-{% if show_update_statistics_log %}
-{% include "update_statistics_log_modal.html" with show_update_button=user|has_update_statistics_permission:contest %}
+{% if can_view_contest_live_log or can_update_statistics %}
+{% include "update_statistics_log_modal.html" with show_update_button=can_update_statistics %}
 {% endif %}
 
 {% if with_table_inner_scroll %}

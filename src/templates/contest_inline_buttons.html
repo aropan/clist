@@ -1,4 +1,4 @@
-{% if user|has_update_statistics_permission:contest %}
+{% if can_update_statistics or can_update_statistics is None and user|has_update_statistics_permission:contest %}
 <span class="inline-button{% if not without_absolute %} absolute-button{% endif %}">
     {% url 'ranking:standings_list' as standings_list_url %}
     {% if request.path == standings_list_url %}
