@@ -30,6 +30,8 @@ Gemini, Copilot, Cursor, Codex, and any other agent read the same rules.
 - Create or switch branches **only when the user explicitly asks**. A request
   to commit changes does not imply creating a separate branch.
 - Commit or push **only when the user asks**.
+- When a commit resolves a Rustrak issue from the current task, verify its
+  short ID and add a `Fixes <short-id>` footer (e.g. `Fixes CLIST-4`).
 - **Never print or commit secrets** — see
   [docs/git-and-safety.md](docs/git-and-safety.md#off-limits).
 - After editing, run the **narrowest relevant check first**, then broaden — see
