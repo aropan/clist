@@ -15,6 +15,26 @@ from ranking.management.modules.codingame import Statistic
 
 
 class CodingameVersusTest(SimpleTestCase):
+    def test_anonymous_opponents_count_only_towards_the_players_own_results(self):
+        statistic = SimpleNamespace(addition={"agent_id": 10, "user_id": 1})
+        parser = Statistic(url="https://www.codingame.com/")
+        players = [
+            {"playerAgentId": 20, "position": 0},
+            {"userId": 1, "position": 1, "nickname": "Player"},
+            {"userId": None, "position": 1},
+            {"userId": 2, "position": 3, "nickname": "Rival"},
+        ]
+        battles = [{"done": True, "gameId": 42, "players": players}]
+        with mock.patch("ranking.management.modules.codingame.REQ.get", return_value=json.dumps(battles)):
+            success, data = parser.get_versus(statistic, use_cache=False)
+        assert success
+        stats = data["stats"]
+        assert set(stats) == {"1", "2"}
+        assert stats["1"]["total"] == 3
+        assert stats["1"]["win"] == stats["1"]["draw"] == stats["1"]["lose"] == 1
+        assert stats["2"]["total"] == stats["2"]["win"] == 1
+        assert "Rival#4" in stats["2"]["games"][0]["players"]
+
     def test_modal_escapes_nicknames_and_rebuilds_the_old_cache(self):
         statistic = SimpleNamespace(pk=68, addition={"agent_id": 10, "user_id": 1})
         parser = Statistic(url="https://www.codingame.com/")

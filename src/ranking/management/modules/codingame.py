@@ -640,6 +640,8 @@ class Statistic(BaseModule):
     def get_versus(self, statistic, use_cache=True):
         agent_id = statistic.addition.get("agent_id")
         user_id = statistic.addition.get("user_id")
+        if user_id is None:
+            return False, "Missing CodinGame user ID"
 
         if use_cache:
             cache_key = f"codingame__versus_data_v2__{statistic.pk}"
@@ -666,20 +668,20 @@ class Statistic(BaseModule):
             if not game.get("done"):
                 continue
             for me in game["players"]:
-                if me["userId"] != user_id:
+                if me.get("userId") != user_id:
                     continue
+                players = sorted(game["players"], key=lambda p: p["position"])
                 for opponent in game["players"]:
-                    if opponent["userId"] == user_id:
+                    opponent_id = opponent.get("userId")
+                    if opponent_id == user_id:
                         continue
-                    stat = stats.setdefault(str(opponent["userId"]), defaultdict(int))
 
-                    players = sorted(deepcopy(game["players"]), key=lambda p: p["position"])
                     players_info = []
                     for player in players:
-                        player_info = format_html("{}#{}", player.get("nickname", ""), player["position"] + 1)
-                        if player["userId"] == user_id:
+                        player_info = format_html("{}#{}", player.get("nickname") or "?", player["position"] + 1)
+                        if player is me:
                             player_info = format_html("<strong>{}</strong>", player_info)
-                        elif player["userId"] != opponent["userId"]:
+                        elif player is not opponent:
                             player_info = format_html('<small class="text-muted">{}</small>', player_info)
                         players_info.append(player_info)
 
@@ -690,17 +692,18 @@ class Statistic(BaseModule):
                         "players": format_html_join(" vs ", "{}", ((player,) for player in players_info)),
                     }
 
-                    stat["total"] += 1
-                    my["total"] += 1
                     if me["position"] == opponent["position"]:
                         result = "draw"
                     else:
                         result = "win" if me["position"] < opponent["position"] else "lose"
                     game_info["result"] = result
-                    stat[result] += 1
-                    my[result] += 1
-                    my.setdefault("games", []).append(game_info)
-                    stat.setdefault("games", []).append(game_info)
+                    rows = [my]
+                    if opponent_id is not None:
+                        rows.append(stats.setdefault(str(opponent_id), defaultdict(int)))
+                    for row in rows:
+                        row["total"] += 1
+                        row[result] += 1
+                        row.setdefault("games", []).append(game_info)
         cache_time_seconds = 300
         results = {
             "stats": stats,
