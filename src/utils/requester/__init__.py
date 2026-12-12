@@ -38,6 +38,7 @@ from os import environ, listdir, makedirs, path, remove, stat
 from os.path import getctime, isdir
 from random import choice, gauss
 from string import ascii_letters, digits
+from tempfile import TemporaryDirectory
 from time import sleep
 
 import chardet
@@ -1532,9 +1533,14 @@ class requester:
 
     def save_cookie(self):
         if self.cookie_filename and hasattr(self, "cookiejar"):
-            lock = FileLock(self.cookie_filename)
-            with lock.acquire(timeout=60):
-                self.cookiejar.save(self.cookie_filename, ignore_discard=True, ignore_expires=True)
+            # Serialize writers on a stable lock file while readers see only complete jars.
+            with (
+                FileLock(f"{self.cookie_filename}.lock", timeout=60),
+                TemporaryDirectory(dir=path.dirname(self.cookie_filename)) as directory,
+            ):
+                temporary = path.join(directory, "cookies.txt")
+                self.cookiejar.save(temporary, ignore_discard=True, ignore_expires=True)
+                os.replace(temporary, self.cookie_filename)
 
     def save(self):
         if self.proxer:
