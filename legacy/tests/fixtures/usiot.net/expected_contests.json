@@ -1,0 +1,67 @@
+[
+    {
+        "duration": "00:00",
+        "host": "usiot.net",
+        "key": "2027-national-finals",
+        "rid": 197,
+        "start_time": "2027-03-27 00:00:00",
+        "timezone": "America/Los_Angeles",
+        "title": "USIOT National Finals",
+        "url": "https://www.usiot.net/usiot-2027"
+    },
+    {
+        "duration_in_secs": 10800,
+        "end_time": "2026-11-17 23:00:00",
+        "host": "usiot.net",
+        "key": "2027-round-1",
+        "rid": 197,
+        "start_time": "2026-11-16 07:30:00",
+        "timezone": "America/New_York",
+        "title": "USIOT Preliminary Round 1",
+        "url": "https://www.usiot.net/usiot-2027"
+    },
+    {
+        "duration_in_secs": 10800,
+        "end_time": "2026-12-16 23:00:00",
+        "host": "usiot.net",
+        "key": "2027-round-2",
+        "rid": 197,
+        "start_time": "2026-12-15 07:30:00",
+        "timezone": "America/New_York",
+        "title": "USIOT Preliminary Round 2",
+        "url": "https://www.usiot.net/usiot-2027"
+    },
+    {
+        "duration_in_secs": 10800,
+        "end_time": "2027-01-14 23:00:00",
+        "host": "usiot.net",
+        "key": "2027-round-3",
+        "rid": 197,
+        "start_time": "2027-01-13 07:30:00",
+        "timezone": "America/New_York",
+        "title": "USIOT Preliminary Round 3",
+        "url": "https://www.usiot.net/usiot-2027"
+    },
+    {
+        "duration_in_secs": 10800,
+        "end_time": "2027-02-12 23:00:00",
+        "host": "usiot.net",
+        "key": "2027-round-4",
+        "rid": 197,
+        "start_time": "2027-02-11 07:30:00",
+        "timezone": "America/New_York",
+        "title": "USIOT Preliminary Round 4",
+        "url": "https://www.usiot.net/usiot-2027"
+    },
+    {
+        "duration_in_secs": 14400,
+        "end_time": "2027-06-01 23:59:59",
+        "host": "usiot.net",
+        "key": "2027-iiot-international-finals",
+        "rid": 197,
+        "start_time": "2027-05-28 00:00:00",
+        "timezone": "Europe/Sofia",
+        "title": "IIOT 2027 International Finals",
+        "url": "https://www.usiot.net/usiot-2027"
+    }
+]

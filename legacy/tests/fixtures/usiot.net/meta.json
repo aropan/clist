@@ -1,0 +1,24 @@
+{
+    "host": "usiot.net",
+    "rid": 197,
+    "path": "./module/usiot.net/index.php",
+    "url": "https://www.usiot.net/",
+    "parse_url": "https://www.usiot.net/usiot-${YEAR}",
+    "timezone": "America/New_York",
+    "api_url": null,
+    "info": {
+        "get_events": {
+            "colors": {
+                "darken": "#294416",
+                "lighten": "#DDEFD0"
+            }
+        },
+        "outbound_origins": {
+            "icons": [
+                "https://www.usiot.net"
+            ]
+        }
+    },
+    "parse_full_list": false,
+    "recorded_at": "2026-12-12 21:29:58"
+}

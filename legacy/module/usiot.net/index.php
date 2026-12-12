@@ -4,85 +4,74 @@ require_once dirname(__FILE__) . '/../../config.php';
 
 global $URL, $RID, $HOST, $TIMEZONE, $contests;
 
-$page = curlexec($URL);
-$text = html_entity_decode(strip_tags($page), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-$text = preg_replace('/\s+/', ' ', $text);
-
-$timezone = new DateTimeZone($TIMEZONE);
-
-preg_match_all(
-    '#Preliminary Round\s+(?P<round>\d+)\s+(?P<date>[A-Z][a-z]+\s+\d{1,2},\s+20\d{2})#',
-    $text,
-    $matches,
-    PREG_SET_ORDER
-);
-
-foreach ($matches as $match) {
-    $start = DateTime::createFromFormat('F j, Y H:i', $match['date'] . ' 07:30', $timezone);
-    if (!$start) {
+$first_year = season_year();
+foreach ([$first_year, $first_year + 1] as $season) {
+    $schedule_url = str_replace(date('Y'), $season, $URL);
+    $page = curlexec($schedule_url);
+    if (
+        !$page || response_code() !== 200
+        || !preg_match('#<h2\b[^>]*>\s*Schedule Timeline\s*</h2>\s*<ul\b[^>]*>(.*?)</ul>#is', $page, $timeline)
+    ) {
         continue;
     }
 
-    $end = clone $start;
-    $end->modify('+1 day')->setTime(23, 0);
+    preg_match_all('#<li\b[^>]*>(.*?)</li>#is', $timeline[1], $items);
+    foreach ($items[1] as $item) {
+        if (!preg_match('#<p\b[^>]*>([^<]+)</p>#i', $item, $label)) {
+            continue;
+        }
+        $title = trim(html_decode($label[1]));
+        if (!preg_match(
+            '#>\s*(?<start>[A-Z][a-z]+ \d{1,2})(?:\s*[-–—]\s*(?<end>[A-Z][a-z]+ \d{1,2}))?,\s+(?<year>20\d{2})\s*<#u',
+            $item,
+            $date,
+        )) {
+            continue;
+        }
+        $day = DateTimeImmutable::createFromFormat('!F j, Y', $date['start'] . ', ' . $date['year']);
+        if (!$day || DateTimeImmutable::getLastErrors()) {
+            continue;
+        }
 
-    $contests[] = [
-        'start_time' => $start->format('Y-m-d H:i:s'),
-        'end_time' => $end->format('Y-m-d H:i:s'),
-        'title' => 'USIOT Preliminary Round ' . $match['round'],
-        'url' => $URL,
-        'key' => $start->format('Y-m-d') . '-round-' . $match['round'],
-        'host' => $HOST,
-        'timezone' => $TIMEZONE,
-        'rid' => $RID,
-    ];
-}
-
-if (preg_match('#National Finals\s+(?P<date>[A-Z][a-z]+\s+\d{1,2},\s+20\d{2})#', $text, $match)) {
-    $start = DateTime::createFromFormat('F j, Y H:i', $match['date'] . ' 00:00', $timezone);
-    if ($start) {
-        $end = clone $start;
-        $end->setTime(23, 59, 59);
-
-        $contests[] = [
-            'start_time' => $start->format('Y-m-d H:i:s'),
-            'end_time' => $end->format('Y-m-d H:i:s'),
-            'title' => 'USIOT National Finals',
-            'url' => $URL,
-            'key' => $start->format('Y-m-d') . '-national-finals',
+        // https://www.usiot.net/rules gives the contest durations separately from the event dates.
+        $contest = [
+            'url' => $schedule_url,
             'host' => $HOST,
-            'timezone' => $TIMEZONE,
             'rid' => $RID,
         ];
-    }
-}
-
-if (preg_match(
-    '#IIOT International Finals\s+(?P<start_month>[A-Z][a-z]+)\s+(?P<start_day>\d{1,2})-(?P<end_month>[A-Z][a-z]+)\s+(?P<end_day>\d{1,2}),\s*(?P<year>20\d{2})#',
-    $text,
-    $match
-)) {
-    $start = DateTime::createFromFormat(
-        'F j, Y H:i',
-        $match['start_month'] . ' ' . $match['start_day'] . ', ' . $match['year'] . ' 00:00',
-        $timezone
-    );
-    $end = DateTime::createFromFormat(
-        'F j, Y H:i:s',
-        $match['end_month'] . ' ' . $match['end_day'] . ', ' . $match['year'] . ' 23:59:59',
-        $timezone
-    );
-
-    if ($start && $end) {
-        $contests[] = [
-            'start_time' => $start->format('Y-m-d H:i:s'),
-            'end_time' => $end->format('Y-m-d H:i:s'),
-            'title' => 'IIOT ' . $match['year'] . ' International Finals',
-            'url' => $URL,
-            'key' => $match['year'] . '-iiot-international-finals',
-            'host' => $HOST,
-            'timezone' => $TIMEZONE,
-            'rid' => $RID,
-        ];
+        if (preg_match('#^Preliminary Round (\d+)$#i', $title, $round)) {
+            $contest += [
+                'start_time' => $day->setTime(7, 30)->format('Y-m-d H:i:s'),
+                'end_time' => $day->modify('+1 day')->setTime(23, 0)->format('Y-m-d H:i:s'),
+                'duration_in_secs' => 3 * 60 * 60,
+                'title' => 'USIOT ' . $title,
+                'key' => $season . '-round-' . $round[1],
+                'timezone' => $TIMEZONE,
+            ];
+        } elseif ($title === 'National Finals') {
+            $contest += [
+                'start_time' => $day->format('Y-m-d H:i:s'),
+                'duration' => '00:00',
+                'title' => 'USIOT National Finals',
+                'key' => $season . '-national-finals',
+                'timezone' => 'America/Los_Angeles',
+            ];
+        } elseif ($title === 'IIOT International Finals' && $date['end']) {
+            $end = DateTimeImmutable::createFromFormat('!F j, Y', $date['end'] . ', ' . $date['year']);
+            if (!$end || DateTimeImmutable::getLastErrors() || $end < $day) {
+                continue;
+            }
+            $contest += [
+                'start_time' => $day->format('Y-m-d H:i:s'),
+                'end_time' => $end->setTime(23, 59, 59)->format('Y-m-d H:i:s'),
+                'duration_in_secs' => 4 * 60 * 60,
+                'title' => "IIOT $season International Finals",
+                'key' => $season . '-iiot-international-finals',
+                'timezone' => 'Europe/Sofia',
+            ];
+        } else {
+            continue;
+        }
+        $contests[] = $contest;
     }
 }
