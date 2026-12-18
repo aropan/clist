@@ -1047,8 +1047,14 @@ a[data-toggle="tooltip"][disabled],
   display: inline;
 }
 
-.select2-container--bootstrap .select2-selection--multiple textarea.select2-search__field {
+.select2-container--bootstrap .select2-selection--multiple .select2-search--inline textarea.select2-search__field {
+  margin-left: 0;
+  padding-block: 6px;
   vertical-align: top;
+}
+
+.select2-container--bootstrap .select2-search--inline textarea.select2-search__field::placeholder {
+  line-height: inherit;
 }
 
 .select2-container--bootstrap .select2-selection--multiple button.select2-selection__choice__remove,
