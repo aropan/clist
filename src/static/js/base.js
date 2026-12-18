@@ -998,12 +998,13 @@ function show_extra(element) {
 
 function show_field_to_select(event, element, field_id) {
   $(element).closest(".field-to-select").remove();
-  $field = $("#" + field_id);
+  const $field = $("#" + field_id);
   $field.prop("disabled", false);
   $field.closest(".field-to-select").removeClass("hidden");
   clear_tooltip();
   event.preventDefault();
-  $field.select2("open");
+  // Let Select2's MutationObserver pick up the enabled state before opening.
+  queueMicrotask(() => $field.select2("open"));
   return false;
 }
 
