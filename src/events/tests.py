@@ -32,6 +32,17 @@ class EventViewTest(TestCase):
         cls.coder = Coder.objects.create(user=cls.user, username=cls.user.username)
         cls.url = reverse("events:event", args=[cls.event.slug])
 
+    def test_result_requires_configured_name(self):
+        standings_url = "https://example.org/standings/"
+        self.event.standings_urls = [{"name": "Final", "url": standings_url}]
+        self.event.save(update_fields=["standings_urls"])
+
+        unknown = reverse("events:result", args=[self.event.slug, "missing"])
+        assert self.client.get(unknown).status_code == 404
+
+        final = reverse("events:result", args=[self.event.slug, "final"])
+        self.assertRedirects(self.client.get(final), standings_url, fetch_redirect_response=False)
+
     def test_admin_fragments_require_team_permission(self):
         self.client.force_login(self.user)
         permission = Permission.objects.get(content_type__app_label="events", codename="change_team")

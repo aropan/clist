@@ -380,7 +380,9 @@ def event(request, slug, tab=None, template="event.html", extra_context=None):
 def result(request, slug, name):
     event = get_object_or_404(Event, slug=slug)
     standings_urls = {s["name"].lower(): s["url"] for s in event.standings_urls}
-    url = standings_urls[name]
+    url = standings_urls.get(name)
+    if url is None:
+        return HttpResponseNotFound()
     if url.startswith("http"):
         return redirect(url)
     template = get_template(url)
