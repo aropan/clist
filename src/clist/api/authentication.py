@@ -1,11 +1,10 @@
 import contextlib
-import hashlib
 import json
 import logging
 
 from django.contrib.auth.models import AnonymousUser
-from django.utils import timezone
-from oauth2_provider.models import AccessToken
+from oauth2_provider.settings import oauth2_settings
+from oauthlib.common import Request as OAuthRequest
 from tastypie.authentication import ApiKeyAuthentication as TastypieApiKeyAuthentication
 from tastypie.authentication import Authentication
 
@@ -63,14 +62,12 @@ class OAuth20Authentication(Authentication):
         return super().get_identifier(request)
 
     def verify_access_token(self, key, request, **kwargs):
-        token_checksum = hashlib.sha256(key.encode("utf-8")).hexdigest()
-        try:
-            token = AccessToken.objects.select_related("user").get(token_checksum=token_checksum)
-        except AccessToken.DoesNotExist as e:
-            raise OAuthError("AccessToken not found at all.") from e
-
-        if token.expires < timezone.now():
-            raise OAuthError("AccessToken has expired.")
+        oauth_request = OAuthRequest(request.build_absolute_uri(request.path), http_method=request.method)
+        validator = oauth2_settings.OAUTH2_VALIDATOR_CLASS()
+        # OAuth2ScopedAuthentication checks alternative scope groups after token validation.
+        if not validator.validate_bearer_token(key, scopes=[], request=oauth_request):
+            raise OAuthError("Invalid access token.")
+        token = oauth_request.access_token
         if token.user_id is not None and not token.user.is_active:
             raise OAuthError("AccessToken owner is inactive.")
         return token

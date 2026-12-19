@@ -79,10 +79,27 @@ class SignedOAuthResponseTest(SimpleTestCase):
 
 
 class OAuthProviderCompatibilityTest(TestCase):
-    def authenticate(self, token, scope="read"):
-        request = RequestFactory().get("/api/v4/contest/", HTTP_AUTHORIZATION=f"Bearer {token}")
+    def authenticate(self, token, scope="read", path="/api/v4/contest/"):
+        request = RequestFactory().get(path, HTTP_AUTHORIZATION=f"Bearer {token}")
         request.user = AnonymousUser()
         return OAuth2ScopedAuthentication(get=scope).is_authenticated(request), request.user
+
+    def test_bearer_respects_token_resource_and_alternative_scopes(self):
+        user = User.objects.create_user(username="resource-reader")
+        token = AccessToken.objects.create(
+            user=user,
+            token="resource-bound-token",
+            expires=timezone.now() + timedelta(minutes=5),
+            scope="read",
+            resource=["http://testserver/api/v4/contest/"],
+        )
+        authenticated, principal = self.authenticate(token.token, scope=["write", "read"])
+        assert authenticated
+        assert principal == user
+
+        authenticated, principal = self.authenticate(token.token, path="/api/v4/problem/")
+        assert authenticated is False
+        assert principal.is_anonymous
 
     def test_pkce_exchange_refresh_and_revocation(self):
         user = User.objects.create_user(username="oauth-security-test")
@@ -129,7 +146,9 @@ class OAuthProviderCompatibilityTest(TestCase):
         authenticated, token_user = self.authenticate(tokens["access_token"])
         assert authenticated
         assert token_user.pk == user.pk
-        assert self.authenticate(tokens["access_token"], scope="write")[0] is False
+        authenticated, principal = self.authenticate(tokens["access_token"], scope="write")
+        assert authenticated is False
+        assert principal.is_anonymous
 
         response = post(TokenView, "/o/token/", grant_type="refresh_token", refresh_token=tokens["refresh_token"])
         assert response.status_code == 200
