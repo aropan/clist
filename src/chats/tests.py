@@ -28,9 +28,7 @@ class GeneralChatTest(TransactionTestCase):
         hidden = ChatLog.objects.create(chat=private, action="new_message", context={"message": "Private history"})
 
         self.client.force_login(user)
-        middleware = [m for m in settings.MIDDLEWARE if m != "pyclist.middleware.DebugPermissionOnlyMiddleware"]
-        with self.settings(MIDDLEWARE=middleware):
-            page = self.client.get(reverse("chats:index"))
+        page = self.client.get(reverse("chats:index"))
         assert page.status_code == 200
         room = BeautifulSoup(page.content, "html.parser").select_one("#chat-name")["value"]
         assert room == "room__general"

@@ -13,7 +13,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.db import transaction
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 from django.utils.timezone import now
 from django_ical.views import ICalFeed
@@ -24,7 +24,6 @@ from webpush.utils import WebPushException
 
 from clist.models import Contest, Resource
 from clist.templatetags.extras import md_url
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from notification.management.commands.sendout_tasks import Command
 from notification.models import Calendar, Notification, NotificationMessage, Subscription, Task
 from notification.rendering import format_inbox_link
@@ -37,7 +36,6 @@ from ranking.models import Account, Statistics
 from true_coders.models import Coder
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class InboxRenderingTest(TestCase):
     def test_retained_and_new_messages_share_the_safe_rendering_boundary(self):
         user = User.objects.create_user("inbox-reader")
@@ -96,7 +94,6 @@ class InboxRenderingTest(TestCase):
         assert "player" in current.get_text()
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class CalendarFeedTest(TestCase):
     def test_overlapping_subscriptions_render_their_own_calendar(self):
         urls = []

@@ -14,7 +14,7 @@ from django.contrib.auth.models import User
 from django.core.management import CommandError, call_command
 from django.db import connections
 from django.test import Client, RequestFactory, SimpleTestCase, TransactionTestCase
-from django.test.utils import modify_settings, override_settings
+from django.test.utils import override_settings
 from django.urls import resolve, reverse
 from django.utils.timezone import now
 from telegram import Bot as TelegramBot
@@ -264,7 +264,6 @@ class TelegramWebhookCommandTest(SimpleTestCase):
 
 
 @override_settings(TELEGRAM_TOKEN="123456:test-token", TELEGRAM_WEBHOOK_SECRET="test-webhook-secret")
-@modify_settings(MIDDLEWARE={"remove": "pyclist.middleware.DebugPermissionOnlyMiddleware"})
 class TelegramPairingTest(TransactionTestCase):
     def test_delivery_cleanup_preserves_pending_pairings(self):
         coder = Coder.objects.create(username="delivery")

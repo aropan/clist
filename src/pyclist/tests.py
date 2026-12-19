@@ -13,7 +13,6 @@ from django.utils import timezone
 from django.utils.log import log_response
 
 from clist.models import Contest, Resource
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from events.models import Event, Participant
 from pyclist.middleware import LocalhostCookieMiddleware, UpdateCoderLastActivity
 from pyclist.sentry import prepare_event, prepare_transaction, sample_http_trace
@@ -254,7 +253,6 @@ class ChartDeleteTest(TransactionTestCase):
         assert Event.objects.filter(pk=selected.pk).exists()
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class BrowserMutationTest(TestCase):
     def setUp(self):
         self.client = Client(enforce_csrf_checks=True)

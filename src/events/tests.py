@@ -8,12 +8,11 @@ import pytest
 from django.contrib.auth.models import Permission, User
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, connections, transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
 from clist.models import Resource
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from events.models import Event, JoinRequest, Participant, Team, TeamStatus
 from events.views import _resolve_join_request, _skip_coach
 from my_oauth.models import Service, Token
@@ -21,7 +20,6 @@ from ranking.models import Account
 from true_coders.models import Coder, Organization
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class EventViewTest(TestCase):
     @classmethod
     def setUpTestData(cls):

@@ -15,7 +15,6 @@ from django.utils import timezone
 from guardian.shortcuts import assign_perm
 
 from clist.models import Contest, Resource
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from ranking.enums import AccountType
 from ranking.models import Account, Statistics, VirtualStart
 from ranking.views import (
@@ -29,7 +28,6 @@ from submissions.models import Language, Submission, Testing, Verdict
 from true_coders.models import Coder
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class VirtualStartTest(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -95,7 +93,6 @@ class StandingsVersusColumnsTemplateTest(SimpleTestCase):
         assert "<>" not in content
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class VersusRatingTest(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -267,7 +264,6 @@ class StandingsFieldsTest(SimpleTestCase):
         assert "predicted_rating_perf" not in user_fields
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class MixedTeamStandingsTest(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -549,7 +545,6 @@ class StandingsRowTest(TestCase):
             )
         cls.alice, cls.bob, cls.carol = statistics
 
-    @override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
     def test_submission_identifiers_round_trip_as_data_and_link_text(self):
         standings_url = reverse("ranking:standings_by_id", args=[self.contest.pk])
         response = self.client.get(standings_url)

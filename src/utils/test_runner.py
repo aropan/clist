@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.core.management import CommandError
-from django.test.runner import DiscoverRunner
+from django.test import modify_settings
+from django.test.runner import DiscoverRunner, ParallelTestSuite
 from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
@@ -293,8 +294,22 @@ class CompactTextTestRunner(unittest.TextTestRunner):
         return result
 
 
+def _setup_test_worker(middleware):
+    settings.MIDDLEWARE = middleware
+
+
+class CompactParallelTestSuite(ParallelTestSuite):
+    # Spawned and forkserver workers reload settings before running tests.
+    process_setup = _setup_test_worker
+
+    @property
+    def process_setup_args(self):
+        return (settings.MIDDLEWARE,)
+
+
 class CompactTestRunner(DiscoverRunner):
     test_runner = CompactTextTestRunner
+    parallel_test_suite = CompactParallelTestSuite
 
     def __init__(self, *args, require_tests=False, deny_network=False, **kwargs):
         super().__init__(*args, **kwargs)
@@ -328,6 +343,21 @@ class CompactTestRunner(DiscoverRunner):
                 "database, cache, queue, and channel layer hosts, or start curl/wget."
             ),
         )
+
+    # Apply before discovery. Silk can add EXPLAIN queries to unrelated tests
+    # once its middleware has handled the first request.
+    @modify_settings(
+        MIDDLEWARE={
+            "remove": [
+                "silk.middleware.SilkyMiddleware",
+                "django_cprofile_middleware.middleware.ProfilerMiddleware",
+                "pyclist.middleware.DebugPermissionOnlyMiddleware",
+                "pyclist.middleware.LocalhostCookieMiddleware",
+            ]
+        }
+    )
+    def run_tests(self, test_labels, **kwargs):
+        return super().run_tests(test_labels, **kwargs)
 
     def setup_test_environment(self, **kwargs):
         super().setup_test_environment(**kwargs)

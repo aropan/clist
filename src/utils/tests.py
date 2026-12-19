@@ -19,10 +19,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.contrib.sessions.models import Session
 from django.core.management import CommandError
 from django.core.management.commands.test import Command as TestCommand
-from django.db import connection
 from django.db.models import F
 from django.test import SimpleTestCase, TestCase
-from django.test.utils import CaptureQueriesContext
 from rq.job import JobStatus, validate_job_id
 
 from clist.models import Resource
@@ -228,19 +226,13 @@ class MakeChartTest(TestCase):
         assert "MIN(" in sql
         assert "MAX(" in sql
 
-    @staticmethod
-    def data_queries(queries):
-        return [query for query in queries if not query["sql"].lstrip().upper().startswith("EXPLAIN")]
-
     def test_empty_queryset_uses_one_bounds_query(self):
         logger = mock.Mock()
         queryset = ContentType.objects.filter(app_label="utils_chart_missing")
 
-        with CaptureQueriesContext(connection) as queries:
+        with self.assertNumQueries(1) as queries:
             context = make_chart(queryset, "id", logger=logger)
 
-        queries = self.data_queries(queries)
-        assert len(queries) == 1
         assert context is None
         self.assert_bounds_query(queries)
         logger.warning.assert_called_once_with("Empty histogram, field = id")
@@ -250,11 +242,9 @@ class MakeChartTest(TestCase):
         src = min(content_type.pk for content_type in self.content_types)
         dst = max(content_type.pk for content_type in self.content_types)
 
-        with CaptureQueriesContext(connection) as queries:
+        with self.assertNumQueries(2) as queries:
             context = make_chart(queryset, "id", bins=[src, dst])
 
-        queries = self.data_queries(queries)
-        assert len(queries) == 2
         self.assert_bounds_query(queries)
         assert context["x_from"] == src
         assert context["x_to"] == dst
@@ -263,11 +253,9 @@ class MakeChartTest(TestCase):
     def test_datetime_chart_preserves_time_bounds(self):
         queryset = Session.objects.filter(session_key__startswith="utils-chart-")
 
-        with CaptureQueriesContext(connection) as queries:
+        with self.assertNumQueries(2) as queries:
             context = make_chart(queryset, "expire_date", bins=[self.started_at, self.finished_at])
 
-        queries = self.data_queries(queries)
-        assert len(queries) == 2
         self.assert_bounds_query(queries)
         assert context["x_type"] == "time"
         assert context["x_from"] == self.started_at.timestamp()
@@ -277,11 +265,9 @@ class MakeChartTest(TestCase):
     def test_string_chart_preserves_lexical_bounds(self):
         queryset = ContentType.objects.filter(app_label__startswith="utils_chart_")
 
-        with CaptureQueriesContext(connection) as queries:
+        with self.assertNumQueries(3) as queries:
             context = make_chart(queryset, "app_label")
 
-        queries = self.data_queries(queries)
-        assert len(queries) == 3
         self.assert_bounds_query(queries)
         assert "x_from" not in context
         assert "x_to" not in context
@@ -359,6 +345,14 @@ class CompactTestRunnerTest(SimpleTestCase):
         options = parser.parse_args(["--require-tests", "--deny-network"])
         assert options.require_tests is True
         assert options.deny_network is True
+
+    def test_parallel_workers_use_the_runner_middleware(self):
+        suite_class = CompactTestRunner.parallel_test_suite
+        setup_args = suite_class([], processes=2).process_setup_args
+        middleware = settings.MIDDLEWARE
+        with self.settings(MIDDLEWARE=[*middleware, "silk.middleware.SilkyMiddleware"]):
+            suite_class.process_setup(*setup_args)
+            assert middleware == settings.MIDDLEWARE
 
     def test_label_without_tests_is_accepted_by_default(self):
         runner = CompactTestRunner(verbosity=0)

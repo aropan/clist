@@ -6,7 +6,6 @@ from urllib.parse import urlencode
 
 import jwt
 import pytest
-from django.conf import settings
 from django.contrib.auth.models import AnonymousUser, User
 from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
@@ -183,9 +182,8 @@ class OAuthProviderCompatibilityTest(TestCase):
         assert principal.is_anonymous
 
         url = "/api/v4/coder/me/"
-        middleware = [m for m in settings.MIDDLEWARE if m != "pyclist.middleware.DebugPermissionOnlyMiddleware"]
         caches = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
-        with self.settings(MIDDLEWARE=middleware, CACHES=caches):
+        with self.settings(CACHES=caches):
             bearer = {"HTTP_AUTHORIZATION": f"Bearer {token.token}"}
             response = self.client.get(url, **bearer)
             assert response.status_code == 200, response.content

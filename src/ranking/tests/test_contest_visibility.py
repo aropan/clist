@@ -13,7 +13,6 @@ from guardian.shortcuts import assign_perm
 from lxml import html
 
 from clist.models import Contest, Problem, ProblemTag, ProblemVerdict, Resource
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from ranking.consumers import ContestConsumer
 from ranking.models import Account, Module, Stage, Statistics, VirtualStart
 from ranking.views import render_standings_paging
@@ -21,7 +20,6 @@ from true_coders.models import Coder, CoderList, Filter, Party
 
 
 @override_settings(
-    MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING,
     CACHES={
         "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "contest-visibility-tests"}
     },

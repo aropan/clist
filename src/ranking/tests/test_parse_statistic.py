@@ -11,13 +11,12 @@ from urllib.error import HTTPError
 import sentry_sdk
 from django.core.management import call_command
 from django.db import transaction
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from sentry_sdk.integrations.logging import LoggingIntegration
 
 from clist.models import Contest, Resource
 from clist.templatetags.extras import md_url_text
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from notification.models import Subscription, Task
 from pyclist.sentry import tag_parser_event
 from ranking import views
@@ -836,7 +835,6 @@ class CompleteResultAdditionsTest(TestCase):
                 assert self.parse().status == parse_statistic.EventStatus.COMPLETED
                 assert Statistics.objects.filter(contest=self.contest, account__key="other").exists()
 
-    @override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
     def test_celebrity_remains_user_without_place_after_two_updates(self):
         for year, name in (("1988", "Celebrity Team"), ("1989", "Celebrity")):
             with self.subTest(year=year):

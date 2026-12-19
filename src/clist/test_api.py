@@ -7,13 +7,11 @@ from oauth2_provider.models import AccessToken
 
 from clist.api.common import BaseModelResource
 from clist.models import Contest, Resource
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from true_coders.models import Coder, Filter
 
 
 @override_settings(
     CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
-    MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING,
 )
 class CoderApiTest(TestCase):
     def test_list_serializes_coders_with_missing_fields(self):

@@ -1,8 +1,6 @@
 from unittest import mock
 
-from django.db import connection
 from django.test import TestCase
-from django.test.utils import CaptureQueriesContext
 
 from clist.models import Resource
 from ranking.enums import AccountType
@@ -10,10 +8,6 @@ from ranking.models import Account
 
 
 class AccountTypeCounterTest(TestCase):
-    @staticmethod
-    def data_queries(queries):
-        return [query for query in queries if not query["sql"].lstrip().upper().startswith("EXPLAIN")]
-
     @staticmethod
     def create_resource():
         resource = Resource(host="deferred-account-type.example.com", enable=True)
@@ -24,11 +18,9 @@ class AccountTypeCounterTest(TestCase):
         resource = self.create_resource()
         Account.objects.bulk_create([Account(resource=resource, key=str(index)) for index in range(3)])
 
-        with CaptureQueriesContext(connection) as queries:
+        with self.assertNumQueries(1):
             accounts = list(Account.objects.filter(resource=resource).only("pk"))
 
-        queries = self.data_queries(queries)
-        assert len(queries) == 1, queries
         assert len(accounts) == 3
         assert all("account_type" in account.get_deferred_fields() for account in accounts)
 
@@ -38,11 +30,9 @@ class AccountTypeCounterTest(TestCase):
         account = Account.objects.only("resource_id", "info", "name").get(pk=account.pk)
         account.name = "Updated name"
 
-        with CaptureQueriesContext(connection) as queries:
+        with self.assertNumQueries(1):
             account.save(update_fields=["name"])
 
-        queries = self.data_queries(queries)
-        assert len(queries) == 1, queries
         assert "account_type" in account.get_deferred_fields()
         resource.refresh_from_db()
         assert resource.n_member_accounts == 1

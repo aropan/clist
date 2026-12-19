@@ -11,6 +11,11 @@ docker compose exec dev ./manage.py test --keepdb ranking                       
 docker compose exec dev ./manage.py test --keepdb                                      # full suite
 ```
 
+For the duration of a Django test run, `CompactTestRunner` removes Silk,
+cProfile, the dev permission gate and localhost cookie rewriting from
+`MIDDLEWARE`. Tests can count SQL queries directly with `assertNumQueries`.
+Use `modify_settings` to opt into a specific dev middleware when testing it.
+
 Use `--keepdb` for local development. The first run creates the test database and
 applies all migrations; later runs preserve it and apply only migrations added since
 the previous run. Django's normal test isolation and data cleanup still apply;

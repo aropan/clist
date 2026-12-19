@@ -9,7 +9,7 @@ from django.contrib.sessions.middleware import SessionMiddleware
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.http import Http404, HttpResponse
-from django.test import Client, RequestFactory, TestCase, override_settings
+from django.test import Client, RequestFactory, TestCase
 from django.urls import reverse
 from lxml import html
 
@@ -198,7 +198,6 @@ class OAuthAccountLinkingTest(TestCase):
         unlinked.refresh_from_db()
         assert unlinked.coder_id is None
 
-    @override_settings(DEBUG_PERMISSION_EXCLUDE_PATHS={"settings", "oauth"})
     def test_unlink_preserves_last_enabled_provider(self):
         self.existing_service.title = "Google"
         self.existing_service.save(update_fields=["title"])
@@ -309,7 +308,6 @@ class OAuthAccountLinkingTest(TestCase):
         self.assert_provider_cookie(response, "discord")
 
 
-@override_settings(DEBUG_PERMISSION_EXCLUDE_PATHS={"login", "signup", "logout"})
 class OAuthLoginProviderHintTest(TestCase):
     @classmethod
     def setUpTestData(cls):

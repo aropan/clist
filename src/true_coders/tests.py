@@ -41,16 +41,6 @@ from true_coders.views import (
 )
 from true_coders.views import accounts as accounts_view
 
-PROFILE_LINKS_MIDDLEWARE = [
-    middleware
-    for middleware in django_settings.MIDDLEWARE
-    if middleware
-    not in {
-        "pyclist.middleware.DebugPermissionOnlyMiddleware",
-        "silk.middleware.SilkyMiddleware",
-    }
-]
-
 
 class DevServiceAuthTest(SimpleTestCase):
     def test_requires_the_debug_permission(self):
@@ -560,7 +550,6 @@ class ProfileLookupTest(TestCase):
         assert context["show_history_ratings"] is False
 
 
-@override_settings(MIDDLEWARE=PROFILE_LINKS_MIDDLEWARE)
 class ProfileContestLinksTest(TestCase):
     @classmethod
     def setUpTestData(cls):

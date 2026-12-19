@@ -327,18 +327,6 @@ class ProblemSearchIndexTest(SimpleTestCase):
         assert isinstance(indexes[0], GinIndexTrgrmOps)
 
 
-# the dev container runs with DEBUG=True, which appends debug-only middleware that breaks page tests
-DEBUG_ONLY_MIDDLEWARE = {
-    # redirects anonymous requests to the login page, so rendered pages are never reached
-    "pyclist.middleware.DebugPermissionOnlyMiddleware",
-    # SILKY_PYTHON_PROFILER makes silk EXPLAIN every query, and those statements leak into the query
-    # counts captured by unrelated tests
-    "silk.middleware.SilkyMiddleware",
-}
-MIDDLEWARE_WITHOUT_DEBUG_TOOLING = [
-    middleware for middleware in settings.MIDDLEWARE if middleware not in DEBUG_ONLY_MIDDLEWARE
-]
-
 # cphof imports name virtual coders with a U+2228 prefix and a numeric id, the only non-ascii usernames
 VIRTUAL_CODER_USERNAME = "\u222842"
 VIRTUAL_CODER_LOCATION = "/coder/%E2%88%A842/"
@@ -552,7 +540,6 @@ class SitemapTest(TestCase):
         assert self.resource.host in hosts
         assert self.empty_resource.host not in hosts
 
-    @override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
     def test_resource_canonical_matches_sitemap_location(self):
         resource = next(iter(ResourcesSitemap().items()))
         expected = f'<link rel="canonical" href="http://testserver{ResourcesSitemap().location(resource)}">'
@@ -564,7 +551,6 @@ class SitemapTest(TestCase):
                 assert response.status_code == 200
                 assert expected in response.content.decode()
 
-    @override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
     def test_coder_canonical_is_percent_encoded(self):
         location = CodersSitemap().location(self.virtual_coder)
 
@@ -575,7 +561,6 @@ class SitemapTest(TestCase):
 
 
 @override_settings(
-    MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING,
     CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "ratings-tests"}},
 )
 class ResourceRatingsTest(TestCase):
@@ -665,7 +650,6 @@ class ResourceRatingsTest(TestCase):
 
 
 @override_settings(
-    MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING,
     CACHES={
         "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "resource-rating-tests"}
     },
@@ -828,7 +812,6 @@ class ResourceRatingChartTest(TestCase):
         logger.error.assert_called_once()
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class ResourceMedalDisplayTest(TestCase):
     @classmethod
     def setUpTestData(cls):

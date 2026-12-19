@@ -3,12 +3,11 @@ from unittest import mock
 
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth.models import AnonymousUser, Permission, User
-from django.test import Client, RequestFactory, TestCase, override_settings
+from django.test import Client, RequestFactory, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
 from clist.models import Contest, Resource
-from clist.tests import MIDDLEWARE_WITHOUT_DEBUG_TOOLING
 from notification.models import Subscription
 from ranking.models import Account, AccountRenaming, Statistics
 from ranking.utils import rename_account
@@ -16,7 +15,6 @@ from true_coders.models import Coder, CoderList, ListGroup, ListValue
 from true_coders.views import MAX_ACCOUNTS_TO_RENAME, rename_accounts
 
 
-@override_settings(MIDDLEWARE=MIDDLEWARE_WITHOUT_DEBUG_TOOLING)
 class AccountRenamingViewTest(TestCase):
     @classmethod
     def setUpTestData(cls):
