@@ -29,6 +29,7 @@ from ranking.models import Account, Statistics
 from utils.attrdict import AttrDict
 from utils.json_field import FloatJSONF
 from utils.logger import measure_time, suppress_db_logging_context
+from utils.mathutils import max_with_none
 
 ELO_MMR_ALGORITHM = "elo_mmr_py"
 ELO_MMR_CALCULATION_VERSION = "v4"
@@ -1202,9 +1203,10 @@ class Command(BaseCommand):
 
                 for contest in replay.invalidated_contests:
                     self.invalidate_elo_mmr_contest(contest)
+                rating_activities = {}
                 for snapshot in changed:
-                    self.save_elo_mmr_snapshot(resource, replay.settings, snapshot, now)
-                self.save_elo_mmr_accounts(resource, replay, now)
+                    self.save_elo_mmr_snapshot(resource, replay.settings, snapshot, now, rating_activities)
+                self.save_elo_mmr_accounts(resource, replay, now, rating_activities)
         except Exception as error:
             event_log.update_status(EventStatus.FAILED, message=str(error))
             raise
@@ -1264,7 +1266,7 @@ class Command(BaseCommand):
             update_fields.append("is_rated")
         contest.save(update_fields=update_fields)
 
-    def save_elo_mmr_snapshot(self, resource, settings, snapshot, now):
+    def save_elo_mmr_snapshot(self, resource, settings, snapshot, now, rating_activities):
         contest = snapshot.contest
         rankings = {ranking["statistic_id"]: ranking for ranking in snapshot.rankings}
         self.clear_elo_mmr_statistics(Statistics.objects.filter(contest=contest).exclude(pk__in=rankings))
@@ -1286,6 +1288,10 @@ class Command(BaseCommand):
                 addition = dict(statistic.addition or {})
                 addition.update({field: prediction[field] for field in ELO_MMR_RATING_FIELDS})
                 statistic.addition = addition
+                # Only real participants have statistics. Rating decay can also affect absent accounts.
+                rating_activities[statistic.account_id] = max_with_none(
+                    rating_activities.get(statistic.account_id), statistic.last_activity, contest.start_time
+                )
             statistics_to_update.append(statistic)
         if statistics_to_update:
             Statistics.objects.bulk_update(statistics_to_update, statistic_update_fields)
@@ -1321,7 +1327,7 @@ class Command(BaseCommand):
             update_fields.append("is_rated")
         contest.save(update_fields=update_fields)
 
-    def save_elo_mmr_accounts(self, resource, replay, now):
+    def save_elo_mmr_accounts(self, resource, replay, now, rating_activities):
         final_account_ids = [int(participant) for participant in replay.final]
         affected_contest_ids = [snapshot.contest.pk for snapshot in replay.snapshots]
         affected_contest_ids.extend(contest.pk for contest in replay.invalidated_contests)
@@ -1356,6 +1362,10 @@ class Command(BaseCommand):
                 account.info = {**(account.info or {}), "rating": prediction["new_rating"]}
                 account.rating_update_time = rating_time
                 update_fields.extend(["info", "rating_update_time"])
+                activity = rating_activities.get(account.pk)
+                if activity and (not account.last_rating_activity or account.last_rating_activity < activity):
+                    account.last_rating_activity = activity
+                    update_fields.append("last_rating_activity")
             account.save(update_fields=update_fields)
 
     def print_elo_mmr_top(self, replay):

@@ -334,6 +334,10 @@ class EloMmrRatingPredictionTest(TestCase):
         first_account, first_statistic = self.create_statistic(contest, "member-a", 1, AccountType.MEMBER)
         second_account, second_statistic = self.create_statistic(contest, "member-b", 2, AccountType.MEMBER)
         user_account, user_statistic = self.create_statistic(contest, "user", 3)
+        first_statistic.last_activity = contest.start_time + timedelta(minutes=35)
+        first_statistic.save(update_fields=["last_activity"])
+        later_activity = contest.end_time + timedelta(hours=1)
+        Account.objects.filter(pk=second_account.pk).update(last_rating_activity=later_activity)
         Account.objects.filter(pk=first_account.pk).update(resource_rank=10)
 
         call_command("calculate_rating_prediction", contest=contest.pk, stdout=StringIO())
@@ -352,9 +356,12 @@ class EloMmrRatingPredictionTest(TestCase):
             assert account.resource_rank == (10 if account.pk == first_account.pk else None)
             assert account.info["rating"] == account.rating
 
+        assert first_account.last_rating_activity == first_statistic.last_activity
+        assert second_account.last_rating_activity == later_activity
         user_account.refresh_from_db()
         user_statistic.refresh_from_db()
         assert user_account.rating is None
+        assert user_account.last_rating_activity is None
         assert user_account.rating_prediction is None
         assert user_statistic.rating_prediction is None
         assert not any(field in user_statistic.addition for field in ELO_MMR_RATING_FIELDS)
@@ -382,6 +389,7 @@ class EloMmrRatingPredictionTest(TestCase):
         assert account.rating_prediction
         assert statistic.rating_prediction
         assert account.rating is None
+        assert account.last_rating_activity is None
         assert not any(field in statistic.addition for field in ELO_MMR_RATING_FIELDS)
 
     def create_decay_history(self, resource):
@@ -564,6 +572,7 @@ class EloMmrRatingPredictionTest(TestCase):
         assert state["missed_contests"] == 1
         assert tracked.rating_prediction["contest"] == first_contest.pk
         assert tracked.rating_prediction["time"] == int(second_contest.end_time.timestamp())
+        assert tracked.last_rating_activity == first_contest.start_time
         assert tracked.rating == tracked.rating_prediction["new_rating"]
         assert tracked.rating <= tracked_prediction["new_rating"]
         assert tracked.rating_prediction["rating_change"] <= 0
