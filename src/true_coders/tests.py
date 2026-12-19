@@ -1018,6 +1018,23 @@ class AccountBindingTest(TestCase):
         statistic.refresh_from_db()
         assert statistic.addition["problems"]["A"]["user_solution"] == "sample"
 
+    def test_manual_update_queues_account_without_writing_resource(self):
+        account = Account.objects.create(resource=self.resource, key="player")
+        account.coders.add(self.coder)
+        Account.objects.filter(pk=account.pk).update(updated=timezone.now() + timedelta(days=1))
+        request = self.factory.post(
+            "/settings/change/", {"pk": self.coder.pk, "name": "update-account", "id": account.pk}
+        )
+        request.user = self.user
+
+        with CaptureQueriesContext(connection) as queries:
+            response = change(request)
+
+        assert response.status_code == 200
+        account.refresh_from_db()
+        assert account.updated <= timezone.now()
+        assert not any('UPDATE "clist_resource"' in query["sql"] for query in queries)
+
     def test_exact_local_account_does_not_use_discovery(self):
         account = Account.objects.create(resource=self.resource, key="missing")
 

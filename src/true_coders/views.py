@@ -1964,8 +1964,6 @@ def change(request):
         if usage["should_limit"]:
             delta = timedelta(seconds=usage["time_left"])
             return HttpResponseBadRequest(f"Try again in {humanize.naturaldelta(delta)}", status=429)
-        account.resource.n_accounts_to_update = (account.resource.n_accounts_to_update or 0) + 1
-        account.resource.save(update_fields=["n_accounts_to_update"])
         account.updated = now
         account.save(update_fields=["updated"])
     elif name == "update-statistics":
