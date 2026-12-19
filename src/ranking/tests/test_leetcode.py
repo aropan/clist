@@ -4,6 +4,11 @@ from ranking.management.modules.excepts import ExceptionParseStandings
 from ranking.management.modules.leetcode import Statistic
 
 
+class LeetcodeSourceCodeTest(SimpleTestCase):
+    def test_regional_proxy_path_is_a_string(self):
+        assert Statistic._get_proxies_file("CN") == "sharedfiles/resource/leetcode/proxies.cn"
+
+
 class LeetcodeStoredRankingPagesTest(SimpleTestCase):
     def test_extracts_pages_for_known_ranking_urls(self):
         users = ["alice@leetcode.com", "bob@leetcode.cn", "upsolver@leetcode.com"]

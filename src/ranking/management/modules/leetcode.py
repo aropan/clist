@@ -166,7 +166,7 @@ class Statistic(BaseModule):
     @staticmethod
     def _get_proxies_file(region):
         region = region or "DEFAULT"
-        return (f"sharedfiles/resource/leetcode/proxies.{region.lower()}",)
+        return f"sharedfiles/resource/leetcode/proxies.{region.lower()}"
 
     @staticmethod
     def fetch_submission(submission, req=REQ, raise_on_error=False, n_attempts=1):
