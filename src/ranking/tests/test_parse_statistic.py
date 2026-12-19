@@ -202,6 +202,32 @@ class ParseStatisticConcurrencyTest(TestCase):
                 **parse_kwargs,
             )
 
+    def test_reparse_updates_activity_on_new_solve_and_late_rating(self):
+        problems = {"A": {"result": "+", "time": "15", "time_in_seconds": 15 * 60}}
+        row = {"member": "alice", "place": 1, "solving": 1, "problems": problems}
+
+        class Statistic(BaseModule):
+            def get_standings(self, **kwargs):
+                return {"result": {"alice": copy.deepcopy(row)}}
+
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        account = Account.objects.get(resource=self.resource, key="alice")
+        assert account.last_activity == self.contest.start_time + timedelta(minutes=15)
+
+        problems["B"] = {"result": "+", "time": "35", "time_in_seconds": 35 * 60}
+        row["solving"] = 2
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        account.refresh_from_db()
+        last_solve = self.contest.start_time + timedelta(minutes=35)
+        assert account.last_activity == last_solve
+        assert account.last_rating_activity is None
+
+        row["new_rating"] = 1500
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        account.refresh_from_db()
+        assert account.last_rating_activity == last_solve
+        assert account.n_contests == 1
+
     def test_standings_publication_is_deferred_and_retried(self):
         class Statistic(BaseModule):
             get_standings = mock.Mock(

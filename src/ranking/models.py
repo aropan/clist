@@ -7,7 +7,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
 from django.db import models
 from django.db.models import F, OuterRef, Prefetch, Q, Sum
-from django.db.models.functions import Coalesce, Upper
+from django.db.models.functions import Coalesce, Greatest, Upper
 from django.db.models.signals import m2m_changed, post_delete, post_init, post_save, pre_delete, pre_save
 from django.dispatch import receiver
 from django.urls import reverse
@@ -171,22 +171,27 @@ class Account(BaseModel):
         season = f"{year}-{year + 1}"
         return season
 
-    def update_last_activity(self, statistic):
-        if statistic.last_activity and (not self.last_activity or self.last_activity < statistic.last_activity):
-            self.last_activity = statistic.last_activity
-            self.save(update_fields=["last_activity"])
+    def _advance_activity(self, field, activity, update_fields):
+        if not activity:
+            return
+        current = getattr(self, field)
+        if current and current >= activity:
+            return
+        # Another parser may have advanced the date since we read the account.
+        setattr(self, field, Greatest(field, activity))
+        if update_fields is None:
+            self.save(update_fields=[field])
+        else:
+            update_fields.append(field)
 
-    def update_last_rating_activity(self, statistic, contest=None, resource=None):
+    def update_last_activity(self, statistic, *, update_fields=None):
+        self._advance_activity("last_activity", statistic.last_activity, update_fields)
+
+    def update_last_rating_activity(self, statistic, contest=None, resource=None, *, update_fields=None):
         contest = contest or statistic.contest
         resource = resource or statistic.fetched_field("resource") or contest.resource
-        if (
-            statistic.is_rated
-            and statistic.last_activity
-            and (not self.last_rating_activity or self.last_rating_activity < statistic.last_activity)
-            and resource.is_major_kind(contest)
-        ):
-            self.last_rating_activity = statistic.last_activity
-            self.save(update_fields=["last_rating_activity"])
+        if statistic.is_rated and resource.is_major_kind(contest):
+            self._advance_activity("last_rating_activity", statistic.last_activity, update_fields)
 
     def display(self, with_resource=None):
         if not with_resource and self.name and has_season(self.key, self.name):
@@ -819,43 +824,37 @@ def statistics_post_init(sender, instance, **kwargs):
 @receiver(post_save, sender=Statistics)
 @receiver(post_delete, sender=Statistics)
 def update_account_from_statistic(signal, instance, **kwargs):
+    diff = {}
     if instance.resource.is_major_kind(instance.contest):
         if signal is post_delete:
             diff = {field: -value for field, value in instance._stats.items() if value}
-        elif signal is post_save:
+        else:
             stats = _get_statistic_stats(instance)
             diff = stats.copy()
             if not kwargs["created"]:
                 for field, value in instance._stats.items():
                     diff[field] = (diff.get(field) or 0) - (value or 0)
-        else:
-            diff = {}
-        updated_fields = []
-        for field, value in diff.items():
-            if not value:
-                continue
-            account = instance.account
-            setattr(account, field, Coalesce(F(field), 0) + value)
-            updated_fields.append(field)
-        if updated_fields:
-            instance.account.save(update_fields=updated_fields)
-            instance.account.refresh_from_db(fields=updated_fields)
-        if signal is post_save:
             instance._stats = stats
 
-    if instance.skip_in_stats or kwargs.get("update_fields"):
-        return
+    account_fields = []
+    if not instance.skip_in_stats:
+        if signal is post_delete:
+            diff["n_contests"] = -1
+        else:
+            if kwargs["created"]:
+                diff["n_contests"] = 1
+            statistic_fields = kwargs.get("update_fields")
+            if not statistic_fields or "last_activity" in statistic_fields:
+                instance.account.update_last_activity(statistic=instance, update_fields=account_fields)
+                instance.account.update_last_rating_activity(statistic=instance, update_fields=account_fields)
 
-    if signal is post_delete:
-        instance.account.n_contests -= 1
-        instance.account.save(update_fields=["n_contests"])
-    elif signal is post_save:
-        if kwargs["created"]:
-            instance.account.n_contests += 1
-            instance.account.save(update_fields=["n_contests"])
-
-        instance.account.update_last_activity(statistic=instance)
-        instance.account.update_last_rating_activity(statistic=instance)
+    for field, value in diff.items():
+        if value:
+            setattr(instance.account, field, Coalesce(F(field), 0) + value)
+            account_fields.append(field)
+    if account_fields:
+        # PostgreSQL returns the new values with the UPDATE.
+        instance.account.save(update_fields=account_fields)
 
 
 class StatisticsLog(BaseModel):

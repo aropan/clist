@@ -32,6 +32,35 @@ class StatisticsAccountCountersTest(TestCase):
             resource=self.resource, account=self.account, contest=contest, skip_in_stats=True, **kwargs
         )
 
+    def test_stale_account_preserves_counters_and_latest_activity(self):
+        # Both parsers loaded the account before either result was saved.
+        stale = Account.objects.get(pk=self.account.pk)
+        latest = self.contests[0].end_time
+        first = Statistics.objects.create(
+            resource=self.resource,
+            account=self.account,
+            contest=self.contests[0],
+            solving=3,
+            last_activity=latest,
+            addition={"new_rating": 1500},
+        )
+        # One result insert and one account update for all counters and dates.
+        with self.assertNumQueries(2):
+            Statistics.objects.create(
+                resource=self.resource,
+                account=stale,
+                contest=self.contests[1],
+                solving=5,
+                last_activity=latest - timedelta(hours=1),
+                addition={"new_rating": 1400},
+            )
+        assert (stale.n_contests, stale.solving) == (2, 8)
+        assert stale.last_activity == stale.last_rating_activity == latest
+
+        first.delete()
+        self.account.refresh_from_db()
+        assert (self.account.n_contests, self.account.solving) == (1, 5)
+
     def test_cached_statistics_with_separate_accounts_keep_all_contributions(self):
         for contest in self.contests:
             self.create_statistic(contest)
