@@ -10,8 +10,9 @@ from urllib.error import HTTPError
 
 import sentry_sdk
 from django.core.management import call_command
-from django.db import transaction
+from django.db import connection, transaction
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from sentry_sdk.integrations.logging import LoggingIntegration
 
@@ -202,6 +203,41 @@ class ParseStatisticConcurrencyTest(TestCase):
                 **parse_kwargs,
             )
 
+    def test_reparse_locks_only_statistics_and_refreshes_unchanged_rows_in_bulk(self):
+        self.contest.calculate_time = True
+        self.contest.info["standings"] = {"timeline": {"time_factor": {"2": [60, 1]}}}
+        self.contest.save(update_fields=["calculate_time", "info"])
+
+        class Statistic(BaseModule):
+            def get_standings(self, statistics, **kwargs):
+                problem = {"result": "-1"}
+                if not statistics:
+                    problem["time"] = "12:34"
+                rows = {
+                    "alice": {"member": "alice", "place": 1, "problems": {"A": problem}},
+                    "bob": {"member": "bob", "place": 2, "info": {"name": "Bob", "deleted": False}},
+                }
+                return {"result": rows}
+
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        before = timezone.now()
+        with CaptureQueriesContext(connection) as queries:
+            result = self.run_with_plugin(Statistic)
+
+        assert result.status == parse_statistic.EventStatus.COMPLETED
+        statements = [q["sql"] for q in queries if q["sql"].startswith(("SELECT", "UPDATE"))]
+        locks = [sql for sql in statements if 'FROM "ranking_statistics"' in sql and "FOR UPDATE" in sql]
+        assert len(locks) == 1
+        assert locks[0].endswith('FOR UPDATE OF "ranking_statistics"')
+        assert sum('FROM "ranking_account" WHERE' in sql for sql in statements) == 1
+        assert not any(sql.startswith('UPDATE "ranking_account"') for sql in statements)
+        writes = [sql for sql in statements if sql.startswith('UPDATE "ranking_statistics"')]
+        assert len(writes) == 1
+        assert '"addition"' not in writes[0]
+        saved = self.contest.statistics_set.filter(modified__gte=before)
+        assert saved.count() == 2
+        assert saved.get(account__key="alice").addition["problems"]["A"]["time"] == "12:34"
+
     def test_reparse_updates_activity_on_new_solve_and_late_rating(self):
         problems = {"A": {"result": "+", "time": "15", "time_in_seconds": 15 * 60}}
         row = {"member": "alice", "place": 1, "solving": 1, "problems": problems}
@@ -227,6 +263,34 @@ class ParseStatisticConcurrencyTest(TestCase):
         account.refresh_from_db()
         assert account.last_rating_activity == last_solve
         assert account.n_contests == 1
+
+    def test_reparse_updates_changed_rows_and_preserves_partial_results(self):
+        class Statistic(BaseModule):
+            def get_standings(self, statistics, **kwargs):
+                info = {"name": "Alice", "deleted": True} if statistics else {"is_team": False}
+                rows = {
+                    "alice": {"member": "alice", "place": 1, "solving": 2 if statistics else 1, "info": info},
+                    "bob": {"member": "bob", "place": 2, "bonus": True if statistics else 1},
+                    "carol": {"member": "carol", "place": 3},
+                }
+                if not statistics:
+                    rows["dan"] = {"member": "dan", "place": 4}
+                return {"result": rows, "keep_results": True}
+
+        assert self.run_with_plugin(Statistic).status == parse_statistic.EventStatus.COMPLETED
+        before = timezone.now()
+        with mock.patch.object(parse_statistic, "STATISTICS_BATCH_SIZE", 2):
+            result = self.run_with_plugin(Statistic)
+        assert result.status == parse_statistic.EventStatus.COMPLETED
+        saved = {s.account.key: s for s in self.contest.statistics_set.select_related("account")}
+        assert saved["alice"].solving == saved["alice"].account.solving == 2
+        alice = saved["alice"].account
+        assert alice.name == "Alice"
+        assert alice.deleted
+        assert alice.info["is_team"] is False
+        assert saved["bob"].addition["bonus"] is True
+        assert saved["carol"].modified >= before
+        assert saved["dan"].modified < before
 
     def test_standings_publication_is_deferred_and_retried(self):
         class Statistic(BaseModule):

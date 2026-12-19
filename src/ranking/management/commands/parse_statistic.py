@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from html import unescape
+from itertools import batched
 from math import isclose
 from random import shuffle
 from time import monotonic
@@ -92,6 +93,7 @@ from utils.traceback_with_vars import colored_format_exc
 
 EPS = 1e-9
 LONG_OPERATION_WARNING_SECONDS = 30 * 60
+STATISTICS_BATCH_SIZE = 1000
 SAFE_STANDINGS_ACTIONS = frozenset(("delete", "getRatingChanges", "skip"))
 
 
@@ -184,6 +186,40 @@ def canonize_name(name):
     if len(name) > 1024:
         name = name[:1020] + "..."
     return name
+
+
+def iter_results_with_statistics(results, accounts, statistics):
+    for batch in batched(results, STATISTICS_BATCH_SIZE, strict=False):
+        # Renames and rating history updates can change a result before we save it.
+        account_ids = {
+            row["member"]: accounts[row["member"]].pk
+            for row in batch
+            if row["member"] in accounts
+            and not row.get("_skip_update")
+            and not row.get("previous_member")
+            and not row.get("contest_addition_update")
+        }
+        locked = statistics.filter(account_id__in=account_ids.values()).order_by("pk")
+        existing = {s.account_id: s for s in locked}
+        for row in batch:
+            yield row, existing.pop(account_ids.get(row["member"]), None)
+
+
+def statistic_has_changes(statistic, defaults):
+    for field, value in defaults.items():
+        if field == "resource":
+            if statistic.resource_id != value.pk:
+                return True
+            continue
+        if field == "place" and value is not None:
+            value = str(value)
+        previous = getattr(statistic, field)
+        if previous != value:
+            return True
+        # Python considers True and 1 equal, but their JSON types differ.
+        if field == "addition" and canonize(previous) != canonize(value):
+            return True
+    return False
 
 
 def publish_standings(contest_id, statistics_ids, allow_retry=True):
@@ -546,25 +582,28 @@ class Command(BaseCommand):
                 has_statistics = False
                 n_skip_on_update = 0
                 if not no_update_results:
-                    statistics = Statistics.objects.filter(contest=contest).select_related("account")
+                    statistics = Statistics.objects.filter(contest=contest)
                     if specific_users:
                         statistics = statistics.filter(account__key__in=statistics_users)
-                    for s in statistics.iterator():
-                        addition = s.addition or {}
+                    statistics = statistics.values_list(
+                        "pk", "account__key", "addition", "place", "solving", "skip_in_stats"
+                    )
+                    for pk, key, addition, place, solving, skip_in_stats in statistics.iterator():
+                        addition = addition or {}
                         if addition.get("_skip_on_update"):
                             n_skip_on_update += 1
                             contest_log_counter["skip_on_update"] += 1
                             continue
                         if with_stats:
-                            statistics_by_key[s.account.key] = addition
-                            more_statistics_by_key[s.account.key] = {
-                                "pk": s.pk,
-                                "place": s.place,
-                                "score": s.solving,
-                                "_no_update_n_contests": s.skip_in_stats,
+                            statistics_by_key[key] = addition
+                            more_statistics_by_key[key] = {
+                                "pk": pk,
+                                "place": place,
+                                "score": solving,
+                                "_no_update_n_contests": skip_in_stats,
                             }
                             has_statistics = True
-                        statistics_to_delete.add(s.pk)
+                        statistics_to_delete.add(pk)
                 if clear_submissions_info:
                     contest.submissions_info = {}
                 standings_statistics = copy.deepcopy(statistics_by_key)
@@ -895,7 +934,7 @@ class Command(BaseCommand):
                     guess_standings_kinds = ["icpc", "scoring"]
                     standings_kinds = set(guess_standings_kinds)
                     has_more_solving = bool(contest.info.get("_more_solving"))
-                    updated_statistics_ids = []
+                    updated_statistics_ids = {}
                     contest_timeline = contest.get_timeline_info()
                     lazy_fetch_accounts = standings.pop("lazy_fetch_accounts", False)
                     has_problem_stats = False
@@ -1139,6 +1178,7 @@ class Command(BaseCommand):
                             contest.has_hidden_results = has_hidden
                             contest.save(update_fields=["has_hidden_results"])
 
+                        accounts = {}
                         if not lazy_fetch_accounts:
                             members = [r["member"] for r in results]
                             accounts = resource.account_set
@@ -1158,7 +1198,12 @@ class Command(BaseCommand):
                                 for m in matched_coders
                             }
 
-                        for r in tqdm(results, desc="update results"):
+                        statistics_objects = Statistics.objects.select_for_update(of=("self",))
+                        rows = iter_results_with_statistics(
+                            results, accounts, statistics_objects.filter(contest=contest)
+                        )
+                        unchanged_ids = []
+                        for r, statistic in tqdm(rows, total=len(results), desc="update results"):
                             skip_update = bool(r.get("_skip_update"))
                             if skip_update:
                                 continue
@@ -1315,9 +1360,6 @@ class Command(BaseCommand):
                             def update_account_info():
                                 if contest.info.get("_push_name_instead_key"):
                                     r["_name_instead_key"] = True
-                                if contest.info.get("_push_name_instead_key_to_account"):
-                                    account.info["_name_instead_key"] = True
-                                    account.save(update_fields=["info"])
 
                                 no_update_name = r.pop("_no_update_name", False)
                                 no_update_name |= "team_id" in r and "_field_update_name" not in r
@@ -1345,9 +1387,11 @@ class Command(BaseCommand):
                                         account, contest_addition_update, timedelta(days=31) if with_check else None
                                     )
 
-                                account_info = r.pop("info", {})
+                                account_info = r.pop("info", None) or {}
+                                if contest.info.get("_push_name_instead_key_to_account"):
+                                    account_info.setdefault("_name_instead_key", True)
                                 if account_info:
-                                    update_fields = ["info"]
+                                    update_fields = []
                                     if "rating" in account_info and not is_major_kind:
                                         account_info.pop("rating")
                                     if "name" in account_info:
@@ -1357,10 +1401,18 @@ class Command(BaseCommand):
                                             account.name = name
                                             update_fields.append("name")
                                     if "deleted" in account_info:
-                                        account.deleted = account_info.pop("deleted")
-                                        update_fields.append("deleted")
-                                    account.info.update(account_info)
-                                    account.save(update_fields=update_fields)
+                                        deleted = account_info.pop("deleted")
+                                        if account.deleted != deleted:
+                                            account.deleted = deleted
+                                            update_fields.append("deleted")
+                                    if any(
+                                        key not in account.info or canonize(account.info[key]) != canonize(value)
+                                        for key, value in account_info.items()
+                                    ):
+                                        account.info.update(account_info)
+                                        update_fields.append("info")
+                                    if update_fields:
+                                        account.save(update_fields=update_fields)
 
                                 if (last_submission := r.pop("_last_submission", None)) and (
                                     not account.last_submission or last_submission > account.last_submission
@@ -1530,43 +1582,38 @@ class Command(BaseCommand):
                                     and is_fast_reparse
                                 )
 
-                                if not try_calculate_time:
-                                    defaults["addition"] = addition
+                                defaults["addition"] = addition
+                                return defaults, try_calculate_time
 
-                                return defaults, addition, try_calculate_time
+                            def update_problem_times(statistic):
+                                nonlocal calculate_time
+                                problems = r.get("problems", {})
+                                p_problems = statistic.addition.get("problems", {})
 
-                            def update_after_update_or_create(statistic, created, addition, try_calculate_time):
-                                updates = {}
-                                updates["has_first_ac"] = False
-                                updated_problems = updates.setdefault("problems", [])
+                                ts = int((now - contest.start_time).total_seconds())
+                                ts = min(ts, contest.duration_in_secs)
+                                time = time_in_seconds_format(contest_timeline, ts, num=2)
+
+                                for k, v in problems.items():
+                                    v_result = v.get("result", "")
+                                    if isinstance(v_result, str) and "?" in v_result:
+                                        calculate_time = True
+                                    if "time" in v or "result" not in v:
+                                        continue
+                                    p = p_problems.get(k, {})
+                                    has_change = v.get("result") != p.get("result")
+                                    if (not has_change or contest.end_time < now) and "time" in p:
+                                        v["time"] = p["time"]
+                                    else:
+                                        v["time"] = time
+
+                            def get_standings_updates(statistic):
+                                updates = {"has_first_ac": False, "problems": []}
+                                updated_problems = updates["problems"]
                                 problems = r.get("problems", {})
 
-                                if not created:
-                                    nonlocal calculate_time
-                                    statistics_to_delete.discard(statistic.pk)
-
-                                    if contest_timeline and try_calculate_time:
-                                        p_problems = statistic.addition.get("problems", {})
-
-                                        ts = int((now - contest.start_time).total_seconds())
-                                        ts = min(ts, contest.duration_in_secs)
-                                        time = time_in_seconds_format(contest_timeline, ts, num=2)
-
-                                        for k, v in problems.items():
-                                            v_result = v.get("result", "")
-                                            if isinstance(v_result, str) and "?" in v_result:
-                                                calculate_time = True
-                                            if "time" in v or "result" not in v:
-                                                continue
-                                            p = p_problems.get(k, {})
-                                            has_change = v.get("result") != p.get("result")
-                                            if (not has_change or contest.end_time < now) and "time" in p:
-                                                v["time"] = p["time"]
-                                            else:
-                                                v["time"] = time
-
                                 if force_socket:
-                                    updated_statistics_ids.append(statistic.pk)
+                                    updated_statistics_ids[statistic.pk] = None
 
                                 previous_problems = stat.get("problems", {})
                                 for k, problem in problems.items():
@@ -1584,7 +1631,7 @@ class Command(BaseCommand):
                                     if statistic.pk in updated_statistics_ids:
                                         continue
                                     contest_log_counter["updated_statistics_problem"] += 1
-                                    updated_statistics_ids.append(statistic.pk)
+                                    updated_statistics_ids[statistic.pk] = None
 
                                 for field, lhs, rhs in (
                                     ("place", str(statistic.place), str(stat.get("place"))),
@@ -1592,11 +1639,8 @@ class Command(BaseCommand):
                                 ):
                                     if lhs != rhs and statistic.pk not in updated_statistics_ids:
                                         contest_log_counter[f"updated_statistics_{field}"] += 1
-                                        updated_statistics_ids.append(statistic.pk)
+                                        updated_statistics_ids[statistic.pk] = None
 
-                                if try_calculate_time:
-                                    statistic.addition = addition
-                                    statistic.save()
                                 return updates
 
                             @suppress_db_logging_context()
@@ -1792,7 +1836,7 @@ class Command(BaseCommand):
                             def process_subscriptions(statistic, updates):
                                 if skip_result or not with_subscription:
                                     return
-                                if addition.get("_skip_subscription") or not updates["problems"]:
+                                if statistic.addition.get("_skip_subscription") or not updates["problems"]:
                                     return
 
                                 with_top_n = (
@@ -1846,9 +1890,9 @@ class Command(BaseCommand):
                             def process_custom_subscriptions(statistic):
                                 if skip_result or not with_subscription:
                                     return
-                                if addition.get("_skip_subscription"):
+                                if statistic.addition.get("_skip_subscription"):
                                     return
-                                custom_messages = addition.get("_subscription_messages")
+                                custom_messages = statistic.addition.get("_subscription_messages")
                                 if not custom_messages:
                                     return
 
@@ -1951,15 +1995,26 @@ class Command(BaseCommand):
                                 update_problems_first_ac()
                             update_statistic_stats()
                             r.update(saved_rating_additions.get(account.pk, {}))
-                            defaults, addition, try_calculate_time = get_addition()
+                            defaults, try_calculate_time = get_addition()
 
-                            statistics_objects = Statistics.saved_objects
-                            statistics_objects = statistics_objects.select_related("account", "contest", "resource")
-                            statistic, statistic_created = statistics_objects.update_or_create(
-                                account=account,
-                                contest=contest,
-                                defaults=defaults,
-                            )
+                            statistic_created = False
+                            if statistic is None:
+                                statistic, statistic_created = statistics_objects.get_or_create(
+                                    account=account, contest=contest, defaults=defaults
+                                )
+                            if not statistic_created:
+                                statistics_to_delete.discard(statistic.pk)
+                                statistic.account = account
+                                statistic.contest = contest
+                                if contest_timeline and try_calculate_time:
+                                    update_problem_times(statistic)
+                                changed = statistic_has_changes(statistic, defaults)
+                                for field_name, field_value in defaults.items():
+                                    setattr(statistic, field_name, field_value)
+                                if changed:
+                                    statistic.save(update_fields=None if try_calculate_time else list(defaults))
+                                else:
+                                    unchanged_ids.append(statistic.pk)
 
                             n_statistics_total += 1
                             n_statistics_created += statistic_created
@@ -1967,9 +2022,7 @@ class Command(BaseCommand):
                             if statistic_created:
                                 contest_log_counter["statistics_created"] += 1
 
-                            updates = update_after_update_or_create(
-                                statistic, statistic_created, addition, try_calculate_time
-                            )
+                            updates = get_standings_updates(statistic)
 
                             update_submissions(statistic, result_submissions)
 
@@ -1999,6 +2052,10 @@ class Command(BaseCommand):
                             update_submissions_statistics_log(statistic, result_submissions)
                             upsolving_submissions = [submission["info"] for submission in result_upsolving_submissions]
                             update_submissions_statistics_log(statistic, upsolving_submissions)
+
+                        # Rating history updates use modified to select recent participations.
+                        for ids in batched(unchanged_ids, STATISTICS_BATCH_SIZE, strict=False):
+                            Statistics.objects.filter(pk__in=ids).update(modified=timezone_now())
 
                         if not specific_users:
                             for field, values in problems_values.items():
