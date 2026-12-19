@@ -1,11 +1,10 @@
 from typing import ClassVar
 
-from pytimeparse.timeparse import timeparse
 from tastypie import fields
 from tastypie.exceptions import BadRequest
 from tastypie.resources import ALL_WITH_RELATIONS
 
-from clist.api.common import BaseModelResource
+from clist.api.common import BaseModelResource, DurationField
 from clist.models import Contest, Resource
 from clist.templatetags.extras import media_size
 from true_coders.models import Filter
@@ -39,7 +38,7 @@ class ContestResource(BaseModelResource):
     event = fields.CharField("title")
     start = fields.DateTimeField("start_time")
     end = fields.DateTimeField("end_time")
-    duration = fields.DateTimeField("duration_in_secs", help_text='Time delta: Ex: "864000" or "10 days"')
+    duration = DurationField("duration_in_secs")
     href = fields.CharField("url")
     filtered = fields.BooleanField(help_text="Use user filters")
     category = fields.CharField(help_text=f"Category to filter (default: api, allowed {Filter.CATEGORIES})")
@@ -70,32 +69,9 @@ class ContestResource(BaseModelResource):
         bundle.data.pop("category")
         return bundle
 
-    def build_filters(self, filters=None, *args, **kwargs):
-        filters = filters or {}
-
-        filtered = filters.pop("filtered", None)
-        category = filters.pop("category", ["api"])
-
-        filters = super().build_filters(filters, *args, **kwargs)
-
-        if filtered is not None:
-            filters["filtered"] = filtered[-1]
-            filters["category"] = category[-1]
-
-        return filters
-
     def apply_filters(self, request, applicable_filters):
-        filtered = None
-        category = "api"
-        for f in list(applicable_filters.keys()):
-            if f.startswith("duration"):
-                v = applicable_filters.pop(f)
-                v = int(v) if v.isdigit() else timeparse(v)
-                applicable_filters[f] = v
-            elif f == "filtered":
-                filtered = applicable_filters.pop(f).lower() in ["true", "yes", "1"]
-            elif f == "category":
-                category = applicable_filters.pop(f)
+        filtered = applicable_filters.pop("filtered", None)
+        category = applicable_filters.pop("category", "api")
 
         query_set = super().apply_filters(request, applicable_filters)
 

@@ -10,8 +10,10 @@ from django.db import models
 from django.db.models import ExpressionWrapper, OuterRef, Q, Subquery
 from sql_util.utils import Exists
 from tastypie import fields
+from tastypie.exceptions import BadRequest
 
 from clist.api import v3
+from clist.api.common import IdListField
 
 # Keep these resource classes available through the v4 API module.
 from clist.api.v3 import (
@@ -89,7 +91,9 @@ class CoderResource(v3.CoderResource):
 class ProblemResource(BaseModelResource):
     name = fields.CharField("name")
     time = fields.DateTimeField("time", null=True)
-    contest_ids = fields.ListField("contest_ids", null=True, help_text="A list of data. Ex: {'abc', 26.73, 8}")
+    contest_ids = IdListField(
+        "contest_ids", null=True, help_text="Contest IDs. Filter by one ID or a comma-separated list such as 1,2."
+    )
     divisions = fields.ListField("divisions", null=True)
     kinds = fields.ListField("kinds", null=True)
     resource = fields.CharField("resource__host")
@@ -161,6 +165,13 @@ class ProblemResource(BaseModelResource):
             "n_total",
             "rating",
         ]
+
+    def apply_filters(self, request, applicable_filters):
+        if {"note_text__exact", "note_text__in"}.intersection(applicable_filters) and not getattr(
+            request.user, "coder", None
+        ):
+            raise BadRequest("A coder profile is required to filter by note.")
+        return super().apply_filters(request, applicable_filters)
 
     def get_object_list(self, request):
         problems = super().get_object_list(request)

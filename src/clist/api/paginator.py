@@ -1,12 +1,15 @@
 import json
 
+from django.core.exceptions import EmptyResultSet
 from django.db import connection
 from tastypie.paginator import Paginator
+
+from clist.api.common import parse_boolean
 
 
 class EstimatedCountPaginator(Paginator):
     def __init__(self, request_data, *args, **kwargs):
-        self.return_total_count = request_data.get("total_count") in ["true", "1", "yes"]
+        self.return_total_count = parse_boolean("total_count", request_data.get("total_count"))
         super().__init__(request_data, *args, **kwargs)
 
     def get_next(self, limit, offset, count):
@@ -28,18 +31,17 @@ class EstimatedCountPaginator(Paginator):
         return self._get_postgres_estimated_count()
 
     def _get_postgres_estimated_count(self):
-        cursor = connection.cursor()
         query = self.objects.all().query
-
-        # Remove limit and offset from the query, and extract sql and params.
-        query.low_mark = None
-        query.high_mark = None
-        query, params = self.objects.query.sql_with_params()
+        query.clear_limits()
+        try:
+            sql, params = query.sql_with_params()
+        except EmptyResultSet:
+            return 0
 
         # Fetch the estimated rowcount from EXPLAIN json output.
-        query = f"explain (format json) {query}"
-        cursor.execute(query, params)
-        explain = cursor.fetchone()[0]
+        with connection.cursor() as cursor:
+            cursor.execute(f"explain (format json) {sql}", params)
+            explain = cursor.fetchone()[0]
         # Database adapters may return JSON as text.
         if isinstance(explain, str):
             explain = json.loads(explain)

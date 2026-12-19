@@ -1,12 +1,11 @@
 import json
 import re
+from datetime import timedelta
 from typing import ClassVar
 
 import arrow
 from django.conf import settings
-from django.core.exceptions import FieldDoesNotExist
 from django.db.models import CharField, IntegerField, JSONField, Value
-from django.db.models.constants import LOOKUP_SEP
 from django.db.models.expressions import F
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
@@ -16,8 +15,8 @@ from tastypie import fields
 from tastypie.exceptions import BadRequest
 from tastypie.utils import trailing_slash
 
-from clist.api.common import BaseModelResource as CommmonBaseModuelResource
-from clist.api.common import is_true_value
+from clist.api.common import BaseModelResource as CommonBaseModelResource
+from clist.api.common import DurationField, parse_boolean
 from clist.api.paginator import EstimatedCountPaginator
 from clist.api.serializers import ContestAtomSerializer, use_in_atom_format
 from clist.models import Contest, Resource
@@ -27,41 +26,13 @@ from pyclist.context_processors import coder_time_info
 from ranking.models import Account, Statistics
 from true_coders.models import Coder, Filter
 from utils.db import get_order_by
-from utils.timetools import parse_duration
 
 
-class BaseModelResource(CommmonBaseModuelResource):
-    class Meta(CommmonBaseModuelResource.Meta):
+class BaseModelResource(CommonBaseModelResource):
+    response_options: ClassVar = ("total_count",)
+
+    class Meta(CommonBaseModelResource.Meta):
         paginator_class = EstimatedCountPaginator
-
-    def build_filters(self, filters=None, *args, **kwargs):
-        filters = filters or {}
-        filters.pop("total_count", None)
-
-        custom_filters = {}
-        for filter_expr in list(filters):
-            filter_bits = filter_expr.split(LOOKUP_SEP)
-            field_name = filter_bits.pop(0)
-            if field_name not in self.fields:
-                continue
-            try:
-                django_field_name = self.fields[field_name].attribute
-                self._meta.object_class._meta.get_field(django_field_name)
-                continue
-            except FieldDoesNotExist:
-                pass
-            filter_type = filter_bits.pop() if filter_bits else "exact"
-            lookup_bits = self.check_filtering(field_name, filter_type, filter_bits)
-            value = self.filter_value_to_python(filters[filter_expr], field_name, filters, filter_expr, filter_type)
-            db_field_name = LOOKUP_SEP.join(lookup_bits)
-            qs_filter = f"{db_field_name}{LOOKUP_SEP}{filter_type}"
-            custom_filters[qs_filter] = value
-            filters.pop(filter_expr)
-
-        filters = super().build_filters(filters, *args, **kwargs)
-
-        filters.update(custom_filters)
-        return filters
 
     def dehydrate(self, *args, **kwargs):
         bundle = super().dehydrate(*args, **kwargs)
@@ -132,7 +103,7 @@ class ContestResource(BaseModelResource):
     format_time = fields.BooleanField(
         help_text="Boolean data (default true if format is atom). Convert time to user timezone and timeformat"
     )
-    duration = fields.DateTimeField("duration_in_secs", help_text='Time delta: Ex: "864000" or "10 days"')
+    duration = DurationField("duration_in_secs")
     href = fields.CharField("url")
     filtered = fields.BooleanField(help_text="Use user filters")
     category = fields.CharField(help_text=f"Category to filter (default: api, allowed {Filter.CATEGORIES})")
@@ -142,10 +113,10 @@ class ContestResource(BaseModelResource):
     releated_resource = fields.ForeignKey(ResourceResource, "resource", use_in=use_in_atom_format, full=True)
     updated = fields.DateTimeField("updated", use_in=use_in_atom_format)
     start_time = fields.DateTimeField("start_time", use_in=use_in_atom_format)
-    start_time__during = fields.DateTimeField(
+    start_time__during = DurationField(
         help_text='Time delta: Ex: "864000" or "10 days" (default "1 day" if format is atom)'
     )
-    end_time__during = fields.DateTimeField(help_text='Time delta: Ex: "864000" or "10 days"')
+    end_time__during = DurationField()
 
     class Meta(BaseModelResource.Meta):
         abstract = False
@@ -214,66 +185,42 @@ class ContestResource(BaseModelResource):
 
         return bundle
 
-    def build_filters(self, filters=None, *args, **kwargs):
-        filters = filters or {}
-        upcoming = filters.pop("upcoming", None)
-        filtered = filters.pop("filtered", None)
-        category = filters.pop("category", ["api"])
-        with_problems = filters.pop("with_problems", None)
-        format_time = filters.pop("format_time", None)
-        start_time__during = filters.pop("start_time__during", None)
-        end_time__during = filters.pop("end_time__during", None)
-        filters = super().build_filters(filters, *args, **kwargs)
-        if filtered is not None:
-            filters["filtered"] = filtered[-1]
-            filters["category"] = category[-1]
-        if upcoming:
-            filters["upcoming"] = upcoming[-1]
-        if with_problems:
-            filters["with_problems"] = with_problems[-1]
-        if format_time:
-            filters["format_time"] = format_time[-1]
-        if start_time__during:
-            filters["start_time__during"] = start_time__during[-1]
-        if end_time__during:
-            filters["end_time__during"] = end_time__during[-1]
-        return filters
-
     def apply_filters(self, request, applicable_filters):
         is_atom = request.GET.get("format") in ["atom", "rss"]
-        for f in list(applicable_filters.keys()):
-            if f.startswith("duration"):
-                applicable_filters[f] = parse_duration(applicable_filters[f]).total_seconds()
         filtered = applicable_filters.pop("filtered", None)
-        category = applicable_filters.pop("category", None)
-        upcoming = applicable_filters.pop("upcoming", "true" if is_atom else None)
+        category = applicable_filters.pop("category", "api")
+        upcoming = applicable_filters.pop("upcoming", True if is_atom else None)
         with_problems = applicable_filters.pop("with_problems", None)
-        format_time = applicable_filters.pop("format_time", "true" if is_atom else None)
+        format_time = applicable_filters.pop("format_time", is_atom)
 
-        if is_atom and "start_time__during" not in applicable_filters:
-            applicable_filters["start_time__during"] = "1 day"
+        start_during = applicable_filters.pop("start_time__during", now() + timedelta(days=1) if is_atom else None)
+        end_during = applicable_filters.pop("end_time__during", None)
 
         qs = super().apply_filters(request, applicable_filters)
         qs = qs.select_related("resource")
+        if start_during is not None:
+            qs = qs.filter(start_time__lt=start_during)
+        if end_during is not None:
+            qs = qs.filter(end_time__lt=end_during)
 
         if filtered is not None:
             coder = getattr(request.user, "coder", None)
             if coder is None:
                 raise BadRequest("A coder profile is required for filtered contests")
             filter_ = coder.get_contest_filter([category])
-            if not is_true_value(filtered):
+            if not filtered:
                 filter_ = ~filter_
             qs = qs.filter(filter_)
 
-        if is_true_value(with_problems):
+        if with_problems:
             qs = qs.annotate(problems=Cast(KeyTextTransform("problems", "info"), CharField()))
 
-        if is_true_value(format_time):
+        if format_time:
             time_info = coder_time_info(request)
             qs = qs.annotate(format_time_info=Value(time_info, JSONField()))
 
         if upcoming is not None:
-            query = "end_time__gt" if is_true_value(upcoming) else "end_time__lte"
+            query = "end_time__gt" if upcoming else "end_time__lte"
             qs = qs.filter(**{query: now()})
 
         return qs
@@ -316,24 +263,10 @@ class StatisticsResource(BaseModelResource):
         ordering: ClassVar = ["id", "score", "place", "new_rating", "rating_change", "date"]
         detail_allowed_methods: ClassVar = []
 
-    def build_filters(self, filters=None, *args, **kwargs):
-        filters = filters or {}
-        tmp = {}
-        for k in "new_rating__isnull", "rating_change__isnull", "coder_id", "with_problems", "with_more_fields":
-            val = filters.pop(k, None)
-            if val:
-                tmp[k] = val[0]
-        filters = super().build_filters(filters, *args, **kwargs)
-        filters.update(tmp)
-        return filters
-
     def apply_filters(self, request, applicable_filters):
         one_of = ["contest_id__exact", "contest_id__in", "account_id__exact", "account_id__in", "coder_id"]
-        for k in one_of:
-            if applicable_filters.get(f"{k}"):
-                break
-        else:
-            raise BadRequest(f"One of {[k.split('__')[0] for k in one_of]} is required")
+        if not any(applicable_filters.get(key) is not None for key in one_of):
+            raise BadRequest("One of contest_id, account_id or coder_id is required.")
 
         rating_change_isnull = applicable_filters.pop("rating_change__isnull", None)
         new_rating_isnull = applicable_filters.pop("new_rating__isnull", None)
@@ -345,9 +278,9 @@ class StatisticsResource(BaseModelResource):
         qs = qs.select_related("account", "contest")
 
         if rating_change_isnull is not None:
-            qs = qs.filter(addition__rating_change__isnull=is_true_value(rating_change_isnull))
+            qs = qs.filter(addition__rating_change__isnull=rating_change_isnull)
         if new_rating_isnull is not None:
-            qs = qs.filter(addition__new_rating__isnull=is_true_value(new_rating_isnull))
+            qs = qs.filter(addition__new_rating__isnull=new_rating_isnull)
         if coder_id is not None:
             qs = qs.filter(account__coders=coder_id)
 
@@ -358,10 +291,10 @@ class StatisticsResource(BaseModelResource):
             .annotate(rating_change=Cast(KeyTextTransform("rating_change", "addition"), IntegerField()))
         )
 
-        if is_true_value(with_problems):
+        if with_problems:
             qs = qs.annotate(problems=Cast(KeyTextTransform("problems", "addition"), JSONField()))
 
-        if is_true_value(with_more_fields):
+        if with_more_fields:
             qs = qs.annotate(more_fields=Cast(F("addition"), JSONField()))
 
         return qs
@@ -442,7 +375,7 @@ def use_in_me_only(bundle, *args, **kwargs):
 
 
 def use_in_detail_only(bundle, *args, **kwargs):
-    with_accounts = is_true_value(bundle.request.GET.get("with_accounts"))
+    with_accounts = parse_boolean("with_accounts", bundle.request.GET.get("with_accounts"))
     query_by_id = bool(bundle.request.GET.get("id") or bundle.request.GET.get("username"))
     api_version = get_api_version(bundle)
     url = reverse(
@@ -451,7 +384,45 @@ def use_in_detail_only(bundle, *args, **kwargs):
     return with_accounts or query_by_id or not (url == bundle.request.path or use_in_me_only(bundle, *args, **kwargs))
 
 
-class CoderResource(BaseModelResource):
+class BaseCoderResource(BaseModelResource):
+    response_options: ClassVar = (*BaseModelResource.response_options, "with_accounts")
+
+    class Meta(BaseModelResource.Meta):
+        abstract = True
+
+    def me(self, request, *args, **kwargs):
+        return self.dispatch("detail", request, **kwargs)
+
+    def prepend_urls(self):
+        return [
+            re_path(
+                rf"^(?P<resource_name>{self._meta.resource_name})/me{trailing_slash}$",
+                self.wrap_view("me"),
+                name="api_dispatch_me",
+            )
+        ]
+
+    def dehydrate(self, *args, **kwargs):
+        bundle = super().dehydrate(*args, **kwargs)
+        for k in self.fields:
+            if k in bundle.data and not bundle.data[k] and isinstance(bundle.data[k], str):
+                bundle.data[k] = None
+        bundle.data.pop("with_accounts", None)
+        return bundle
+
+    def apply_filters(self, request, applicable_filters):
+        bundle = self.build_bundle(request=request)
+        qs = super().apply_filters(request, applicable_filters)
+        if use_in_me_only(bundle) or "me" in request.GET:
+            qs = qs.filter(user=request.user) if request.user.is_authenticated else qs.none()
+        qs = qs.select_related("user")
+
+        if use_in_detail_only(bundle):
+            qs = qs.prefetch_related("account_set__resource")
+        return qs
+
+
+class CoderResource(BaseCoderResource):
     username = fields.CharField("username")
     first_name = fields.CharField("user__first_name", null=True)
     last_name = fields.CharField("user__last_name", null=True)
@@ -485,44 +456,3 @@ class CoderResource(BaseModelResource):
             }
         ]
         ordering: ClassVar = ["id", "n_accounts"]
-
-    def me(self, request, *args, **kwargs):
-        kwargs["me"] = True
-        return self.dispatch("detail", request, **kwargs)
-
-    def prepend_urls(self):
-        return [
-            re_path(
-                rf"^(?P<resource_name>{self._meta.resource_name})/me{trailing_slash}$",
-                self.wrap_view("me"),
-                name="api_dispatch_me",
-            )
-        ]
-
-    def dehydrate(self, *args, **kwargs):
-        bundle = super().dehydrate(*args, **kwargs)
-        for k in self.fields:
-            if k in bundle.data and not bundle.data[k] and isinstance(bundle.data[k], str):
-                bundle.data[k] = None
-        bundle.data.pop("with_accounts", None)
-        return bundle
-
-    def build_filters(self, filters=None, *args, **kwargs):
-        filters = filters or {}
-        me = filters.pop("me", None)
-        filters.pop("with_accounts", None)
-        filters = super().build_filters(filters, *args, **kwargs)
-        filters["me"] = me
-        return filters
-
-    def apply_filters(self, request, applicable_filters):
-        me = applicable_filters.pop("me", None)
-        qs = super().apply_filters(request, applicable_filters)
-        if me:
-            qs = qs.filter(user=request.user) if request.user.is_authenticated else qs.none()
-        qs = qs.select_related("user")
-
-        fake_bundle = type("obj", (object,), {"request": request})
-        if use_in_detail_only(fake_bundle):
-            qs = qs.prefetch_related("account_set__resource")
-        return qs

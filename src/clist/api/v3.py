@@ -3,13 +3,12 @@
 
 from typing import ClassVar
 
-from django.urls import re_path
 from tastypie import fields
-from tastypie.utils import trailing_slash
 
 # Keep these resource classes available through the v3 API module.
 from clist.api.v2 import (
     AccountResource,
+    BaseCoderResource,
     BaseModelResource,
     ContestResource,  # ruff: ignore[unused-import]
     ResourceResource,  # ruff: ignore[unused-import]
@@ -28,7 +27,7 @@ def use_for_is_virtual(bundle, *args, **kwargs):
     return bundle.data["is_virtual"]
 
 
-class CoderResource(BaseModelResource):
+class CoderResource(BaseCoderResource):
     handle = fields.CharField("username")
     is_virtual = fields.BooleanField("is_virtual")
     first_name = fields.CharField(
@@ -80,46 +79,5 @@ class CoderResource(BaseModelResource):
         ]
         ordering: ClassVar = ["id", "n_accounts"]
 
-    def me(self, request, *args, **kwargs):
-        kwargs["me"] = True
-        return self.dispatch("detail", request, **kwargs)
-
-    def prepend_urls(self):
-        return [
-            re_path(
-                rf"^(?P<resource_name>{self._meta.resource_name})/me{trailing_slash}$",
-                self.wrap_view("me"),
-                name="api_dispatch_me",
-            )
-        ]
-
-    def dehydrate(self, *args, **kwargs):
-        bundle = super().dehydrate(*args, **kwargs)
-        for k in self.fields:
-            if k in bundle.data and not bundle.data[k] and isinstance(bundle.data[k], str):
-                bundle.data[k] = None
-        bundle.data.pop("with_accounts", None)
-        return bundle
-
     def dehydrate_display_name(self, bundle):
         return self.fields["display_name"].convert(bundle.obj.settings.get("display_name"))
-
-    def build_filters(self, filters=None, *args, **kwargs):
-        filters = filters or {}
-        me = filters.pop("me", None)
-        filters.pop("with_accounts", None)
-        filters = super().build_filters(filters, *args, **kwargs)
-        filters["me"] = me
-        return filters
-
-    def apply_filters(self, request, applicable_filters):
-        me = applicable_filters.pop("me", None)
-        qs = super().apply_filters(request, applicable_filters)
-        if me:
-            qs = qs.filter(user=request.user) if request.user.is_authenticated else qs.none()
-        qs = qs.select_related("user")
-
-        fake_bundle = type("obj", (object,), {"request": request})
-        if use_in_detail_only(fake_bundle):
-            qs = qs.prefetch_related("account_set__resource")
-        return qs
