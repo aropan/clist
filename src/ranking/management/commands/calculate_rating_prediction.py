@@ -25,6 +25,8 @@ from clist.templatetags.extras import get_item
 from logify import live as tqdm
 from logify.live import register_live_logger
 from logify.models import EventLog, EventStatus
+from logify.utils import failed_on_exception
+from ranking.legacy_rating import calculate_expected_ratings, f
 from ranking.models import Account, Statistics
 from utils.attrdict import AttrDict
 from utils.json_field import FloatJSONF
@@ -92,17 +94,6 @@ class EloMmrRatedContest:
 
 
 @njit
-def E(delta: float):
-    return 1 / (1 + 10 ** (-delta / 400))
-
-
-@njit
-def f(k: int):
-    p = 5.0 / 7.0
-    return 1 / (1 + 1 * (1 - p**k) / (1 - p))
-
-
-@njit
 def binary_search(arr, val):
     left = 0
     right = len(arr)
@@ -113,79 +104,6 @@ def binary_search(arr, val):
         else:
             right = middle
     return left
-
-
-@njit
-def rating_weight(rating, offset):
-    exponent = (float(rating) - offset) / 400
-    # Keep weights and their ratios within the normal float64 range.
-    return 10.0**exponent if -150 <= exponent <= 150 else 0.0
-
-
-@njit
-def rank_probability_sum(ratings, weights, rating, weight, e_rank):
-    if weights.size and weight:
-        for w in weights:
-            e_rank += w / (w + weight)
-    else:
-        for r in ratings:
-            e_rank += E(r - rating)
-    return e_rank
-
-
-@njit
-def enough_rating_for_rank_mean(ratings, weights, rating, offset, rank_mean):
-    weight = rating_weight(rating, offset) if weights.size else 0.0
-    return rank_probability_sum(ratings, weights, rating, weight, 1.0) < rank_mean
-
-
-@njit
-def calculate_expected_ratings(ranks, ratings, rating_limit=10000):
-    n = len(ranks)
-    expected_ratings = np.zeros((n, 2), dtype=np.float64)
-    ranks_ratings = zip(ranks, ratings)
-    offset = float(rating_limit)
-    weights = np.empty(len(ratings), dtype=np.float64)
-    for index, rating in enumerate(ratings):
-        weight = rating_weight(rating, offset)
-        if not weight:
-            weights = np.empty(0, dtype=np.float64)
-            break
-        weights[index] = weight
-
-    rank_means = []
-    for index, (rank, rating) in enumerate(ranks_ratings):
-        weight = weights[index] if weights.size else 0.0
-        e_rank = rank_probability_sum(ratings, weights, rating, weight, 0.0)
-        e_rank += 0.5
-        rank_mean = (rank * e_rank) ** 0.5
-        rank_means.append((rank_mean, 0, index))
-        rank_means.append((rank + 0.5, 1, index))
-
-    rank_means.sort()
-    window_rating = float(rating_limit)
-    rank_rating = float(rating_limit)
-    for rank_mean, field, index in rank_means:
-        right = rank_rating
-
-        while right - window_rating > 0 and enough_rating_for_rank_mean(
-            ratings, weights, right - window_rating, offset, rank_mean
-        ):
-            window_rating *= 2
-        if not enough_rating_for_rank_mean(ratings, weights, right - window_rating / 2, offset, rank_mean):
-            window_rating /= 2
-
-        left = max(right - window_rating, 0)
-        while right - left > 1e-3:
-            middle = (left + right) / 2
-            if enough_rating_for_rank_mean(ratings, weights, middle, offset, rank_mean):
-                right = middle
-            else:
-                left = middle
-        rank_rating = right
-        expected_ratings[index][field] = rank_rating
-
-    return expected_ratings
 
 
 def calculate_rating_prediction(rankings):
@@ -255,6 +173,8 @@ def get_old_ratings(contest):
 
     rankings = {}
     for statistic in statistics:
+        if statistic.rank <= 0:
+            raise ValueError(f"Invalid rank {statistic.rank} for contest {contest.pk}, statistic {statistic.pk}")
         ranking = {
             "rank": statistic.rank,
             "member": statistic.member,
@@ -1055,7 +975,7 @@ class Command(BaseCommand):
                 name="calculate_rating_prediction", related=contest, status=EventStatus.IN_PROGRESS
             )
 
-        with measure_time("get_old_ratings", logger=self.logger):
+        with failed_on_exception(event_log), measure_time("get_old_ratings", logger=self.logger):
             rankings = get_old_ratings(contest)
 
         if len(rankings) < 2:

@@ -10,6 +10,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from clist.models import Contest, Resource
+from logify.models import EventLog, EventStatus
 from ranking.enums import AccountType
 from ranking.management.commands.calculate_rating_prediction import (
     ABSENT_PARTICIPANT_DECAY_FIELD,
@@ -20,6 +21,7 @@ from ranking.management.commands.calculate_rating_prediction import (
     apply_elo_mmr_absent_rating_cap,
     calculate_elo_mmr_replay,
     calculate_expected_ratings,
+    calculate_rating_prediction,
     get_elo_mmr_rated_contests,
     get_elo_mmr_settings,
     get_elo_mmr_standings,
@@ -902,6 +904,44 @@ class EloMmrRatingPredictionTest(TestCase):
             actual = calculate_expected_ratings(np.array(ranks), np.array(ratings))
             np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=0)
 
+    def test_legacy_rating_kernel_rejects_non_positive_rank(self):
+        for rank in (0, -1):
+            with self.subTest(rank=rank), self.assertRaisesMessage(ValueError, "ranks must be positive"):
+                calculate_expected_ratings(np.array([1, rank, 2]), np.array([1200, 1400, 1600]))
+
+    def test_legacy_performance_at_rounding_boundary(self):
+        # At exactly 5312.5 a strict rank comparison must select the next search point.
+        ratings = calculate_expected_ratings(np.array([1, 2, 3]), np.full(3, 5312.5))
+        assert round(ratings[1, 1]) == 5313
+
+    def test_legacy_rounding_after_many_results_at_limit(self):
+        cases = ((1036, 552, 9977, 9995), (1037, 862, 9724, 9949))
+        for size, rank, expected_perf, expected_rating in cases:
+            with self.subTest(size=size, rank=rank):
+                rankings = [{"rank": i, "old_rating": 10000, "n_contests": 1} for i in range(1, size + 1)]
+                calculate_rating_prediction(rankings)
+                row = rankings[rank - 1]
+                assert round(row["rating_perf"]) == expected_perf
+                assert row["old_rating"] + round(row["rating_change"]) == expected_rating
+
+    def test_legacy_search_below_interpolation_range(self):
+        # After 543 participants hit the limit in both columns, the next group pushes a probe below -5000.
+        cases = ((575, 13352, 758, 554, 883, 794), (586, 13416, 779, 553, 998, 833))
+        for size, high, low, rank, expected_perf, expected_rating in cases:
+            with self.subTest(size=size, rank=rank):
+                rankings = [
+                    {"rank": i, "old_rating": high if i <= 543 else low, "n_contests": 1} for i in range(1, size + 1)
+                ]
+                row = rankings[rank - 1]
+                calculate_rating_prediction(rankings)
+                assert round(row["rating_perf"]) == expected_perf
+                assert row["old_rating"] + round(row["rating_change"]) == expected_rating
+
+    def test_legacy_search_recovers_after_many_results_at_limit(self):
+        ratings = calculate_expected_ratings(np.arange(1, 1201), np.full(1200, 10000))
+        assert ratings[0, 1] == 10000
+        assert round(ratings[-1, 1]) == 8648
+
     def test_legacy_rating_prediction_still_uses_existing_algorithm(self):
         resource = Resource.objects.create(
             host="legacy-rating.example.com",
@@ -923,6 +963,33 @@ class EloMmrRatingPredictionTest(TestCase):
             assert tuple(account.rating_prediction[field] for field in fields) == expected
             assert tuple(statistic.rating_prediction[field] for field in fields) == expected
             assert account.rating is None
+
+    def test_legacy_prediction_rejects_non_positive_rank(self):
+        resource = Resource.objects.create(
+            host="legacy-rating.example.com",
+            url="https://legacy-rating.example.com/",
+            enable=True,
+            rating_prediction={"initial_rating": 1500},
+        )
+        for rank in (0, -1):
+            with self.subTest(rank=rank):
+                contest = self.create_contest(resource, key=f"rank-{rank}")
+                self.create_statistic(contest, f"user-a-{rank}", 1)
+                _, invalid = self.create_statistic(contest, f"user-b-{rank}", rank)
+                self.create_statistic(contest, f"user-c-{rank}", 2)
+
+                message = f"Invalid rank {rank} for contest {contest.pk}, statistic {invalid.pk}"
+                events = EventLog.objects.filter(name="calculate_rating_prediction", object_id=contest.pk)
+                with self.assertRaisesMessage(ValueError, message):
+                    call_command("calculate_rating_prediction", contest=contest.pk, dryrun=True, stdout=StringIO())
+                assert not events.exists()
+
+                with self.assertRaisesMessage(ValueError, message):
+                    call_command("calculate_rating_prediction", contest=contest.pk, stdout=StringIO())
+                event = events.get()
+                assert event.status == EventStatus.FAILED
+                assert event.error == message
+                assert not Statistics.objects.filter(contest=contest, rating_prediction__isnull=False).exists()
 
     def test_legacy_resource_requires_contest_selector(self):
         resource = Resource.objects.create(

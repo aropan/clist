@@ -315,6 +315,14 @@ service defined in Compose before restarting the monitoring stack.
 Multi-stage: `base` (Python 3.15.2, installs locked deps via `uv`) → `dev` / `prod` /
 `nginx` / `postgres` / backup tools. The `dev` stage runs `redis-server`,
 `watchdog.bash rqworker`, then `manage.py runserver 0.0.0.0:10042`.
+The production image precompiles the legacy rating forecast for integer and
+fractional ratings and its experience weight. RQ and cron use the image's
+`NUMBA_CACHE_DIR=/var/cache/clist/numba`. Keep the cron setting in sync with
+the Dockerfile. A different CPU target can cause Numba to compile again on
+first use. To warm the cache on the target host or in the bind-mounted dev
+container, run `python -c "from ranking.legacy_rating import warmup; warmup()"`
+from the application directory. This needs neither Django nor a database.
+
 Before starting supervisord, the production stage builds static files in an isolated
 temporary directory, then publishes them to the shared volume with delayed updates
 and deletions. Nginx therefore keeps serving the previous complete set while

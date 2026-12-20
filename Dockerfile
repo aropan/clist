@@ -53,6 +53,7 @@ RUN rm install_curl.bash install_curl.sums
 RUN apt update --fix-missing && apt install -y postgresql-client
 
 ENV APPDIR=/usr/src/clist
+ENV NUMBA_CACHE_DIR=/var/cache/clist/numba
 WORKDIR $APPDIR
 
 
@@ -78,6 +79,7 @@ ENV SUPERVISOR_RQ_AUTOSTART=true
 RUN apt install -y cron redis-server logrotate rsync
 
 COPY src/ $APPDIR/
+RUN python -c "from ranking.legacy_rating import warmup; warmup()"
 RUN mkdir -p $APPDIR/logs/rqworker
 RUN chmod +x $APPDIR/scripts/start-production.bash
 RUN python -m compileall -q -j 0 $APPDIR

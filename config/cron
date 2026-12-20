@@ -1,6 +1,7 @@
 PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 DJANGO_ENV_FILE=.env.prod
 OPENBLAS_NUM_THREADS=1
+NUMBA_CACHE_DIR=/var/cache/clist/numba
 CRON_SKIP_CHECKS=1
 # Maximum random delay before Django cron commands, in seconds.
 CRON_JITTER_SECONDS=10
