@@ -18,6 +18,7 @@ from clist.utils import update_problems
 from logify import live as tqdm
 from logify.live import register_live_logger
 from logify.models import EventLog, EventStatus
+from ranking.problem_rating import calculate_division_performances
 from utils.attrdict import AttrDict
 from utils.json_field import JSONF
 from utils.rating import get_weighted_rating
@@ -273,7 +274,7 @@ class Command(BaseCommand):
                 contest.problem_rating_update_done()
                 continue
 
-            contests_divisions_data = {}
+            division_rows = defaultdict(list)
             stats = {}
             team_ids = set()
             missing_account = False
@@ -351,16 +352,7 @@ class Command(BaseCommand):
                         "place": stat.place_as_int,
                     }
 
-                    info = contests_divisions_data.setdefault(
-                        get_info_key(stat),
-                        {
-                            "wratings": [],
-                            "places": defaultdict(int),
-                            "orders": {},
-                        },
-                    )
-                    info["wratings"].append((1, old_rating))
-                    info["places"][stat.place_as_int] += 1
+                    division_rows[get_info_key(stat)].append((stat.place_as_int, old_rating))
 
             if missing_account and not ignore_missing_account:
                 n_skip_missing += 1
@@ -391,14 +383,9 @@ class Command(BaseCommand):
                 contest.problem_rating_update_done()
                 continue
 
-            for info in contests_divisions_data.values():
-                rank = 0
-                for place, size in sorted(info["places"].items()):
-                    info["orders"][place] = rank + size / 2
-                    rank += size
+            performances = {key: calculate_division_performances(rows) for key, rows in division_rows.items()}
 
             problems_infos = {}
-            caches = {}
             skip_problems = set()
             for current_contest, current_statistics in problems_contests.items():
                 for stat in tqdm.tqdm(current_statistics, total=current_statistics.count(), desc="performances"):
@@ -411,9 +398,7 @@ class Command(BaseCommand):
                             continue
                         team_ids.remove(team_id)
 
-                    info = contests_divisions_data[get_info_key(stat)]
-                    cache = caches.setdefault(get_info_key(stat), {})
-                    performance = get_weighted_rating(info["wratings"], info["orders"][stat.place_as_int], cache=cache)
+                    performance = performances[get_info_key(stat)][stat.place_as_int]
                     rating = (performance + stats[stat.pk]["old_rating"]) / 2
 
                     problems = current_contest.info["problems"]

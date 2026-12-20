@@ -2,13 +2,45 @@ from datetime import timedelta
 from io import StringIO
 from unittest import mock
 
+import numpy as np
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from clist.models import Contest, Problem, Resource
 from logify.models import EventLog, EventStatus
 from ranking.models import Account, Statistics
+from ranking.problem_rating import calculate_division_performances
+from utils.rating import get_weighted_rating
+
+
+class DivisionPerformancesTest(SimpleTestCase):
+    def test_ties_and_place_gaps_match_scalar_search_on_both_grids(self):
+        for first in (0, -5000, 10000):
+            with self.subTest(first=first):
+                rows = [(1, first), (1, 1730.25), *((place, place * 113.75 % 5000) for place in range(5, 55))]
+                wratings = [(1, rating) for _, rating in rows]
+                cache = {}
+                expected = {1: get_weighted_rating(wratings, 1, cache=cache)}
+                for rank, (place, _) in enumerate(rows[2:], start=2):
+                    expected[place] = get_weighted_rating(wratings, rank + 0.5, cache=cache)
+
+                with mock.patch("ranking.problem_rating.get_weighted_rating", wraps=get_weighted_rating) as scalar:
+                    assert calculate_division_performances(rows) == expected
+                scalar.assert_not_called()
+
+    def test_search_boundary_is_rechecked_once_for_a_tie(self):
+        for rating in (2500, 2500 - 1e-10, 2500 + 1e-10):
+            with self.subTest(rating=rating):
+                expected = get_weighted_rating([(1, rating)] * 33, 16.5)
+                with mock.patch("ranking.problem_rating.get_weighted_rating", wraps=get_weighted_rating) as scalar:
+                    assert calculate_division_performances([(1, rating)] * 33) == {1: expected}
+                scalar.assert_called_once()
+
+    def test_float32_ratings_preserve_scalar_precision(self):
+        rating = np.nextafter(np.float32(488.28125), np.float32(0))
+        expected = get_weighted_rating([(1, rating)] * 33, 16.5)
+        assert calculate_division_performances([(1, rating)] * 33) == {1: expected}
 
 
 class CalculateProblemRatingTest(TestCase):
@@ -65,6 +97,24 @@ class CalculateProblemRatingTest(TestCase):
         assert isinstance(self.problem.rating, int)
         assert self.contest.problem_rating_hash
         assert EventLog.objects.get(name="calculate_problem_rating").status == EventStatus.COMPLETED
+
+    def test_shared_problem_uses_separate_division_performances(self):
+        problems = self.contest.info["problems"]
+        self.contest.info["problems"] = {"division": {"first": problems, "second": problems}}
+        self.contest.save(update_fields=["info"])
+        for i in range(32):
+            self.add_statistic(f"first-{i}", 1 if i < 2 else 3, old_rating=1200, division="first")
+        self.add_statistic("second", 1, old_rating=2300, division="second")
+
+        self.calculate()
+
+        field = [(1, 1200)] * 32
+        top = (get_weighted_rating(field, 1) + 1200) / 2
+        rest = (get_weighted_rating(field, 17) + 1200) / 2
+        single = (get_weighted_rating([(1, 2300)], 0.5) + 2300) / 2
+        weight = (1 - 0.9) * 0.5
+        ratings = [(weight, top)] * 2 + [(weight, single)] + [(weight, rest)] * 30
+        assert self.problem.rating == round(get_weighted_rating(ratings, 3 * weight))
 
     def test_missing_rating_backfill_invalidates_hash(self):
         self.add_statistic("rated", 1, old_rating=1600)
