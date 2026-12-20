@@ -1,3 +1,4 @@
+import math
 from datetime import timedelta
 from io import StringIO
 from unittest import mock
@@ -10,7 +11,7 @@ from django.utils import timezone
 from clist.models import Contest, Problem, Resource
 from logify.models import EventLog, EventStatus
 from ranking.models import Account, Statistics
-from ranking.problem_rating import calculate_division_performances
+from ranking.problem_rating import calculate_division_performances, calculate_problem_rating
 from utils.rating import get_weighted_rating
 
 
@@ -41,6 +42,41 @@ class DivisionPerformancesTest(SimpleTestCase):
         rating = np.nextafter(np.float32(488.28125), np.float32(0))
         expected = get_weighted_rating([(1, rating)] * 33, 16.5)
         assert calculate_division_performances([(1, rating)] * 33) == {1: expected}
+
+
+class ProblemRatingTest(SimpleTestCase):
+    def test_fractional_weights_and_unweighted_probabilities(self):
+        wratings = [(0.05, 1250.25), (0.9, 1920.5), (0.45, 1510.125)] * 24
+        for solved in (0, 11.25, sum(weight for weight, _ in wratings)):
+            with self.subTest(solved=solved):
+                expected = get_weighted_rating(wratings, solved)
+                with mock.patch("ranking.problem_rating.get_weighted_rating", wraps=get_weighted_rating) as scalar:
+                    assert calculate_problem_rating(wratings, solved) == expected
+                scalar.assert_not_called()
+
+    def test_weighted_sum_near_target_preserves_addition_order(self):
+        # At the first midpoint the ordered sum is above 1.6, but a pairwise sum can fall below it.
+        wratings = [(1 - 0.9, 2500)] * 32
+        expected = get_weighted_rating(wratings, 1.6)
+        assert calculate_problem_rating(wratings, 1.6) == expected
+
+    def test_all_and_none_solved_near_probability_threshold(self):
+        n = 64
+        p = 0.95 ** (1 / n)
+        offset = 400 * math.log10(p / (1 - p))
+        for rating, solved in ((2500 + offset, n / 2), (2500 - offset, 0)):
+            for delta in (-1e-10, 0, 1e-10):
+                with self.subTest(rating=rating, delta=delta):
+                    wratings = [(0.5, rating + delta)] * n
+                    expected = get_weighted_rating(wratings, solved)
+                    with mock.patch("ranking.problem_rating.get_weighted_rating", wraps=get_weighted_rating) as scalar:
+                        assert calculate_problem_rating(wratings, solved) == expected
+                    scalar.assert_called_once()
+
+    def test_float32_ratings_preserve_scalar_precision(self):
+        rating = np.nextafter(np.float32(488.28125), np.float32(0))
+        wratings = [(1, rating)] * 33
+        assert calculate_problem_rating(wratings, 16.5) == get_weighted_rating(wratings, 16.5)
 
 
 class CalculateProblemRatingTest(TestCase):
@@ -104,7 +140,7 @@ class CalculateProblemRatingTest(TestCase):
         self.contest.save(update_fields=["info"])
         for i in range(32):
             self.add_statistic(f"first-{i}", 1 if i < 2 else 3, old_rating=1200, division="first")
-        self.add_statistic("second", 1, old_rating=2300, division="second")
+        self.add_statistic("second", 1, old_rating=2300, new_rating=2400, division="second")
 
         self.calculate()
 
@@ -112,9 +148,9 @@ class CalculateProblemRatingTest(TestCase):
         top = (get_weighted_rating(field, 1) + 1200) / 2
         rest = (get_weighted_rating(field, 17) + 1200) / 2
         single = (get_weighted_rating([(1, 2300)], 0.5) + 2300) / 2
-        weight = (1 - 0.9) * 0.5
-        ratings = [(weight, top)] * 2 + [(weight, single)] + [(weight, rest)] * 30
-        assert self.problem.rating == round(get_weighted_rating(ratings, 3 * weight))
+        weight = 1 - 0.9
+        ratings = [(weight / 2, top)] * 2 + [(weight, single)] + [(weight / 2, rest)] * 30
+        assert self.problem.rating == round(get_weighted_rating(ratings, 2 * weight))
 
     def test_missing_rating_backfill_invalidates_hash(self):
         self.add_statistic("rated", 1, old_rating=1600)

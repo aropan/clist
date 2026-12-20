@@ -1,16 +1,24 @@
-"""Batch the unit-weight performance searches for one contest division."""
+"""Division performances and weighted problem difficulty ratings."""
 
+import math
 from collections import Counter
 from functools import lru_cache
 
 import numpy as np
 
-from utils.rating import RATING_SCALE, RATING_SEARCH_MAX, RATING_SEARCH_STEPS, get_weighted_rating
+from utils.rating import (
+    RATING_PROBABILITY_THRESHOLD,
+    RATING_SCALE,
+    RATING_SEARCH_MAX,
+    RATING_SEARCH_STEPS,
+    get_weighted_rating,
+)
 
 # All possible binary search midpoints are interior nodes of this grid.
 _CELLS = 1 << RATING_SEARCH_STEPS
 _STEP = RATING_SEARCH_MAX / _CELLS
 _MIN_FFT_SIZE = 24
+_MIN_VECTOR_SIZE = 32
 
 
 @lru_cache(maxsize=2)
@@ -48,12 +56,14 @@ def _exact_performances(ratings, targets):
     return [get_weighted_rating(wratings, target, cache=cache) for target in targets]
 
 
+def _is_vectorizable_rating(rating):
+    # NumPy scalar types can change the precision of the original arithmetic.
+    return type(rating) in (int, float) and -RATING_SEARCH_MAX <= rating <= 2 * RATING_SEARCH_MAX
+
+
 def _performances(ratings, targets):
     n = len(ratings)
-    # NumPy scalar types can change the precision of the original arithmetic.
-    if n < _MIN_FFT_SIZE or any(
-        type(r) not in (int, float) or not -RATING_SEARCH_MAX <= r <= 2 * RATING_SEARCH_MAX for r in ratings
-    ):
+    if n < _MIN_FFT_SIZE or not all(map(_is_vectorizable_rating, ratings)):
         return _exact_performances(ratings, targets)
 
     # Targets lie in [0.5, n-0.5]. A product above 0.95 puts the sum within
@@ -92,3 +102,51 @@ def calculate_division_performances(rows):
 
     ratings = [rating for _, rating in rows]
     return dict(zip(places, _performances(ratings, targets), strict=True))
+
+
+def _can_vectorize_problem(wratings, solved):
+    if len(wratings) < _MIN_VECTOR_SIZE or type(solved) not in (int, float):
+        return False
+    return all(
+        type(weight) in (int, float) and 0 <= weight <= 1 and _is_vectorizable_rating(rating)
+        for weight, rating in wratings
+    )
+
+
+def calculate_problem_rating(wratings, solved):
+    """Search for one problem's rating given the weighted number of solves."""
+    if not _can_vectorize_problem(wratings, solved):
+        return get_weighted_rating(wratings, solved)
+
+    n = len(wratings)
+    weights, ratings = np.asarray(wratings, dtype=float).T
+    factors = 10 ** (-ratings / RATING_SCALE)
+    threshold = RATING_PROBABILITY_THRESHOLD
+    # Allow for factoring the power and changing the original order of addition.
+    guard = n * (1e-12 + 4 * n * np.finfo(float).eps)
+    limit = -math.log(threshold) + guard
+    left, right = 0, RATING_SEARCH_MAX
+    for _ in range(RATING_SEARCH_STEPS):
+        middle = (left + right) / 2
+        probabilities = 1 / (1 + 10 ** (middle / RATING_SCALE) * factors)
+
+        # Both products are unweighted. Since prod(p) <= exp(-sum(1-p)),
+        # only compute them when they could reach the threshold.
+        expected = probabilities.sum()
+        positive = probabilities.prod() if n - expected <= limit else 0.0
+        negative = (1 - probabilities).prod() if expected <= limit else 0.0
+        if abs(positive - threshold) <= guard or abs(negative - threshold) <= guard:
+            return get_weighted_rating(wratings, solved)
+        if positive > threshold:
+            left = middle
+        elif negative > threshold:
+            right = middle
+        else:
+            total = (weights * probabilities).sum()
+            if abs(total - solved) <= guard:
+                return get_weighted_rating(wratings, solved)
+            if total < solved:
+                right = middle
+            else:
+                left = middle
+    return (left + right) / 2

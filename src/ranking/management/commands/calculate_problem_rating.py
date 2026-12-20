@@ -18,7 +18,7 @@ from clist.utils import update_problems
 from logify import live as tqdm
 from logify.live import register_live_logger
 from logify.models import EventLog, EventStatus
-from ranking.problem_rating import calculate_division_performances
+from ranking.problem_rating import calculate_division_performances, calculate_problem_rating
 from utils.attrdict import AttrDict
 from utils.json_field import JSONF
 from utils.rating import get_weighted_rating
@@ -427,7 +427,7 @@ class Command(BaseCommand):
             for problem_key, problem_info in problems_infos.items():
                 if problem_key in skip_problems:
                     continue
-                rating = get_weighted_rating(problem_info["wratings"], problem_info["solved"])
+                rating = calculate_problem_rating(problem_info["wratings"], problem_info["solved"])
                 problem_ratings[problem_key] = round(rating)
 
             if not args.dryrun:

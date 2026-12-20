@@ -8,6 +8,7 @@ from pytz import utc
 RATING_SEARCH_MAX = 5000
 RATING_SEARCH_STEPS = 14
 RATING_SCALE = 400
+RATING_PROBABILITY_THRESHOLD = 0.95
 
 
 def get_n_contests_weight(n_contests):
@@ -22,7 +23,7 @@ def get_last_activity_weight(last_activity, base=None):
     return 0.9 ** max(n_activities, 0)
 
 
-def get_weighted_rating(wratings, target, threshold=0.95, cache=None) -> float:
+def get_weighted_rating(wratings, target, threshold=RATING_PROBABILITY_THRESHOLD, cache=None) -> float:
     left = 0
     right = RATING_SEARCH_MAX
 
