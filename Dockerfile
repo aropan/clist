@@ -63,7 +63,7 @@ ENV PYTHONDONTWRITEBYTECODE=""
 ENV PYTHONPYCACHEPREFIX=/tmp/clist-pycache
 RUN --mount=type=cache,id=clist-uv-py315-trixie,target=/root/.cache/uv \
     uv sync --project / --locked --no-install-project --inexact --compile-bytecode
-RUN apt install -y redis-server
+RUN apt-get update --error-on=any && apt-get install -y redis-server
 CMD ["sh", "-c", "bash scripts/wait-for-postgres.bash; redis-server --daemonize yes --save '' --dir /tmp; scripts/watchdog.bash 'python manage.py rqworker system default parse_statistics parse_accounts' '**/*.py'; exec python manage.py runserver 0.0.0.0:10042"]
 
 COPY config/ipython_config.py .
@@ -76,7 +76,7 @@ FROM base AS prod
 ENV DJANGO_ENV_FILE=.env.prod
 ENV SUPERVISOR_CRON_AUTOSTART=true
 ENV SUPERVISOR_RQ_AUTOSTART=true
-RUN apt install -y cron redis-server logrotate rsync
+RUN apt-get update --error-on=any && apt-get install -y cron redis-server logrotate rsync
 
 COPY src/ $APPDIR/
 RUN python -c "from ranking.legacy_rating import warmup; warmup()"
