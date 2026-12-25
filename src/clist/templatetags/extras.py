@@ -1110,7 +1110,7 @@ def get_statistic_stats(addition, solving=None, with_n_medal_field=False, with_n
     ret["n_first_ac"] = n_first_ac
 
     if with_n_medal_field and (medal := addition.get("medal")):
-        for field in medal_as_n_medal_fields(medal):
+        for field in medal_as_n_medal_fields(medal, place=with_n_place_field):
             ret[field] = 1
     if with_n_place_field and (n_place_field := place_as_n_place_field(with_n_place_field)):
         ret[n_place_field] = 1

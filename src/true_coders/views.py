@@ -108,6 +108,7 @@ from ranking.models import (
     VerifiedAccount,
     VirtualStart,
 )
+from ranking.standings import AccountResourcesChanged, lock_account_resources
 from ranking.utils import rename_account
 from tg.bot import Bot
 from tg.models import Chat
@@ -3161,6 +3162,13 @@ def rename_accounts(request):
         return JsonResponse({"message": "Choose an account to keep from the selected accounts."}, status=400)
 
     with transaction.atomic():
+        # Match the standings lock order before merging results and updating resource counters.
+        resource_id = Account.objects.filter(pk=target_id).values_list("resource_id", flat=True).first()
+        if resource_id is None:
+            return JsonResponse(
+                {"message": "Some selected accounts no longer exist. Refresh your selection."}, status=400
+            )
+        locked_resources = lock_account_resources(resource_id, include_related=True)
         accounts = list(
             Account.objects
             .select_related("resource")
@@ -3172,7 +3180,7 @@ def rename_accounts(request):
             return JsonResponse(
                 {"message": "Some selected accounts no longer exist. Refresh your selection."}, status=400
             )
-        if len({account.resource_id for account in accounts}) != 1:
+        if any(account.resource_id != resource_id for account in accounts):
             return JsonResponse({"message": "Selected accounts must belong to the same resource."}, status=400)
         target = next(account for account in accounts if account.pk == target_id)
         if target.deleted:
@@ -3182,8 +3190,12 @@ def rename_accounts(request):
 
         sources = [account for account in accounts if account.pk != target_id]
         source_keys = [account.key for account in sources]
-        for account in sources:
-            target = rename_account(account, target)
+        try:
+            for account in sources:
+                target = rename_account(account, target, locked_resources=locked_resources)
+        except AccountResourcesChanged:
+            transaction.set_rollback(True)
+            return JsonResponse({"message": "Related accounts changed. Refresh your selection."}, status=409)
         LogEntry.objects.log_actions(
             user_id=request.user.pk,
             queryset=[target],

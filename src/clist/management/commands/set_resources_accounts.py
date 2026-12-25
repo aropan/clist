@@ -15,6 +15,7 @@ from clist.models import Resource
 from clist.templatetags.extras import get_item, medal_as_n_medal_fields, place_as_n_place_field
 from clist.utils import update_accounts_by_coders
 from ranking.models import Account, Statistics
+from ranking.standings import delete_accounts
 from utils.attrdict import AttrDict
 from utils.mathutils import is_close
 
@@ -399,7 +400,7 @@ class Command(BaseCommand):
                         has_statistics=False,
                         has_writers=False,
                     )
-                    counters["n_removed"], _ = qs.delete()
+                    counters["n_removed"], _ = delete_accounts(qs)
 
                 if args.update_account_urls:
                     set_account_url(accounts)

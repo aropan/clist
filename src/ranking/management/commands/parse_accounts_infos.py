@@ -28,6 +28,7 @@ from pyclist.sentry import log_operation, parser_http_status
 from ranking.management.modules.common import LOG
 from ranking.management.modules.excepts import ExceptionParseAccounts, ProxyLimitReached
 from ranking.models import Account
+from ranking.standings import lock_account_resources
 from ranking.utils import account_update_contest_additions, rename_account
 from true_coders.models import Coder, CoderList
 from utils.attrdict import AttrDict
@@ -48,6 +49,33 @@ def add_dict_to_dict(src, dst):
             dst[k].update(v)
         else:
             dst[k] += v
+
+
+def rating_snapshot(account):
+    return account.rating, account.rating_update_time
+
+
+def may_rename_from_history(account, data):
+    params = data.get("contest_addition_update_params") or {}
+    if not params.get("try_renaming_check") or (account and account.try_renaming_check_time is not None):
+        return False
+    history = data.get("contest_addition_update", params.get("update")) or {}
+    if len(history) < 3:
+        return False
+
+    # renaming_check needs at least three unresolved keys. Only discount definite
+    # matches here. The actual rename still validates its cascade under the locks.
+    remaining = set(history)
+    if account is not None:
+        by = data.get("contest_addition_update_by", params.get("by")) or "key"
+        fields = [by] if isinstance(by, str) else by
+        columns = [f"contest__{field}" for field in fields]
+        rows = account.statistics_set.filter(skip_in_stats=False).values_list(*columns)
+        for row in rows.iterator():
+            remaining.difference_update(row)
+            if len(remaining) < 3:
+                return False
+    return any("_rank" in history[key] for key in remaining)
 
 
 def get_subscriptions_with_upsolving(resource, account):
@@ -267,6 +295,7 @@ class Command(BaseCommand):
             n_accounts_to_update = total
             try:
                 with tqdm(total=len(accounts), desc=f"getting {resource.host} (total = {total})") as pbar:
+                    prior_ratings = {a.pk: rating_snapshot(a) for a in accounts}
                     infos = resource.plugin.Statistic.get_users_infos(
                         users=[a.key for a in accounts],
                         resource=resource,
@@ -283,14 +312,28 @@ class Command(BaseCommand):
                         accounts = inf_none()
 
                     for account, data in zip(accounts, infos):
-                        if args.all:
-                            member = data.pop("member")
-                            account, _created = Account.objects.get_or_create(key=member, resource=resource)
-                        else:
-                            account.refresh_from_db()
-
-                        n_accounts_to_update -= 1
                         with transaction.atomic():
+                            # Match parse_statistic before writing history or account counters.
+                            # Reload after any wait so the final save includes standings changes.
+                            include_related = "rename" in data or may_rename_from_history(account, data)
+                            locked_resources = lock_account_resources(resource.pk, include_related=include_related)
+                            n_accounts_to_update -= 1
+                            concurrent_rating = False
+                            if args.all:
+                                member = data.pop("member")
+                                account, _created = Account.objects.get_or_create(key=member, resource=resource)
+                            else:
+                                try:
+                                    # A related account can be renamed in place while the
+                                    # response for its old key waits for the resource lock.
+                                    account.refresh_from_db(from_queryset=Account.objects.filter(key=account.key))
+                                    concurrent_rating = prior_ratings[account.pk] != rating_snapshot(account)
+                                except Account.DoesNotExist:
+                                    # A concurrent rename or deletion invalidated this profile.
+                                    seen.add(account.key)
+                                    n_counter["skip"] += 1
+                                    continue
+
                             if "delta" in data or "delta" in (data.get("info") or {}):
                                 n_counter["deferred"] += 1
                             if data.get("skip"):  # skip to update after
@@ -322,7 +365,11 @@ class Command(BaseCommand):
                             params = data.pop("contest_addition_update_params", {})
                             contest_addition_update = data.pop("contest_addition_update", params.pop("update", {}))
                             contest_addition_update_by = data.pop("contest_addition_update_by", params.pop("by", None))
-                            if contest_addition_update:
+                            if concurrent_rating and contest_addition_update:
+                                # The response may even request clearing the freshly committed
+                                # standings rating. Fetch the history again on the next run.
+                                n_counter["deferred_history"] += 1
+                            elif contest_addition_update:
                                 bounded_refresh = (
                                     account.info and regular_update and not params.get("clear_rating_change")
                                 )
@@ -331,15 +378,23 @@ class Command(BaseCommand):
                                     contest_addition_update,
                                     timedelta_limit=timedelta(days=31) if bounded_refresh else None,
                                     by=contest_addition_update_by,
+                                    locked_resources=locked_resources,
                                     **params,
                                 )
 
                             if "rename" in data:
                                 other, _ = Account.objects.get_or_create(resource=account.resource, key=data["rename"])
+                                target_unchanged = prior_ratings.get(other.pk) == rating_snapshot(other)
                                 n_counter["rename"] += 1
                                 pbar.set_postfix(rename=f"{n_counter['rename']}: Rename {account} to {other}")
                                 seen.add(account.key)
-                                account = rename_account(account, other)
+                                account = rename_account(account, other, locked_resources=locked_resources)
+                                # An in-flight target profile also covers the source's
+                                # inherited history, even if the target kept its own rating.
+                                if concurrent_rating:
+                                    prior_ratings[account.pk] = None
+                                elif target_unchanged:
+                                    prior_ratings[account.pk] = rating_snapshot(account)
                                 account.updated = now
                                 account.save(update_fields=["updated"])
                                 seen.add(account.key)
@@ -421,6 +476,10 @@ class Command(BaseCommand):
                                     if k not in info and not Account.is_special_info_field(k):
                                         info[k] = v
 
+                            if concurrent_rating:
+                                # Keep the rating paired with the new standings timestamp.
+                                # The normal special-field merge below copies the current value.
+                                info.pop("rating", None)
                             outdated = account.info.pop("outdated_", {})
                             special_info_fields = data.get("special_info_fields") or set()
                             for k, v in account.info.items():
@@ -449,7 +508,9 @@ class Command(BaseCommand):
                                 delta = min(delta, update_delay)
                                 updated_ceil = "hour"
 
-                            account.updated = arrow.get(now + delta).ceil(updated_ceil).datetime
+                            account.updated = (
+                                now if concurrent_rating else arrow.get(now + delta).ceil(updated_ceil).datetime
+                            )
                             account.save()
                             seen.add(account.key)
             except (ExceptionParseAccounts, ProxyLimitReached) as e:

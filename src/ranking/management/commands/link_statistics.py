@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from clist.models import Contest, Resource
 from ranking.models import Account, Statistics
+from ranking.standings import AccountResourcesChanged
 from utils.attrdict import AttrDict
 from utils.strings import slug_string_iou, slugify, string_iou
 from utils.timetools import parse_duration
@@ -66,9 +67,19 @@ class Command(BaseCommand):
             account_type = Account.get_type("university")  # FIXME parameters
             related_stats = Statistics.objects.filter(contest__related=contest)
             related_stats = related_stats.filter(account__account_type=account_type)
+            source_resources = related_stats.order_by().values_list("account__resource_id", flat=True).distinct()
+            resource_ids = {resource.pk, *source_resources}
+            resources = Resource.objects.filter(pk__in=resource_ids).select_for_update(no_key=True).order_by("pk")
+            locked_resources = set(resources.values_list("pk", flat=True))
+            try:
+                contest.refresh_from_db(fields=["info"])
+            except Contest.DoesNotExist:
+                return
             related_stats = related_stats.select_related("account")
             mapping_stats = defaultdict(list)
             for related_stat in related_stats:
+                if related_stat.account.resource_id not in locked_resources:
+                    raise AccountResourcesChanged()
                 if related_stat.place_as_int:
                     mapping_stats[related_stat.place_as_int].append(related_stat)
                 if name := normalize_name(related_stat.account.name):

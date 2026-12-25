@@ -1,11 +1,14 @@
+import dataclasses
 import itertools
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from urllib.parse import quote, urljoin
 
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
-from django.db import models
+from django.db import models, transaction
 from django.db.models import F, OuterRef, Prefetch, Q, Sum
 from django.db.models.functions import Coalesce, Greatest, Upper
 from django.db.models.signals import m2m_changed, post_delete, post_init, post_save, pre_delete, pre_save
@@ -27,6 +30,34 @@ from true_coders.models import Coder, Party
 from utils.signals import update_n_field_on_change
 
 AVATAR_RELPATH_FIELD = "avatar_relpath_"
+_standings_changes = ContextVar("standings_changes", default=None)
+
+
+@dataclasses.dataclass
+class StandingsChanges:
+    connection: object
+    resources: set
+    ratings: set = dataclasses.field(default_factory=set)
+    counted: dict = dataclasses.field(default_factory=dict)
+
+    def covers(self, resource_id, using=None):
+        return resource_id in self.resources and transaction.get_connection(using) is self.connection
+
+
+@contextmanager
+def collect_standings_changes(locked_resources):
+    """Share rating updates and participation changes with implicit saves and deletes."""
+    changes = StandingsChanges(transaction.get_connection(), locked_resources)
+    token = _standings_changes.set(changes)
+    try:
+        yield changes.ratings
+    finally:
+        _standings_changes.reset(token)
+    if changes.ratings:
+        now = timezone.now()
+        Resource.objects.filter(pk__in=changes.ratings).update(
+            rating_update_time=Greatest("rating_update_time", now), modified=now
+        )
 
 
 class PriorityAccountManager(BaseManager):
@@ -232,35 +263,61 @@ class Account(BaseModel):
         queryset = queryset.annotate(coder_kinds=Exists(coders)).filter(coder_kinds=True)
         return queryset
 
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        if fields is not None:
+            fields = set(fields)
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        # A concurrent save may already have applied the type change to resource counters.
+        if fields is None or "account_type" in fields:
+            self._original_account_type = self.__dict__.get("account_type", models.DEFERRED)
+
+    def sync_rating(self, update_fields):
+        """Mirror the profile rating and report changes that invalidate resource ranks."""
+        previous = self.rating
+        if self.deleted:
+            self.rating = None
+        elif "rating" in self.info:
+            # Keep fractional scores in info but compare the value stored by IntegerField.
+            self.rating = self._meta.get_field("rating").get_prep_value(self.info["rating"])
+            self.rating50 = int(self.rating / 50) if self.rating is not None else None
+        if self.rating is None:
+            self.rating50 = None
+            self.resource_rank = None
+        if self.rating == previous:
+            return False
+        update_fields.extend(["rating", "rating50"])
+        if self.rating is None:
+            update_fields.append("resource_rank")
+        return not self.deleted
+
+    def profile_account_type(self):
+        if self.info.get("is_university"):
+            return AccountType.UNIVERSITY
+        if self.info.get("is_team"):
+            return AccountType.TEAM
+        if self.info.get("is_member"):
+            return AccountType.MEMBER
+        return None
+
+    @staticmethod
+    def lock_resource(resource_id, *, using=None):
+        """Lock the resource before reserving account keys or updating standings."""
+        Resource.objects.using(using).select_for_update(no_key=True).values_list("pk", flat=True).get(pk=resource_id)
+
     def save(self, *args, **kwargs):
         update_fields = []
-        if self.has_field("rating"):
-            prev_rating = self.rating
-            if self.deleted:
-                self.rating = None
-            elif "rating" in self.info:
-                if self.rating != self.info["rating"]:
-                    self.resource.rating_update_time = timezone.now()
-                    self.resource.save(update_fields=["rating_update_time"])
-                self.rating = self.info["rating"]
-                self.rating50 = int(self.rating / 50) if self.rating is not None else None
-            if self.rating is None:
-                self.rating50 = None
-                self.resource_rank = None
-            if self.rating != prev_rating:
-                update_fields.extend(["rating", "rating50"])
-                if self.rating is None:
-                    update_fields.append("resource_rank")
+        rating_updates = None
+        if self.has_field("rating") and self.sync_rating(update_fields):
+            changes = _standings_changes.get()
+            if changes and changes.covers(self.resource_id, kwargs.get("using")):
+                rating_updates = changes.ratings
+            else:
+                self.resource.rating_update_time = timezone.now()
+                self.resource.save(update_fields=["rating_update_time"])
         if self.has_field("info"):
             download_avatar_url(self)
 
-        account_type = None
-        if self.info.get("is_university"):
-            account_type = AccountType.UNIVERSITY
-        elif self.info.get("is_team"):
-            account_type = AccountType.TEAM
-        elif self.info.get("is_member"):
-            account_type = AccountType.MEMBER
+        account_type = self.profile_account_type()
         if account_type and self.account_type != account_type:
             self.account_type = account_type
             update_fields.append("account_type")
@@ -268,7 +325,13 @@ class Account(BaseModel):
         if update_fields:
             self.add_to_update_fields(update_fields, kwargs.get("update_fields"))
 
+        # In a transaction the unique key stays locked until count_resource_accounts
+        # updates the resource. Take those locks in the same order as the parsers.
+        if self._state.adding and not transaction.get_autocommit(using=kwargs.get("using")):
+            self.lock_resource(self.resource_id, using=kwargs.get("using"))
         super().save(*args, **kwargs)
+        if rating_updates is not None:
+            rating_updates.add(self.resource_id)
 
     @staticmethod
     def get(resource, key, *, ignore_case=False) -> Account | None:
@@ -759,6 +822,12 @@ class Statistics(BaseModel):
     def __str__(self):
         return f"Statistics#{self.id} Account#{self.account_id} on Contest#{self.contest_id}"
 
+    def remember_participation(self):
+        # A merge may delete this row later in the same apply. Eligibility
+        # changes do not adjust n_contests, so reverse its original contribution.
+        if (changes := _standings_changes.get()) and changes.covers(self.resource_id, self._state.db):
+            changes.counted.setdefault(self.pk, not self.skip_in_stats)
+
     def get_old_rating(self, use_rating_prediction=True):
         rating_datas = [self.addition]
         if use_rating_prediction:
@@ -821,40 +890,86 @@ def statistics_post_init(sender, instance, **kwargs):
     instance._stats = _get_statistic_stats(instance)
 
 
-@receiver(post_save, sender=Statistics)
-@receiver(post_delete, sender=Statistics)
-def update_account_from_statistic(signal, instance, **kwargs):
+def statistic_account_changes(instance, *, created, update_fields=None, deleted=False):
+    """Return counter deltas and candidate dates after a successful statistic write."""
     diff = {}
-    if instance.resource.is_major_kind(instance.contest):
-        if signal is post_delete:
+    major = instance.resource.is_major_kind(instance.contest)
+    if major:
+        if deleted:
             diff = {field: -value for field, value in instance._stats.items() if value}
         else:
             stats = _get_statistic_stats(instance)
             diff = stats.copy()
-            if not kwargs["created"]:
+            if not created:
                 for field, value in instance._stats.items():
                     diff[field] = (diff.get(field) or 0) - (value or 0)
             instance._stats = stats
+        # A custom medal can itself be a win even after a regular medal
+        # is removed. Those totals are rebuilt by set_resources_accounts.
+        if "n_win" in diff and instance.resource.accounts_fields.get("medal_fields"):
+            diff.pop("n_win")
 
-    account_fields = []
-    if not instance.skip_in_stats:
-        if signal is post_delete:
+    activity = {}
+    if deleted:
+        counted = not instance.skip_in_stats
+        if (changes := _standings_changes.get()) and changes.covers(instance.resource_id, instance._state.db):
+            counted = changes.counted.get(instance.pk, counted)
+        if counted:
             diff["n_contests"] = -1
-        else:
-            if kwargs["created"]:
-                diff["n_contests"] = 1
-            statistic_fields = kwargs.get("update_fields")
-            if not statistic_fields or "last_activity" in statistic_fields:
-                instance.account.update_last_activity(statistic=instance, update_fields=account_fields)
-                instance.account.update_last_rating_activity(statistic=instance, update_fields=account_fields)
+    elif not instance.skip_in_stats:
+        if created:
+            diff["n_contests"] = 1
+        if instance.last_activity and (not update_fields or "last_activity" in update_fields):
+            activity["last_activity"] = instance.last_activity
+            if major and instance.is_rated:
+                activity["last_rating_activity"] = instance.last_activity
+    return {field: value for field, value in diff.items() if value}, activity
 
+
+@receiver(post_save, sender=Statistics)
+@receiver(post_delete, sender=Statistics)
+def update_account_from_statistic(signal, instance, **kwargs):
+    diff, activity = statistic_account_changes(
+        instance,
+        created=kwargs.get("created", False),
+        update_fields=kwargs.get("update_fields"),
+        deleted=signal is post_delete,
+    )
+    if diff or activity:
+        apply_statistic_account_changes(instance.account, diff, activity)
+
+
+def locked_statistic_win_counts(account_ids, *, using=None):
+    # Older installs only populated n_win during set_resources_accounts. The
+    # stored count can be off in either direction until the next rebuild.
+    accounts = Account.objects.using(using).filter(pk__in=account_ids).order_by("pk")
+    locked = list(accounts.select_for_update(no_key=True).values_list("pk", flat=True))
+    wins = (
+        Statistics.objects
+        .using(using)
+        .filter(account_id__in=locked, place_as_int=1, medal__gt="")
+        .values("account_id")
+        .annotate(total=models.Count("pk"))
+    )
+    return {row["account_id"]: row["total"] for row in wins}
+
+
+def apply_statistic_account_changes(account, diff, activity):
+    account_fields = []
+    for field, value in activity.items():
+        account._advance_activity(field, value, account_fields)
     for field, value in diff.items():
-        if value:
-            setattr(instance.account, field, Coalesce(F(field), 0) + value)
-            account_fields.append(field)
-    if account_fields:
+        if field != "n_win":
+            setattr(account, field, Coalesce(F(field), 0) + value)
+        account_fields.append(field)
+    if not account_fields:
+        return
+    using = account._state.db
+    with transaction.atomic(using=using, savepoint=False) if "n_win" in diff else nullcontext():
+        if "n_win" in diff:
+            account.n_win = locked_statistic_win_counts([account.pk], using=using).get(account.pk, 0)
         # PostgreSQL returns the new values with the UPDATE.
-        instance.account.save(update_fields=account_fields)
+        account.save(update_fields=account_fields)
 
 
 class StatisticsLog(BaseModel):

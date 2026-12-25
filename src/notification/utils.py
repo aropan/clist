@@ -129,7 +129,7 @@ def compose_message_by_problems(
         is_improving |= is_solved_result
 
         contest_problem = contest_problems.get(short, {})
-        problem_message = short if "short" in contest_problem else get_problem_name(contest_problem)
+        problem_message = short if "short" in contest_problem else get_problem_name(contest_problem) or short
         problem_message = md_escape(problem_message)
         if re.match(r"^[\w\d_]+$", problem_message):
             problem_message = f"#{problem_message}"

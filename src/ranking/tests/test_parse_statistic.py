@@ -2,25 +2,28 @@ import ast
 import copy
 import io
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from queue import Queue
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import mock
 from urllib.error import HTTPError
 
 import sentry_sdk
 from django.core.management import call_command
-from django.db import connection, transaction
-from django.test import SimpleTestCase, TestCase
+from django.db import connection, connections, transaction
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from sentry_sdk.integrations.logging import LoggingIntegration
 
-from clist.models import Contest, Resource
+from clist.models import Contest, Problem, Resource
 from clist.templatetags.extras import md_url_text
 from notification.models import Subscription, Task
 from pyclist.sentry import tag_parser_event
-from ranking import views
+from ranking import standings, views
 from ranking.management.commands import parse_statistic
 from ranking.management.commands.calculate_rating_prediction import ELO_MMR_RATING_FIELDS
 from ranking.management.commands.parse_statistic import Command, get_standings_log_summary, log_long_operation
@@ -28,7 +31,8 @@ from ranking.management.modules import atcoder, hackerrank
 from ranking.management.modules.common import BaseModule
 from ranking.models import Account, AccountRenaming, AccountType, Module, Statistics
 from ranking.tests import test_calculate_rating_prediction
-from ranking.utils import rename_account
+from ranking.utils import create_upsolving_statistic, rename_account
+from submissions.models import Language, Submission, Verdict
 from true_coders.models import Coder
 from utils.requester import FailOnGetResponse
 
@@ -165,7 +169,7 @@ class ParseStatisticSelectionTest(TestCase):
         get_queue.return_value.enqueue.assert_not_called()
 
 
-class ParseStatisticConcurrencyTest(TestCase):
+class StandingsFixture:
     def setUp(self):
         self.resource = Resource(host="concurrent-parser.example", enable=True, url="https://concurrent-parser.example")
         Resource.objects.bulk_create([self.resource])
@@ -190,7 +194,7 @@ class ParseStatisticConcurrencyTest(TestCase):
         )
         Contest.objects.bulk_create([self.contest])
 
-    def run_with_plugin(self, statistic_class, **kwargs):
+    def run_with_plugin(self, statistic_class, *, contest=None, **kwargs):
         plugin = SimpleNamespace(Statistic=statistic_class)
         parse_kwargs = {
             "with_check": False,
@@ -199,10 +203,402 @@ class ParseStatisticConcurrencyTest(TestCase):
         }
         with mock.patch.object(Resource, "plugin", new_callable=mock.PropertyMock, return_value=plugin):
             return Command().parse_statistic(
-                Contest.objects.filter(pk=self.contest.pk),
+                Contest.objects.filter(pk=(contest or self.contest).pk),
                 **parse_kwargs,
             )
 
+    def parse_rows(self, rows, *, standings=None, **kwargs):
+        class Statistic(BaseModule):
+            def get_standings(self, **kwargs):
+                return {"result": copy.deepcopy(rows), **(standings or {})}
+
+        with CaptureQueriesContext(connection) as queries:
+            result = self.run_with_plugin(Statistic, without_set_coder_problems=True, **kwargs)
+        assert result.status == parse_statistic.EventStatus.COMPLETED
+        return [q["sql"] for q in queries]
+
+
+class StandingsBatchTest(StandingsFixture, TestCase):
+    def attach_submission(self, row):
+        # Cached model instances can outlive the rollback of a previous test run.
+        self.enterContext(self.settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.dummy.DummyCache"}}))
+        Problem.objects.create(resource=self.resource, contest=self.contest, name="Test", key="test-a", short="A")
+        Language.objects.create(id="test-lang", name="Test language")
+        Verdict.objects.create(id="test-ac", name="Accepted", solved=True)
+        row.update(
+            problems={"A": {"result": "+"}},
+            submissions=[
+                {
+                    "id": "17",
+                    "language": "test-lang",
+                    "verdict": "test-ac",
+                    "problem_short": "A",
+                    "contest_time": timedelta(minutes=5),
+                    "current_result": "+",
+                }
+            ],
+        )
+
+    def test_insert_conflict_publishes_actual_ids_and_dispatches_once(self):
+        rows = {key: {"member": key, "solving": 1} for key in ("new", "winner", "recipient")}
+        rows["recipient"]["_subscription_messages"] = CUSTOM_MESSAGES
+        accounts = {key: Account.objects.create(resource=self.resource, key=key) for key in rows}
+        coder = Coder.objects.create(username="watcher")
+        Subscription.objects.create(coder=coder, method="telegram:100").accounts.add(accounts["recipient"])
+        insert = standings._insert_statistics
+        winners = []
+
+        def inject_winner(missing):
+            stat, _ = create_upsolving_statistic(self.resource, self.contest, accounts["winner"])
+            winners.append(stat.pk)
+            insert(missing)
+
+        with (
+            self.assertLogs("ranking.parse.statistic", level="INFO") as log,
+            mock.patch.object(standings, "_insert_statistics", side_effect=inject_winner),
+            mock.patch.object(parse_statistic, "publish_standings") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.parse_rows(rows, force_socket=True, without_subscriptions=False)
+        saved = {s.account.key: s for s in self.contest.statistics_set.select_related("account")}
+        assert winners == [saved["winner"].pk]
+        assert "Number of created statistics: 2 of 3" in log.output[-1]
+        publish.assert_called_once_with(self.contest.pk, [saved[key].pk for key in rows])
+        assert Task.objects.filter(message__isnull=False).count() == 1
+        assert all(stat.account.solving == 1 for stat in saved.values())
+
+    @mock.patch.object(parse_statistic, "STATISTICS_BATCH_SIZE", 1)
+    def test_unrelated_primary_key_collision_aborts_insert_and_previous_batches(self):
+        Account.objects.bulk_create([Account(resource=self.resource, key=key) for key in "ab"])
+        bulk_create = Statistics.objects.bulk_create
+        inserted = []
+
+        def collide(objects):
+            if inserted:
+                objects[0].pk = inserted[0].pk
+            result = bulk_create(objects)
+            inserted.extend(result)
+            return result
+
+        class Statistic(BaseModule):
+            def get_standings(self, **kwargs):
+                return {"result": {key: {"member": key, "solving": 3, "new_rating": 1550} for key in "ab"}}
+
+        with (
+            mock.patch.object(Statistics.objects, "bulk_create", side_effect=collide) as create,
+            mock.patch.object(standings, "_reconcile_missing") as retry,
+            mock.patch.object(parse_statistic, "publish_standings") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+            self.assertLogs("ranking.parse.statistic", level="ERROR") as log,
+        ):
+            result = self.run_with_plugin(Statistic, force_socket=True)
+        assert result.status == parse_statistic.EventStatus.WARNING
+        assert "ranking_statistics_pkey" in log.output[0]
+        assert create.call_count == 2
+        retry.assert_not_called()
+        publish.assert_not_called()
+        assert not self.contest.statistics_set.exists()
+        assert self.resource.account_set.filter(solving=0, n_contests=0, rating=None).count() == 2
+        self.resource.refresh_from_db()
+        assert self.resource.rating_update_time is None
+
+    @mock.patch.object(parse_statistic, "STATISTICS_BATCH_SIZE", 2)
+    def test_standings_writes_across_batches(self):
+        rows = {key: {"member": key, "place": 10 + i, "solving": 5 - i} for i, key in enumerate(("c", "a", "b"), 1)}
+        for key in sorted(rows):
+            Account.objects.create(resource=self.resource, key=key, info={"keep": True})
+
+        ids = None
+        for phase in ("first", "rating", "places", "unchanged"):
+            if phase == "rating":
+                for row, rating in zip(rows.values(), (1600, 0, -75), strict=True):
+                    row["new_rating"] = rating
+            elif phase == "places":
+                for row in rows.values():
+                    row["place"] += 1
+            before = timezone.now()
+            with (
+                mock.patch.object(parse_statistic, "publish_standings") as publish,
+                self.captureOnCommitCallbacks(execute=True),
+            ):
+                statements = self.parse_rows(rows, force_socket=True)
+                publish.assert_not_called()
+            saved = {s.account.key: s for s in self.contest.statistics_set.select_related("account")}
+            if ids is None:
+                ids = [saved[key].pk for key in rows]
+            publish.assert_called_once_with(self.contest.pk, ids)
+            for key, row in rows.items():
+                stat = saved[key]
+                account = stat.account
+                assert stat.modified >= before
+                assert stat.place == str(row["place"])
+                assert stat.place_as_int == row["place"]
+                assert stat.solving == account.solving == row["solving"]
+                assert account.n_contests == 1
+                assert account.info["keep"] is True
+                assert account.last_activity == self.contest.start_time
+                if phase != "first":
+                    assert account.rating == account.info["rating"] == stat.addition["new_rating"] == row["new_rating"]
+                    assert account.rating50 == int(account.rating / 50)
+                    assert account.rating_update_time == self.contest.end_time
+                    assert account.last_rating_activity == self.contest.start_time
+            writes = [
+                sum(sql.startswith(prefix) for sql in statements)
+                for prefix in (
+                    'INSERT INTO "ranking_statistics"',
+                    'UPDATE "ranking_statistics"',
+                    'UPDATE "ranking_account"',
+                    'UPDATE "clist_resource"',
+                )
+            ]
+            assert writes[-1] == (phase == "rating")
+            assert sum('FROM "clist_resource"' in s and "FOR NO KEY UPDATE" in s for s in statements) == 1
+            if phase == "first":
+                assert writes[:3] == [2, 0, 2], writes
+            elif phase == "rating":
+                assert writes[:3] == [0, 2, 2], writes
+            elif phase == "unchanged":
+                assert writes == [0, 2, 0, 0]
+
+    @mock.patch.object(parse_statistic, "STATISTICS_BATCH_SIZE", 3)
+    def test_partial_batch_preserves_omitted_columns_and_json_types(self):
+        rows = {key: {"member": key, "place": i, "penalty": 10, "bonus": 1} for i, key in enumerate("abcde", 1)}
+        self.parse_rows(rows)
+        self.contest.statistics_set.update(rating_prediction={"rank": 5})
+        saved = {s.account.key: s for s in self.contest.statistics_set.select_related("account")}
+        before = timezone.now()
+        rows["a"].update(place=parse_statistic.UNCHANGED, bonus=True, penalty=None)
+        rows["b"]["bonus"] = True
+        rows["e"].update(_skip_update=True, penalty=1000)
+        rows.pop("d")
+        statements = self.parse_rows(rows, standings={"keep_results": True})
+        writes = [sql for sql in statements if sql.startswith('UPDATE "ranking_statistics"')]
+        assert sum("jsonb_to_recordset" in sql for sql in writes) == 2
+        assert sum('"addition"' not in sql for sql in writes) == 1
+        for key, stat in saved.items():
+            stat.refresh_from_db()
+            assert stat.rating_prediction == {"rank": 5}
+            assert stat.place == str(stat.place_as_int) == str("abcde".index(key) + 1)
+            assert (stat.modified >= before) == (key in "abc")
+            assert stat.penalty == (None if key == "a" else 10)
+            if key in "ab":
+                assert stat.addition["bonus"] is True
+            else:
+                assert type(stat.addition["bonus"]) is int
+
+    def test_omitted_rated_result_keeps_submission_and_contribution(self):
+        self.resource.info["standings"] = {"keep_rating_fields": True}
+        self.resource.save(update_fields=["info"])
+        rows = {
+            "a": {"member": "a", "place": 3, "solving": 2, "old_rating": 1400, "new_rating": 1550},
+            "b": {"member": "b", "place": 2, "solving": 3},
+            "c": {"member": "c", "place": 4, "solving": 1, "bonus": 10},
+            "d": {"member": "d", "new_rating": 1200, "_no_update_n_contests": True},
+        }
+        self.attach_submission(rows["a"])
+        self.parse_rows(rows)
+        saved = self.contest.statistics_set.get(account__key="a")
+        previous = saved.modified
+        self.parse_rows({"b": {"member": "b", "place": 1, "solving": 4}})
+        saved.refresh_from_db()
+        assert saved.modified == previous
+        assert (saved.place, saved.solving, saved.addition["new_rating"]) == ("3", 2, 1550)
+        assert saved.addition["problems"]["A"]["result"] == "+"
+        assert Submission.objects.get().statistic_id == saved.pk
+        assert (saved.account.n_contests, saved.account.solving) == (1, 2)
+        self.contest.refresh_from_db()
+        assert self.contest.n_statistics == self.contest.statistics_set.filter(skip_in_stats=False).count() == 2
+        assert self.contest.statistics_set.get(account__key="d").skip_in_stats
+        assert self.contest.statistics_set.get(account__key="b").solving == 4
+        info = self.contest.info
+        assert {"old_rating", "rating_change", "new_rating", "problems"} <= set(info["fields"])
+        assert {"old_rating", "rating_change"} <= set(info["hidden_fields"])
+        assert info["fields_types"]["new_rating"] == ["int"]
+        assert info["fields_types"]["rating_change"] == ["str"]
+        assert "bonus" not in info["fields"]
+        assert "bonus" not in info["fields_types"]
+
+    def test_partial_page_key_collision_preserves_omitted_participant(self):
+        row = {"member": "a", "place": 1, "solving": 1}
+        self.attach_submission(row)
+        self.parse_rows({"a": row})
+        saved = self.contest.statistics_set.get()
+        for demote in (False, True):
+            page = {"keep_results_to_skip" if demote else "keep_results": True}
+            self.parse_rows({"a": {"member": "b", "place": 1, "solving": 3}}, standings=page)
+            saved.refresh_from_db()
+            assert (saved.account.key, saved.solving, saved.skip_in_stats) == ("a", 1, demote)
+            assert Submission.objects.get().statistic_id == saved.pk
+            assert self.contest.statistics_set.get(account__key="b").solving == 3
+
+    def test_merge_cascade_invalidates_later_lookups_regardless_of_batch_size(self):
+        for size in (1, 3):
+            with transaction.atomic(), mock.patch.object(parse_statistic, "STATISTICS_BATCH_SIZE", size):
+                self.parse_rows({key: {"member": key, "solving": 1} for key in "abc"})
+                source = self.contest.statistics_set.get(account__key="a")
+                self.contest.statistics_set.filter(account__key="c").update(related=source)
+                self.parse_rows({
+                    "x": {"member": "x", "previous_member": "a", "solving": 2},
+                    "b": {"member": "b", "previous_member": "x", "solving": 3},
+                    "c": {"member": "c", "solving": 4},
+                })
+                results = {
+                    s.account.key: (s.solving, s.account.solving, s.account.n_contests)
+                    for s in self.contest.statistics_set.select_related("account")
+                }
+                assert results == {"b": (3, 3, 1), "c": (4, 4, 1)}
+                transaction.set_rollback(True)
+
+    def test_deferred_message_uses_subscriptions_from_before_the_merge(self):
+        self.parse_rows({"a": {"member": "a", "solving": 0}})
+        saved = self.contest.statistics_set.get()
+        target = self.resource.account_set.create(key="b")
+        for account, method in ((saved.account, "telegram:100"), (target, "telegram:200")):
+            coder = Coder.objects.create(username=f"watch-{account.key}")
+            Subscription.objects.create(coder=coder, method=method).accounts.add(account)
+
+        self.parse_rows(
+            {
+                "first": {"member": "a", "solving": 1, "_subscription_messages": CUSTOM_MESSAGES},
+                "b": {"member": "b", "solving": 1, "previous_member": "a"},
+            },
+            without_subscriptions=False,
+        )
+        saved = self.contest.statistics_set.get()
+        assert saved.account_id == target.pk
+        message = Task.objects.get(message__isnull=False)
+        assert message.notification.method == "telegram:100"
+        assert f"find_me={saved.pk}" in message.message
+
+    def tied_first_accept_rows(self):
+        rows = {
+            key: {
+                "member": key,
+                "place": place,
+                "solving": 1,
+                "problems": {"A": {"result": "+", "time": "0:30", "time_in_seconds": 30}},
+            }
+            for place, key in enumerate("ab", 1)
+        }
+        rows["a"]["problems"]["A"]["first_ac"] = True
+        return rows
+
+    def test_partial_page_preserves_legacy_tie_break(self):
+        rows = self.tied_first_accept_rows()
+        self.parse_rows(rows)
+        winner = self.contest.statistics_set.get(account__key="a")
+        # Old standings recorded the winner without recording who chose it.
+        winner.addition["problems"]["A"].pop("_first_ac_declared")
+        self.contest.statistics_set.filter(pk=winner.pk).update(addition=winner.addition)
+
+        self.parse_rows({"b": rows["b"]}, standings={"keep_results": True})
+        assert self.contest.statistics_set.get(n_first_ac=1).pk == winner.pk
+
+    def test_only_standings_can_change_the_declared_first_solver(self):
+        rows = self.tied_first_accept_rows()
+        self.parse_rows(rows)
+        rows["a"]["problems"]["A"].pop("first_ac")
+        rows["b"]["problems"]["A"]["first_ac"] = True
+
+        for member in "ab":
+            self.parse_rows({member: rows[member]}, specific_users=[member])
+            assert self.contest.statistics_set.get(n_first_ac=1).account.key == "a"
+
+        self.parse_rows(rows)
+        assert self.contest.statistics_set.get(n_first_ac=1).account.key == "b"
+
+    def test_copied_problems_do_not_override_joint_first_accepts(self):
+        rows = self.tied_first_accept_rows()
+        self.parse_rows(rows)
+
+        class CopyPrevious(BaseModule):
+            def get_standings(self, statistics, **kwargs):
+                for member, row in rows.items():
+                    row["problems"] = statistics[member]["problems"]
+                return {"result": rows}
+
+        # This source now reports only times. Both participants were equally fast.
+        self.run_with_plugin(CopyPrevious, without_set_coder_problems=True, stop_on_error=True)
+        assert self.contest.statistics_set.filter(n_first_ac=1, account__n_first_ac=1).count() == 2
+
+    def test_notify_only_the_new_first_solver_once(self):
+        rows = self.tied_first_accept_rows()
+        rows["a"]["problems"]["A"].pop("first_ac")
+        rows["b"]["problems"]["A"] = {"result": "-"}
+        self.parse_rows(rows, standings={"problems": [{"short": "A", "name": "Problem A"}]})
+        coder = Coder.objects.create(username="watcher")
+        Subscription.objects.create(coder=coder, method="telegram:100", with_first_accepted=True)
+        for member, seconds, count in (("b", 40, 0), ("c", 10, 1), ("c", 10, 1)):
+            problem = {"result": "+", "time": f"0:{seconds}", "time_in_seconds": seconds}
+            row = {"member": member, "solving": 1, "problems": {"A": problem}}
+            self.parse_rows({member: row}, standings={"keep_results": True}, without_subscriptions=False)
+            assert Task.objects.filter(message__isnull=False).count() == count
+        winner = self.contest.statistics_set.get(n_first_ac=1)
+        assert winner.account.key == "c"
+        assert f"find_me={winner.pk}" in Task.objects.get(message__isnull=False).message
+
+    def test_partial_pages_reconcile_omitted_awards_without_refreshing_results(self):
+        self.resource.has_statistic_medal = True
+        self.resource.save(update_fields=["has_statistic_medal"])
+        self.contest.info["standings"] = {"medals": [{"name": "gold", "count": 1}]}
+        self.contest.save(update_fields=["info"])
+
+        def replay(member, place, problem):
+            self.parse_rows(
+                {member: {"member": member, "place": place, "solving": 1, "problems": {"A": problem}}},
+                standings={"keep_results": True, "problems": [{"short": "A", "name": "Problem A"}]},
+            )
+            self.contest.refresh_from_db()
+            return self.contest.statistics_set.select_related("account").get(account__key="leader")
+
+        leader = replay("leader", 1, {"result": "+", "time": "0:30", "time_in_seconds": 30})
+        assert leader.n_first_ac == leader.account.n_gold == leader.account.n_win == 1
+        call_command("set_resources_accounts", resources=[self.resource.host], stdout=io.StringIO())
+        earlier = {"result": "+", "time": "0:10", "time_in_seconds": 10}
+        for _ in range(2):
+            saved = replay("other", 2, earlier)
+            assert self.contest.info["problems"][0]["first_ac"]["accounts"] == ["other"]
+            assert saved.n_first_ac == saved.account.n_first_ac == 0
+            assert (saved.pk, saved.modified, saved.solving) == (leader.pk, leader.modified, leader.solving)
+            other = self.contest.statistics_set.get(account__key="other")
+            assert other.n_first_ac == other.account.n_first_ac == 1
+
+        frozen = replay("other", 2, {"result": "?1"})
+        assert self.contest.has_hidden_results
+        assert not self.contest.with_medals
+        assert "medal" not in self.contest.info["fields"]
+        assert "medal" not in self.contest.info["fields_types"]
+        assert frozen.modified == leader.modified
+        assert frozen.n_first_ac == frozen.account.n_first_ac == 1
+        assert frozen.medal is None
+        assert frozen.account.n_gold == frozen.account.n_win == 0
+        call_command("set_resources_accounts", resources=[self.resource.host], stdout=io.StringIO())
+        visible = replay("other", 2, earlier)
+        assert self.contest.with_medals
+        assert "medal" in self.contest.info["fields"]
+        assert visible.modified == leader.modified
+        assert visible.medal == "gold"
+        assert visible.account.n_gold == visible.account.n_win == 1
+
+    def test_implicit_rating_restored_by_merge_shares_the_standings_timestamp(self):
+        self.parse_rows({"old": {"member": "old", "solving": 1}})
+        old = self.resource.account_set.get()
+        old.info = {"rating": 1500}
+        old.deleted = True
+        old.save()
+        future = timezone.now() + timedelta(days=1)
+        Resource.objects.filter(pk=self.resource.pk).update(rating_update_time=future)
+        sql = self.parse_rows({
+            "new": {"member": "new", "previous_member": "old", "solving": 1},
+            "b": {"member": "b", "solving": 2, "new_rating": 1650},
+        })
+        self.resource.refresh_from_db()
+        assert dict(self.resource.account_set.values_list("key", "rating")) == {"new": 1500, "b": 1650}
+        assert sum(q.startswith('UPDATE "clist_resource"') and '"rating_update_time"' in q for q in sql) == 1
+        assert self.resource.rating_update_time == future
+
+
+class ParseStatisticConcurrencyTest(StandingsFixture, TestCase):
     def test_reparse_locks_only_statistics_and_refreshes_unchanged_rows_in_bulk(self):
         self.contest.calculate_time = True
         self.contest.info["standings"] = {"timeline": {"time_factor": {"2": [60, 1]}}}
@@ -695,6 +1091,285 @@ class ParseStatisticConcurrencyTest(TestCase):
         live_event_log.refresh_from_db()
         assert live_event_log.status == parse_statistic.EventStatus.CANCELLED
         assert live_event_log.message == "no_update_results"
+
+
+class StandingsLockTest(StandingsFixture, TransactionTestCase):
+    def prepare_wait_rating(self, divisions):
+        self.resource.info = {"statistics": {"wait_rating": {"days": 2}}}
+        self.resource.save(update_fields=["info"])
+        rows = {key: {"member": key, "division": division, "solving": 1} for key, division in divisions.items()}
+        self.parse_rows(rows)
+        scheduled = timezone.now() + timedelta(days=1)
+        self.resource.account_set.update(updated=scheduled)
+        return rows, scheduled
+
+    def test_wait_rating_checks_each_division_only_after_commit(self):
+        rows, scheduled = self.prepare_wait_rating({"a": 1, "b": 2, "c": 3, "d": 3})
+        probes = []
+
+        def get_users_infos(users, resource, accounts):
+            probes.append((users[0], connection.in_atomic_block))
+            if users == ["a"]:
+                raise TimeoutError
+            if users == ["b"]:
+                yield {"contest_addition_update": {"other": {}}}
+            else:
+                history = {self.contest.start_time: {}}
+                yield {"contest_addition_update_params": {"by": ["start_time"], "update": history}}
+
+        before = timezone.now()
+        with mock.patch.object(BaseModule, "get_users_infos", side_effect=get_users_infos):
+            with transaction.atomic():
+                self.parse_rows(rows)
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                self.parse_rows(rows)
+                assert not probes
+        assert probes == [("a", False), ("b", False), ("c", False)]
+        times = dict(self.resource.account_set.values_list("key", "updated"))
+        assert times["a"] == times["b"] == scheduled
+        assert times["c"] == times["d"]
+        assert before <= times["c"] - timedelta(minutes=10) <= timezone.now()
+
+    def test_wait_rating_preserves_concurrent_rescheduling_and_renames(self):
+        rows, scheduled = self.prepare_wait_rating(dict.fromkeys("abcd", 1))
+        earlier = timezone.now()
+        later = scheduled + timedelta(days=1)
+
+        def get_users_infos(users, resource, accounts):
+            resource.account_set.filter(key="a").update(updated=earlier)
+            resource.account_set.filter(key="b").update(updated=later)
+            resource.account_set.filter(key="c").update(key="renamed")
+            yield {"contest_addition_update": {self.contest.key: {}}}
+
+        with mock.patch.object(BaseModule, "get_users_infos", side_effect=get_users_infos):
+            self.parse_rows(rows)
+        times = dict(self.resource.account_set.values_list("key", "updated"))
+        assert times["a"] == earlier
+        assert times["b"] == later
+        assert times["renamed"] == scheduled
+        assert earlier < times["d"] < scheduled
+
+    def test_empty_account_cleanup_rechecks_after_waiting_for_standings(self):
+        from scripts.remove_empty_accounts import run
+
+        def cleanup(pid, script):
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    pid.put(cursor.fetchone()[0])
+                if script:
+                    run(host=self.resource.host)
+                else:
+                    call_command(
+                        "set_resources_accounts",
+                        resources=[self.resource.host],
+                        remove_empty=True,
+                        stdout=io.StringIO(),
+                    )
+            finally:
+                connections.close_all()
+
+        self.resource.has_statistic_place = False
+        self.resource.save(update_fields=["has_statistic_place"])
+        for script in (False, True):
+            pid = Queue()
+            account = self.resource.account_set.create(key=f"competing-{script}")
+            empty = self.resource.account_set.create(key=f"empty-{script}")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    Resource.objects.select_for_update(no_key=True).get(pk=self.resource.pk)
+                    worker = pool.submit(cleanup, pid, script)
+                    self.wait_for_blocked_backend(cursor, pid)
+                    Account.objects.select_for_update(nowait=True).get(pk=account.pk)
+                    Statistics.objects.create(account=account, contest=self.contest, resource=self.resource, solving=1)
+                worker.result(timeout=5)
+            assert self.contest.statistics_set.filter(account=account).exists()
+            assert not Account.objects.filter(pk=empty.pk).exists()
+
+    def other_contest(self, offset=timedelta()):
+        other = copy.copy(self.contest)
+        other.pk = None
+        other.key = "other"
+        other.start_time += offset
+        other.end_time += offset
+        other.save()
+        return other
+
+    def parse_on_connection(self, pid, rows, contest=None):
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                pid.put(cursor.fetchone()[0])
+            self.parse_rows(rows, contest=contest)
+        finally:
+            connections.close_all()
+
+    def wait_for_blocked_backend(self, cursor, pid):
+        backend = pid.get(timeout=5)
+        start = monotonic()
+        while True:
+            cursor.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", [backend])
+            if cursor.fetchone()[0]:
+                return
+            assert monotonic() - start < 5
+            sleep(0.01)
+
+    def update_profiles(self, pid, **kwargs):
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                pid.put(cursor.fetchone()[0])
+            call_command("parse_accounts_infos", resources=[self.resource.host], stdout=io.StringIO(), **kwargs)
+        finally:
+            connections.close_all()
+
+    def test_profile_response_waiting_on_standings_keeps_the_new_rating(self):
+        account = self.resource.account_set.create(key="a", deleted=False, info={"rating": 1500})
+        rows = {"a": {"member": "a", "new_rating": 1650, "solving": 1}}
+        pid = Queue()
+
+        class Plugin(BaseModule):
+            @staticmethod
+            def get_users_infos(users, **kwargs):
+                assert users == ["a"]
+                yield {
+                    "info": {"rating": 1500, "name": "Alice"},
+                    "contest_addition_update_params": {
+                        "update": {"older": {"new_rating": 1500}},
+                        "clear_rating_change": True,
+                    },
+                }
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                self.parse_rows(rows)
+                with mock.patch.object(Resource, "plugin", new=SimpleNamespace(Statistic=Plugin)):
+                    worker = pool.submit(self.update_profiles, pid, query=["a"])
+                    self.wait_for_blocked_backend(cursor, pid)
+            worker.result(timeout=5)
+
+        for replay in (False, True):
+            if replay:
+                self.parse_rows(rows)
+            account.refresh_from_db()
+            assert (account.name, account.n_contests, account.solving) == ("Alice", 1, 1)
+            assert account.info["rating"] == account.rating == 1650
+            assert (account.rating50, account.rating_update_time) == (33, self.contest.end_time)
+            assert account.statistics_set.get().addition["new_rating"] == 1650
+            assert account.updated <= timezone.now()
+
+        # A later profile fetched without an overlapping rating update still applies.
+        with mock.patch.object(Resource, "plugin", new=SimpleNamespace(Statistic=Plugin)):
+            call_command("parse_accounts_infos", resources=[self.resource.host], query=["a"], stdout=io.StringIO())
+        account.refresh_from_db()
+        assert account.info["rating"] == account.rating == 1500
+        assert "new_rating" not in account.statistics_set.get().addition
+
+    def create_contest_on_another_resource(self):
+        source_resource = Resource(host="linked-parser.example", enable=True)
+        Resource.objects.bulk_create([source_resource])
+        source_contest = self.other_contest()
+        source_contest.resource = source_resource
+        source_contest.save(update_fields=["resource"])
+        module = copy.copy(self.resource.module)
+        module.pk = None
+        module.resource = source_resource
+        module.save()
+        return source_contest
+
+    def test_delete_waits_for_related_resource_before_locking_accounts(self):
+        source_contest = self.create_contest_on_another_resource()
+        source_resource = source_contest.resource
+        source = source_resource.account_set.create(key="source")
+        related = self.resource.account_set.create(key="related", related=source)
+        duplicate = source_resource.account_set.create(key="duplicate", duplicate=related)
+        rows = {"source": {"member": "source", "action": "delete"}}
+        pid = Queue()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                Account.lock_resource(self.resource.pk)
+                worker = pool.submit(self.parse_on_connection, pid, rows, source_contest)
+                self.wait_for_blocked_backend(cursor, pid)
+                # The earlier resource must be acquired before the source and its accounts.
+                Resource.objects.select_for_update(no_key=True, nowait=True).get(pk=source_resource.pk)
+                Account.objects.select_for_update(no_key=True, nowait=True).get(pk=related.pk)
+                self.parse_rows({"related": {"member": "related", "solving": 2}})
+                assert self.contest.statistics_set.get().solving == 2
+            worker.result(timeout=5)
+
+        assert not Account.objects.filter(pk__in=[source.pk, related.pk, duplicate.pk]).exists()
+        assert not self.contest.statistics_set.exists()
+        for resource in (self.resource, source_resource):
+            resource.refresh_from_db()
+            assert resource.n_accounts == 0
+
+    def test_profile_edit_after_preload_wins_without_losing_the_standings_delta(self):
+        self.parse_rows({"a": {"member": "a", "solving": 1}})
+        later = timezone.now()
+        save_batch = parse_statistic.save_standings_batch
+
+        def edit_profile():
+            try:
+                self.resource.account_set.filter(key="a").update(
+                    info={"rating": 1725, "country": "FR"},
+                    rating=1725,
+                    rating50=34,
+                    rating_update_time=later,
+                    last_activity=later,
+                    last_rating_activity=later,
+                )
+            finally:
+                connections.close_all()
+
+        def after_preload(*args):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(edit_profile).result(timeout=5)
+            save_batch(*args)
+
+        with mock.patch.object(parse_statistic, "save_standings_batch", side_effect=after_preload) as save:
+            self.parse_rows({"a": {"member": "a", "solving": 5, "new_rating": 1420}})
+        save.assert_called_once()
+        stat = self.contest.statistics_set.select_related("account").get()
+        account = stat.account
+        assert stat.addition["new_rating"] == 1420
+        assert account.solving == 5
+        assert account.info == {"rating": 1725, "country": "FR"}
+        assert (account.rating, account.rating50, account.rating_update_time) == (1725, 34, later)
+        assert account.last_activity == account.last_rating_activity == later
+        self.resource.refresh_from_db()
+        assert self.resource.rating_update_time is None
+
+        # A profile supplied by the same old contest must respect the same cutoff.
+        self.parse_rows({"a": {"member": "a", "solving": 5, "new_rating": 1420, "info": {"rating": 1400, "x": 1}}})
+        account.refresh_from_db()
+        assert account.info == {"rating": 1725, "country": "FR", "x": 1}
+        assert (account.rating, account.rating50, account.rating_update_time) == (1725, 34, later)
+        self.resource.refresh_from_db()
+        assert self.resource.rating_update_time is None
+
+    @mock.patch.object(parse_statistic, "STATISTICS_BATCH_SIZE", 1)
+    def test_rated_parses_wait_for_the_resource_before_locking_a_second_contest(self):
+        second = self.other_contest(offset=timedelta(minutes=5))
+        rows = {key: {"member": key, "solving": 1} for key in "ab"}
+        self.parse_rows(rows)
+        self.parse_rows(rows, contest=second)
+        pid = Queue()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                self.parse_rows({key: {"member": key, "solving": 2, "new_rating": 1500} for key in "ab"})
+                rows = {key: {"member": key, "solving": 3, "new_rating": -75} for key in "ba"}
+                worker = pool.submit(self.parse_on_connection, pid, rows, second)
+                self.wait_for_blocked_backend(cursor, pid)
+                Contest.objects.select_for_update(nowait=True).get(pk=second.pk)
+            worker.result(timeout=5)
+        for account in self.resource.account_set.all():
+            assert (account.n_contests, account.solving, account.rating, account.rating50) == (2, 5, -75, -1)
+            assert account.last_activity == account.last_rating_activity == second.start_time
+        self.resource.refresh_from_db()
+        assert self.resource.rating_update_time is not None
 
 
 class CompleteResultAdditionsTest(TestCase):

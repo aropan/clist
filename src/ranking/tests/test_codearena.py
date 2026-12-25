@@ -565,10 +565,12 @@ class CodeArenaIngestionTests(TestCase):
     def test_hidden_response_retains_saved_statistics_and_problems_until_publication(self):
         # The PHP schedule importer already supplied writers, but no M2M relations.
         self.contest.info["writers"] = ["c0de"]
+        self.contest.info["standings"] = {"medals": [{"name": "gold", "count": 1}]}
         self.contest.save(update_fields=["info"])
         self.ingest(page([entry(), entry("c0de", author=True, place=None)]))
         stat = Statistics.objects.get(contest=self.contest, account__key="ruxwon")
         before = deepcopy(stat.addition)
+        assert stat.medal == before["medal"] == "gold"
         saved_problems = deepcopy(self.contest.info["problems"])
         assert list(self.contest.writers.values_list("key", flat=True)) == ["c0de"]
         author = Statistics.objects.get(contest=self.contest, account__key="c0de")
@@ -577,6 +579,8 @@ class CodeArenaIngestionTests(TestCase):
         self.ingest(page([], hidden=True, problems=[]))
         stat.refresh_from_db()
         assert stat.addition == before
+        assert stat.medal == "gold"
+        assert self.contest.with_medals
         assert self.contest.info["problems"] == saved_problems
         assert Statistics.objects.filter(contest=self.contest).count() == 2
         assert self.contest.has_hidden_results

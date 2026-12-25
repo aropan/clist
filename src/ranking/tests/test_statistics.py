@@ -99,3 +99,43 @@ class StatisticsAccountCountersTest(TestCase):
         assert self.account.total_solving == 0
         assert self.account.upsolving == 0
         assert self.account.n_upsolved == 0
+
+    def test_skipped_result_retains_score_medal_and_place_contributions(self):
+        statistic = self.create_statistic(
+            self.contests[0],
+            place_as_int=1,
+            addition={"medal": "gold", "problems": {"A": {"result": "+", "first_ac": True}}},
+            last_activity=now(),
+        )
+        account = self.account
+        assert account.n_contests == 0
+        assert account.last_activity is None
+        assert account.n_gold == account.n_first_places == account.n_first_ac == 1
+        assert account.n_silver is None
+        statistic.place_as_int = 2
+        statistic.addition = {"medal": "silver", "problems": {"A": {"upsolving": {"result": "+"}}}}
+        statistic.save()
+        statistic.save()
+        assert account.n_gold == account.n_first_places == account.n_first_ac == 0
+        assert account.n_silver == account.n_second_places == account.n_medals == account.n_upsolved == 1
+        statistic.delete()
+        assert account.n_silver == account.n_second_places == account.n_medals == account.n_upsolved == 0
+        account.refresh_from_db()
+        assert account.n_places == account.n_medals == account.n_total_solved == 0
+
+    def test_minor_contest_only_advances_unrated_activity_and_participation(self):
+        contest = self.contests[0]
+        contest.kind = "minor"
+        contest.save(update_fields=["kind"])
+        Statistics.objects.create(
+            resource=self.resource,
+            account=self.account,
+            contest=contest,
+            solving=3,
+            addition={"new_rating": 1234},
+            last_activity=contest.end_time,
+        )
+        assert self.account.n_contests == 1
+        assert self.account.last_activity == contest.end_time
+        assert self.account.last_rating_activity is None
+        assert self.account.solving == 0

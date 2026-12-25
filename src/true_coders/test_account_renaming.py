@@ -222,10 +222,10 @@ class AccountRenamingViewTest(TestCase):
         assert Account.objects.filter(pk=self.second.pk).exists()
 
     def test_failure_rolls_back_the_whole_batch(self):
-        def merge_or_fail(source, target):
+        def merge_or_fail(source, target, **kwargs):
             if source.pk == self.second.pk:
                 raise RuntimeError("Merge failed")
-            return rename_account(source, target)
+            return rename_account(source, target, **kwargs)
 
         with (
             mock.patch("true_coders.views.rename_account", side_effect=merge_or_fail),

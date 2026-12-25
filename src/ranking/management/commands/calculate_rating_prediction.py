@@ -1023,6 +1023,8 @@ class Command(BaseCommand):
             return
 
         with transaction.atomic(), suppress_db_logging_context():
+            # A partial standings apply locks the contest before reading even omitted results.
+            Account.lock_resource(resource.pk)
             rankings_dict = {ranking.pop("member"): ranking for ranking in rankings}
             statistics = Statistics.objects.filter(contest=contest).select_related("account")
             has_fixed_field = False

@@ -57,32 +57,53 @@ def get_json_script(page, script_id):
         return None
 
 
+def available_result_key(result, member):
+    """Plugin row keys can already belong to a different participant."""
+    key = member
+    index = len(result)
+    while key in result:
+        key = member, index
+        index += 1
+    return key
+
+
 def apply_result_additions(
-    contest, result, *, match_fields=("member", "name"), add_missing=False, matched_additions=None
+    contest, result, *, match_fields=("member", "name"), add_missing=False, matched_additions=None, update_row=None
 ):
-    """Apply manual contest result overrides and optionally append unmatched rows."""
-    if not contest or not getattr(contest, "info", None):
-        return
-    additions = deepcopy(contest.info.get("additions", {}))
+    """Apply manual overrides, optionally delegating each merge to update_row(key, row, overrides)."""
+    additions = deepcopy(get_item(contest, "info.additions") or {})
     if not additions:
+        if update_row is not None:
+            for key, row in result.items():
+                update_row(key, row, {})
         return
     if matched_additions is None:
         matched_additions = set()
 
-    for row in result.values():
+    for key, row in result.items():
         matching_values = [row.get(field) for field in match_fields]
+        overrides = OrderedDict()
         for matching_value in matching_values:
             if matching_value not in additions:
                 continue
             addition = additions.pop(matching_value) if add_missing else additions[matching_value]
-            row.update(OrderedDict(addition))
+            overrides.update(addition)
             matched_additions.add(matching_value)
+        if update_row is not None:
+            update_row(key, row, overrides)
+        elif overrides:
+            row.update(overrides)
 
     if add_missing:
         for member, addition in additions.items():
             if member in matched_additions or addition.get("__update_only"):
                 continue
-            result[member] = deepcopy(addition)
+            key = available_result_key(result, member)
+            if update_row is None:
+                result[key] = deepcopy(addition)
+            else:
+                result[key] = {}
+                update_row(member, result[key], addition)
 
 
 class BaseModule(metaclass=ABCMeta):
@@ -268,7 +289,7 @@ class BaseModule(metaclass=ABCMeta):
         result.update({member: row for member, (row, _) in complete_additions.items()})
         self._complete_result_additions = complete_additions
 
-    def apply_result_additions(self, contest, result, *, add_missing=False):
+    def apply_result_additions(self, contest, result, *, add_missing=False, update_row=None):
         if self._complete_result_additions is not None:
             if result.keys() != self._complete_result_additions.keys():
                 raise ExceptionParseStandings("Result keys changed after complete additions")
@@ -276,6 +297,8 @@ class BaseModule(metaclass=ABCMeta):
                 row = result[member]
                 if row is not expected_row:
                     raise ExceptionParseStandings(f"Result row changed after complete additions: {member}")
+                if update_row is not None:
+                    update_row(member, row, {})
                 effective_row = {
                     field: value.replace(chr(0), "") if isinstance(value, str) else value
                     for field, value in row.items()
@@ -291,6 +314,7 @@ class BaseModule(metaclass=ABCMeta):
             contest,
             result,
             add_missing=add_missing,
+            update_row=update_row,
             matched_additions=self._matched_result_additions,
         )
 

@@ -27,25 +27,33 @@ from logify import live as tqdm
 from pyclist.middleware import RedirectException
 from ranking.management.modules.common import LOG
 from ranking.models import Account, Statistics
+from ranking.standings import AccountResourcesChanged, delete_locked_account, lock_account_resources
 from utils.logger import suppress_db_logging_context
 from utils.mathutils import max_with_none, sum_with_none
 
 
-def rename_related_accounts(old_account, new_account):
+def rename_related_accounts(old_account, new_account, locked_resources):
     for related_account in old_account.related_accounts.all():
+        if related_account.resource_id not in locked_resources:
+            raise AccountResourcesChanged()
         if related_account.key == new_account.key:
             continue
         new_related_account = related_account.resource.account_set.filter(key=new_account.key).first()
         if new_related_account:
-            rename_account(related_account, new_related_account)
+            rename_account(related_account, new_related_account, locked_resources=locked_resources)
         else:
             related_account.key = new_account.key
             related_account.save(update_fields=["key"])
 
 
 @transaction.atomic
-def rename_account(old_account, new_account):
-    rename_related_accounts(old_account, new_account)
+def rename_account(old_account, new_account, *, locked_resources=None):
+    if locked_resources is None:
+        locked_resources = lock_account_resources(old_account.resource_id, include_related=True)
+    duplicates = Account.objects.filter(duplicate=old_account).exclude(resource_id__in=locked_resources)
+    if duplicates.exists():
+        raise AccountResourcesChanged()
+    rename_related_accounts(old_account, new_account, locked_resources)
 
     resource = old_account.resource
 
@@ -95,7 +103,7 @@ def rename_account(old_account, new_account):
     old_account.duplicate = None
     old_account.deleted = None
     new_account = MergedModelInstance.create(new_account, [old_account])
-    old_account.delete()
+    delete_locked_account(old_account, locked_resources)
     new_account.n_contests = n_contests
     new_account.n_writers = new_account.writer_set.count()
     new_account.n_subscribers = new_account.subscribers.count()
@@ -135,6 +143,8 @@ def clear_problems_fields(problems, submitted_keys=None):
             continue
         v.pop("first_ac", None)
         v.pop("first_ac_of_all", None)
+        v.pop("_first_ac_declared", None)
+        v.pop("try_first_ac", None)
 
         if submitted_keys is not None and k not in submitted_keys:
             upsolving = v.pop("upsolving", None)
@@ -151,7 +161,7 @@ def to_canonize_str(data):
     return json.dumps(data, sort_keys=True)
 
 
-def renaming_check(account, contest_keys, fields, contest_addition_update):
+def renaming_check(account, contest_keys, fields, contest_addition_update, *, locked_resources=None):
     if len(contest_keys) < 3:
         return None
     key_counter = defaultdict(int)
@@ -202,7 +212,7 @@ def renaming_check(account, contest_keys, fields, contest_addition_update):
         return None
     old_account = account.resource.account_set.get(key=max_counter_key)
     LOG.info("Renaming %s to %s", old_account, account)
-    rename_account(old_account, account)
+    rename_account(old_account, account, locked_resources=locked_resources)
     return True
 
 
@@ -294,6 +304,8 @@ def account_update_contest_additions(
     try_renaming_check=None,
     try_fill_missed_ranks=None,
     hidden_fields=None,
+    *,
+    locked_resources=None,
 ):
     contest_keys = set(contest_addition_update.keys())
 
@@ -423,7 +435,9 @@ def account_update_contest_additions(
 
         if try_renaming_check and account.try_renaming_check_time is None:
             try_renaming_check = False
-            if renaming_check(account, renaming_contest_keys, fields, contest_addition_update):
+            if renaming_check(
+                account, renaming_contest_keys, fields, contest_addition_update, locked_resources=locked_resources
+            ):
                 try_fill_missed_ranks = False
                 continue
         if try_fill_missed_ranks:
@@ -1065,9 +1079,12 @@ def update_stage(self):
         reverse=True,
     )
 
-    additions = deepcopy(stage.info.get("additions", {}))
     field_to_problem = self.score_params.get("field_to_problem")
     with transaction.atomic():
+        # Match medal inheritance before locking any stage results.
+        Account.lock_resource(resource.pk)
+        stage.refresh_from_db(from_queryset=type(stage).objects.select_for_update())
+        additions = deepcopy(stage.info.get("additions", {}))
         fields_set = set()
         fields = []
 

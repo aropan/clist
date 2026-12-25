@@ -5,7 +5,7 @@ from django.utils.html import format_html
 from django.utils.timezone import now
 from sql_util.utils import Exists
 
-from clist.models import Contest
+from clist.models import Contest, Resource
 from pyclist.admin import BaseModelAdmin, admin_register
 from ranking.management.commands.parse_statistic import Command as parse_stat
 from ranking.models import (
@@ -27,6 +27,7 @@ from ranking.models import (
     VerifiedAccount,
     VirtualStart,
 )
+from ranking.standings import delete_accounts
 
 
 class HasCoders(admin.SimpleListFilter):
@@ -95,6 +96,26 @@ class AccountAdmin(BaseModelAdmin):
 
     def get_queryset(self, request):
         return super().get_queryset(request).annotate(has_coder=Exists("coders"))
+
+    def get_object(self, request, object_id, from_field=None):
+        account = super().get_object(request, object_id, from_field)
+        if account is None or request.method != "POST":
+            return account
+        if getattr(request.resolver_match, "url_name", None) == "ranking_account_delete":
+            # delete_model locks the whole cascade together.
+            return account
+        # Django wraps POSTs to the change and delete views in a transaction.
+        try:
+            Account.lock_resource(account.resource_id, using=account._state.db)
+        except Resource.DoesNotExist:
+            return None
+        return super().get_object(request, object_id, from_field)
+
+    def delete_model(self, request, obj):
+        self.delete_queryset(request, Account.objects.using(obj._state.db).filter(pk=obj.pk))
+
+    def delete_queryset(self, request, queryset):
+        delete_accounts(queryset)
 
 
 @admin_register(AccountRenaming)

@@ -1145,10 +1145,13 @@ class Contest(BaseModel):
 
     @transaction.atomic
     def inherit_medals(self, other):
-        if self.with_medals:
-            raise ValueError("already has medals")
-        if not other.with_medals:
-            raise ValueError("other contest has no medals")
+        # Either contest can refreeze while we wait. Lock both sides in standings order.
+        resources = Resource.objects.select_for_update(no_key=True).filter(pk__in={self.resource_id, other.resource_id})
+        list(resources.order_by("pk").values_list("pk", flat=True))
+        for contest in sorted((self, other), key=lambda c: c.pk):
+            contest.refresh_from_db(from_queryset=Contest.objects.select_for_update())
+        if self.with_medals or self.has_hidden_results or not other.with_medals or not other.is_finalized():
+            return False
         if self.n_statistics != other.n_statistics:
             raise ValueError("different number of statistics")
 
@@ -1166,6 +1169,9 @@ class Contest(BaseModel):
                 raise ValueError("multiple medals for the same place")
             rank_medals[rank] = medal
             rank_n_medals[rank] += 1
+
+        if not rank_medals:
+            return False
 
         for stat in self.statistics_set.all():
             rank = stat.place_as_int
@@ -1186,6 +1192,7 @@ class Contest(BaseModel):
             self.save(update_fields=["info"])
         self.with_medals = True
         self.save(update_fields=["with_medals"])
+        return True
 
     def is_finalized(self):
         return self.is_over() and not self.has_hidden_results and not self.info.get("_timing_statistic_delta_seconds")
