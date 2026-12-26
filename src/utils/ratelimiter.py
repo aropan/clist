@@ -5,6 +5,7 @@ import inspect
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from functools import wraps
 
 
@@ -45,18 +46,34 @@ class RateLimiter:
 
     def __enter__(self):
         with self._lock:
-            sleep_seconds = self._sleep_seconds()
-            if sleep_seconds:
-                self._notify_callback(sleep_seconds)
-                time.sleep(sleep_seconds)
-                self._discard_expired(time.monotonic())
+            self._wait(time.sleep)
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         with self._lock:
-            now = time.monotonic()
-            self.calls.append(now)
-            self._discard_expired(now)
+            self._record_call()
+
+    @contextmanager
+    def limit_send(self, budget):
+        """Serialize writes within the request deadline, including the wait for a slot."""
+        with budget.lock(self._lock):
+            self._wait(budget.wait)
+            try:
+                yield
+            finally:
+                self._record_call()
+
+    def _wait(self, sleep):
+        sleep_seconds = self._sleep_seconds()
+        if sleep_seconds:
+            self._notify_callback(sleep_seconds)
+            sleep(sleep_seconds)
+            self._discard_expired(time.monotonic())
+
+    def _record_call(self):
+        now = time.monotonic()
+        self.calls.append(now)
+        self._discard_expired(now)
 
     async def __aenter__(self):
         if self._async_lock is None:

@@ -14,7 +14,7 @@ import brotli
 import pytest
 from django.test import SimpleTestCase
 
-from utils.http_limits import RequestBudget, ResponseLimitError
+from utils.http_limits import RequestBudget, ResponseLimitError, ResponseSizeLimitError
 from utils.proxy_list import ProxyList
 from utils.requester import CachedResponse, FailOnGetResponse, Proxer, curl_response, requester
 
@@ -52,7 +52,7 @@ class RequestLimitsTest(SimpleTestCase):
                 overflow = response(compress(b"x" * 33), **{"Content-Encoding": encoding})
                 self.req.opener.open = Mock(side_effect=[ok, overflow])
                 assert self.req.get(URL, caching=False) == "x" * 32
-                with pytest.raises(ResponseLimitError, match="decoded size limit"):
+                with pytest.raises(ResponseSizeLimitError, match="decoded size limit"):
                     self.req.get(URL, n_attempts=2)
                 assert ok.closed
                 assert overflow.closed
@@ -94,7 +94,7 @@ class RequestLimitsTest(SimpleTestCase):
         body = response(b"12345")
         error = HTTPError(URL, 503, "Unavailable", body.headers, body)
         self.req.opener.open = Mock(side_effect=error)
-        with pytest.raises(ResponseLimitError, match="transfer limit"):
+        with pytest.raises(ResponseSizeLimitError, match="transfer limit"):
             self.req.get(URL, ignore_codes={503}, n_attempts=2)
         assert body.closed
         self.req.opener.open.assert_called_once()

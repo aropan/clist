@@ -964,7 +964,10 @@ class requester:
         verbose=False,
         refresh_cache=False,
         on_retry=None,
+        send_limiter=None,
     ):
+        if with_curl and send_limiter is not None:
+            raise ValueError("send_limiter requires the urllib transport")
         prefix = "local-file:"
         if url.startswith(prefix):
             with open(url[len(prefix) :]) as fo:
@@ -1152,7 +1155,7 @@ class requester:
                 return last_url
             page = decode_response_page(page, response_content_type)
         else:
-            budget = RequestBudget(self.request_timeout, self.max_wire_bytes, self.max_body_bytes)
+            budget = RequestBudget(self.request_timeout, self.max_wire_bytes, self.max_body_bytes, limiter=send_limiter)
             if self.proxer and not self.proxer.is_alive():
                 raise ProxyLimitReached()
             if self.time_sleep:
@@ -1278,7 +1281,7 @@ class requester:
                             ):
                                 additional_attempt["count"] -= 1
                                 attempt -= 1
-                                with budget.activate(), deadline_lock(self.additional_lock):
+                                with budget.lock(self.additional_lock):
                                     budget.wait(additional_delay)
                         elif proxy_failed:
                             attempt -= 1

@@ -32,11 +32,18 @@ class ResponseLimitError(Exception):
     pass
 
 
+class ResponseSizeLimitError(ResponseLimitError):
+    pass
+
+
 class RequestBudget:
-    def __init__(self, timeout=DEFAULT_TIMEOUT, wire_bytes=DEFAULT_WIRE_BYTES, body_bytes=DEFAULT_BODY_BYTES):
+    def __init__(
+        self, timeout=DEFAULT_TIMEOUT, wire_bytes=DEFAULT_WIRE_BYTES, body_bytes=DEFAULT_BODY_BYTES, *, limiter=None
+    ):
         self.deadline = min(monotonic() + timeout, _deadline.get())
         self.wire_bytes = wire_bytes
         self.body_bytes = body_bytes
+        self.limiter = limiter
 
     def remaining(self):
         remaining = self.deadline - monotonic()
@@ -47,6 +54,12 @@ class RequestBudget:
     def wait(self, seconds):
         sleep(min(seconds, self.remaining()))
         self.remaining()
+
+    @contextmanager
+    def lock(self, lock):
+        with self.activate(), deadline_lock(lock):
+            self.remaining()
+            yield
 
     @contextmanager
     def activate(self):
@@ -134,6 +147,16 @@ class _BoundedHTTPConnection(http.client.HTTPConnection):
         super().__init__(*args, **kwargs)
         self._create_connection = _connect
 
+    def endheaders(self, *args, **kwargs):
+        budget, _ = _connection_scope.get()
+        if budget.limiter is None:
+            return super().endheaders(*args, **kwargs)
+        # http.client normally connects on the first write. Finish TCP/TLS before pacing it.
+        if self.sock is None:
+            self.connect()
+        with budget.limiter.limit_send(budget):
+            return super().endheaders(*args, **kwargs)
+
 
 class _BoundedHTTPSConnection(http.client.HTTPSConnection, _BoundedHTTPConnection):
     pass
@@ -206,7 +229,7 @@ class _BodyReader:
             if not chunk:
                 break
             if len(chunk) > self.budget.wire_bytes:
-                raise ResponseLimitError("HTTP response exceeds the transfer limit")
+                raise ResponseSizeLimitError("HTTP response exceeds the transfer limit")
             self.budget.wire_bytes -= len(chunk)
             data.extend(chunk)
         return bytes(data)
@@ -222,7 +245,7 @@ def _decode_body(reader, encoding, budget, limit):
         budget.remaining()
         remaining = limit - body.tell() - len(data)
         if remaining < 0:
-            raise ResponseLimitError("HTTP response exceeds the decoded size limit")
+            raise ResponseSizeLimitError("HTTP response exceeds the decoded size limit")
         # Each layer gets the same cap. The largest output counts against retries.
         budget.body_bytes = min(budget.body_bytes, remaining)
         body.write(data)
@@ -282,7 +305,7 @@ def read_body(response, budget):
         length = headers.get("Content-Length", "")
         length = int(length) if length.isdecimal() and not headers.get("Transfer-Encoding") else None
         if length is not None and length > start_wire_bytes:
-            raise ResponseLimitError("HTTP response exceeds the transfer limit")
+            raise ResponseSizeLimitError("HTTP response exceeds the transfer limit")
         if isinstance(headers, http.client.HTTPMessage):
             encoding = ",".join(headers.get_all("Content-Encoding", []))
         else:

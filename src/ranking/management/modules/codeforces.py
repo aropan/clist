@@ -6,9 +6,10 @@ from collections import OrderedDict, defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta
 from hashlib import sha512
+from itertools import chain
 from random import choice
 from string import ascii_lowercase
-from time import sleep, time
+from time import time
 from typing import ClassVar
 from urllib.parse import urlencode, urljoin, urlparse
 
@@ -27,14 +28,16 @@ from ranking.management.modules.excepts import (
 )
 from ranking.utils import create_upsolving_statistic
 from utils.aes import AESModeOfOperation
+from utils.http_limits import ResponseSizeLimitError
 from utils.mathutils import min_with_none
+from utils.ratelimiter import RateLimiter
 from utils.strings import strip_tags
 from utils.timetools import parse_datetime
 
 API_KEYS = conf.CODEFORCES_API_KEYS
 DEFAULT_API_KEY = API_KEYS[API_KEYS["__default__"]]
 SUBDOMAIN = ""
-_API_QUERY_TIMES = {}
+_API_QUERY_LIMITERS = {}
 
 
 def api_query(
@@ -45,8 +48,7 @@ def api_query(
     api_url_format="https://codeforces.com/api/%s",
 ):
     if prev_time_queries is None:
-        # Keep the rate limit history shared between calls using the default.
-        prev_time_queries = _API_QUERY_TIMES
+        prev_time_queries = _API_QUERY_LIMITERS
     url = api_url_format % method
     key, secret = api_key
     params = dict(params)
@@ -66,26 +68,25 @@ def api_query(
         params["apiSig"] = api_sig_prefix + sha512(api_sig.encode("utf8")).hexdigest()
     url += "?" + urlencode(params)
 
-    times = prev_time_queries.setdefault((key, secret), [])
-    if len(times) == 5:
-        delta = max(4 - (time() - times[0]), 0)
-        if delta:
-            LOG.info("API rate limit wait: seconds=%.3f", delta)
-        sleep(delta)
-        times.clear()
-    times.append(time())
+    limiter = prev_time_queries.setdefault((key, secret), RateLimiter(max_calls=1, period=2))
 
     md5_file_cache = url
     for k in ("apiSig", "time"):
         md5_file_cache = re.sub(f"{k}=[0-9a-z]+", "", md5_file_cache)
 
+    paginated = method in {"contest.status", "user.status"} and "from" in params
     for attempt in reversed(range(5)):
         try:
-            ret = REQ.get(url, md5_file_cache=md5_file_cache, return_json=True, last_info=True)
-            times[-1] = time()
+            ret = REQ.get(
+                url,
+                md5_file_cache=md5_file_cache,
+                caching=False if paginated else None,
+                last_info=not paginated,
+                return_json=True,
+                send_limiter=limiter,
+            )
         except FailOnGetResponse as e:
             if e.code == 503 and attempt:
-                sleep(1)
                 continue
             try:
                 ret = json.loads(e.response)
@@ -94,12 +95,42 @@ def api_query(
             ret["code"] = e.code
         except json.decoder.JSONDecodeError as e:
             if attempt:
-                sleep(1)
                 continue
             ret = {"status": str(e)}
         break
     ret.setdefault("status", "EMPTY")
     return ret
+
+
+def _status_pages(fetch, count, error, *, limit=None, after_id=None):
+    """Read Codeforces submissions newest first, retrying oversized responses at the same offset."""
+    start = 1
+    last_id = None
+    while limit is None or start <= limit:
+        if limit is not None:
+            count = min(count, limit - start + 1)
+        try:
+            page = fetch({"from": start, "count": count})
+        except ResponseSizeLimitError as exc:
+            if count <= 1:
+                raise error(str(exc)) from exc
+            count //= 2
+            continue
+        if len(page) > count:
+            raise error("oversized page")
+        if after_id is not None:
+            # Stop at the saved cursor before deduplication looks ahead to the next page.
+            page = [s for s in page if s["id"] > after_id]
+        if len(page) < count:
+            yield page
+            return
+        # Only full pages must advance. A short final page can repeat the previous tail.
+        oldest_id = min(s["id"] for s in page)
+        if last_id is not None and oldest_id >= last_id:
+            raise error("repeated page")
+        last_id = oldest_id
+        yield page
+        start += count
 
 
 def _get(url, *args, lang="en", return_url=False, **kwargs):
@@ -126,6 +157,8 @@ def _get(url, *args, lang="en", return_url=False, **kwargs):
 
 
 class Statistic(BaseModule):
+    ARCHIVE_LIMIT = 100_000
+    SUBMISSIONS_PAGE_SIZE = 75_000
     SUBMISSION_METRICS: ClassVar = {
         "testset": "testset",
         "passedTestCount": "passed_test_count",
@@ -554,6 +587,40 @@ class Statistic(BaseModule):
 
         return standings
 
+    def _get_submissions(self, users, limit):
+        def error(message):
+            return ExceptionParseStandings(f"contest.status: {message}", preserve_reparse=True)
+
+        def fetch(params):
+            data = api_query("contest.status", params={"contestId": self.cid, **params}, api_key=self.api_key)
+            if data["status"] != "OK":
+                raise error(data.get("comment", data["status"]))
+            if not isinstance(data.get("result"), list):
+                raise error("invalid submissions")
+            return data["result"]
+
+        if users:
+            # Teammates can return the same submission with an updated verdict.
+            submissions = (s for user in users for s in fetch({"handle": user}))
+            return self._ordered_submissions([submissions]), True
+
+        pages = _status_pages(fetch, limit or self.SUBMISSIONS_PAGE_SIZE, error, limit=limit)
+        if limit:
+            # Archived standings need to know whether the history is complete before restoring saved results.
+            pages = list(pages)
+            return self._ordered_submissions(pages), sum(map(len, pages)) < limit
+        return self._ordered_submissions(pages), True
+
+    @staticmethod
+    def _ordered_submissions(pages):
+        # Delay each page until the next one has supplied any newer verdicts for overlapping IDs.
+        pending = {}
+        for page in chain(pages, [[]]):
+            current = {s["id"]: s for s in page}
+            for sid in sorted(pending.keys() - current.keys(), reverse=True):
+                yield pending[sid]
+            pending = current
+
     def get_standings(self, users=None, statistics=None, **kwargs):
         now = utc_now()
 
@@ -577,8 +644,7 @@ class Statistic(BaseModule):
         if is_gym:
             participant_types.add("VIRTUAL")
 
-        limited = self.end_time + timedelta(days=100) < now
-        limited_count = 100000
+        limit = self.ARCHIVE_LIMIT if self.end_time + timedelta(days=100) < now else None
 
         result = {}
 
@@ -597,8 +663,8 @@ class Statistic(BaseModule):
             }
             if users:
                 params["handles"] = ";".join(users)
-            if limited:
-                params["count"] = limited_count
+            if limit:
+                params["count"] = limit
 
             data = api_query(method="contest.standings", params=params, api_key=self.api_key)
 
@@ -725,7 +791,7 @@ class Statistic(BaseModule):
                     unhack = row["unsuccessfulHackCount"]
 
                     problems = {}
-                    if limited and statistics and handle in statistics:
+                    if limit and statistics and handle in statistics:
                         problems = deepcopy(statistics[handle].get("problems", {}))
                     problems = r.setdefault("problems", problems)
                     for i, s in enumerate(row["problemResults"]):
@@ -814,30 +880,7 @@ class Statistic(BaseModule):
                             "unsuccessful": unhack,
                         }
 
-        params = {"contestId": self.cid}
-        if users:
-            array_params = []
-            for user in users:
-                params["handle"] = user
-                array_params.append(deepcopy(params))
-        elif limited:
-            params["count"] = limited_count
-            array_params = [params]
-        else:
-            array_params = [params]
-
-        submissions = {}
-        complete_submissions = True
-        for params in array_params:
-            data = api_query("contest.status", params=params, api_key=self.api_key)
-            if data["status"] != "OK":
-                raise ExceptionParseStandings(
-                    f"contest.status: {data.get('comment', data['status'])}", preserve_reparse=True
-                )
-            batch = data["result"]
-            if "count" in params and len(batch) >= params["count"]:
-                complete_submissions = False
-            submissions.update((s["id"], s) for s in batch)
+        submissions, complete_submissions = self._get_submissions(users, limit)
 
         def rating_result(handle):
             if handle not in result:
@@ -879,8 +922,7 @@ class Statistic(BaseModule):
 
         has_accepted = False
         attempts = defaultdict(int)
-        for submission_id in sorted(submissions, reverse=True):
-            submission = submissions[submission_id]
+        for submission in submissions:
             party = submission["author"]
             upsolve = party["participantType"] not in participant_types
             if (
@@ -1126,103 +1168,89 @@ class Statistic(BaseModule):
 
     @staticmethod
     def update_submissions(account, resource, with_submissions, pagination_size, **kwargs):
-        info = deepcopy(account.info.setdefault("submissions_", {}))
-        info.setdefault("count", 0)
-        last_id = info.setdefault("last_id", -1)
+        initial_info = {"count": 0, "last_id": -1, **account.info.get("submissions_", {})}
+        last_id = initial_info["last_id"]
 
-        start = 1
         count = 10000 if last_id == -1 else 1000
-        if pagination_size:
+        if pagination_size is not None and pagination_size > 0:
             count = min(count, pagination_size)
 
-        stop = False
-        first_submission = True
+        def fetch(params):
+            data = api_query(method="user.status", params={"handle": account.key, **params})
+            if not isinstance(data.get("result"), list):
+                raise ExceptionParseAccounts(data)
+            return data["result"]
+
+        info = initial_info.copy()
         stats_caches = {}
         ret = defaultdict(int)
-        while not stop:
-            data = api_query(method="user.status", params={"handle": account.key, "from": start, "count": count})
-            if "result" not in data:
-                raise ExceptionParseAccounts(data)
-            submissions = data["result"]
-            if not submissions:
-                break
+        pages = _status_pages(fetch, count, ExceptionParseAccounts, after_id=last_id)
+        for submission in Statistic._ordered_submissions(pages):
+            if submission.get("verdict", "").upper() == "TESTING":
+                # The next pass will revisit all newer submissions, so defer their notifications too.
+                info = initial_info.copy()
+                ret.pop("submissions", None)
+                continue
 
-            for submission in submissions:
-                if last_id >= submission["id"]:
-                    stop = True
-                    break
-                info["count"] += 1
+            info["count"] += 1
+            info["last_id"] = max(info["last_id"], submission["id"])
 
-                is_testing = submission.get("verdict", "").upper() == "TESTING"
-                if is_testing:
-                    info = deepcopy(account.info.setdefault("submissions_", {}))
-                    first_submission = True
+            party = submission["author"]
+            participant_type = party["participantType"]
+            upsolve = participant_type not in Statistic.PARTICIPANT_TYPES
+            if not upsolve:
+                continue
+
+            contest_id = submission.get("contestId")
+            if contest_id is None:
+                continue
+
+            if contest_id in stats_caches:
+                contest, stat = stats_caches[contest_id]
+                created = False
+            else:
+                contest = resource.contest_set.filter(key=contest_id).first()
+                if contest is None:
                     continue
+                stat, created = create_upsolving_statistic(resource=resource, contest=contest, account=account)
+                stats_caches[contest_id] = contest, stat
 
-                if first_submission:
-                    info["last_id"] = submission["id"]
-                    first_submission = False
+            if "creationTimeSeconds" in submission:
+                submission_time = datetime.fromtimestamp(submission["creationTimeSeconds"])
+                submission_time = submission_time.replace(tzinfo=pytz.utc)
+                if not account.last_submission or account.last_submission < submission_time:
+                    account.last_submission = submission_time
 
-                party = submission["author"]
-                participant_type = party["participantType"]
-                upsolve = participant_type not in Statistic.PARTICIPANT_TYPES
-                if not upsolve:
-                    continue
+            addition = stat.addition
+            if created:
+                participant_types = addition.setdefault("participant_type", [])
+                if participant_type not in participant_types:
+                    participant_types.append(participant_type)
 
-                contest_id = submission.get("contestId")
-                if contest_id is None:
-                    continue
+            result = {account.key: deepcopy(addition)}
+            submission_info = Statistic.process_submission(submission, result, upsolve=True, contest=contest)
 
-                if contest_id in stats_caches:
-                    contest, stat = stats_caches[contest_id]
-                    created = False
+            if with_submissions:
+                problem_short = submission["problem"]["index"]
+                for problem in get_division_problems(contest, addition):
+                    if get_problem_short(problem) == problem_short:
+                        break
                 else:
-                    contest = resource.contest_set.filter(key=contest_id).first()
-                    if contest is None:
-                        continue
-                    stat, created = create_upsolving_statistic(resource=resource, contest=contest, account=account)
-                    stats_caches[contest_id] = contest, stat
+                    raise ExceptionParseAccounts("Not found problem")
 
-                if "creationTimeSeconds" in submission:
-                    submission_time = datetime.fromtimestamp(submission["creationTimeSeconds"])
-                    submission_time = submission_time.replace(tzinfo=pytz.utc)
-                    if not account.last_submission or account.last_submission < submission_time:
-                        account.last_submission = submission_time
+                ret.setdefault("submissions", []).append({
+                    "contest": contest,
+                    "problem": problem,
+                    "info": submission_info,
+                })
 
-                addition = stat.addition
-                if created:
-                    participant_types = addition.setdefault("participant_type", [])
-                    if participant_type not in participant_types:
-                        participant_types.append(participant_type)
+            if not submission_info.get("updated"):
+                continue
 
-                result = {account.key: deepcopy(addition)}
-                submission_info = Statistic.process_submission(submission, result, upsolve=True, contest=contest)
+            ret["n_updated"] += 1
 
-                if with_submissions:
-                    problem_short = submission["problem"]["index"]
-                    for problem in get_division_problems(contest, addition):
-                        if get_problem_short(problem) == problem_short:
-                            break
-                    else:
-                        raise ExceptionParseAccounts("Not found problem")
-
-                    ret.setdefault("submissions", []).append({
-                        "contest": contest,
-                        "problem": problem,
-                        "info": submission_info,
-                    })
-
-                if not submission_info.get("updated"):
-                    continue
-
-                ret["n_updated"] += 1
-
-                stat.addition = result[account.key]
-                stat.save()
-
-            if len(submissions) < count:
-                break
-            start += count
+            stat.addition = result[account.key]
+            stat.save()
 
         account.info["submissions_"] = info
         account.save(update_fields=["info", "last_submission"])

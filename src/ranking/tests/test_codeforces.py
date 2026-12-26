@@ -1,5 +1,7 @@
 import os
 from datetime import timedelta
+from io import BytesIO
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
@@ -12,6 +14,8 @@ from ranking.management.modules import codeforces
 from ranking.management.modules.codeforces import REQ, Statistic
 from ranking.management.modules.excepts import ExceptionParseStandings
 from ranking.models import Account, Statistics
+from utils.http_limits import ResponseLimitError, ResponseSizeLimitError
+from utils.requester import requester
 
 
 class CodeforcesAccountSubmissionsTest(TestCase):
@@ -43,8 +47,13 @@ class CodeforcesAccountSubmissionsTest(TestCase):
             )
         ]
 
-        with mock.patch.object(codeforces, "api_query", return_value={"result": submissions}):
-            Statistic.update_submissions(account, resource, with_submissions=False, pagination_size=None)
+        def api_query(method, params):
+            assert method == "user.status"
+            offset = params["from"] - 1
+            return {"result": submissions[offset : offset + params["count"]]}
+
+        with mock.patch.object(codeforces, "api_query", side_effect=api_query):
+            Statistic.update_submissions(account, resource, with_submissions=False, pagination_size=2)
 
         statistics = Statistics.objects.filter(account=account)
         assert statistics.count() == 2
@@ -55,20 +64,76 @@ class CodeforcesAccountSubmissionsTest(TestCase):
 
 
 class CodeforcesApiQueryTest(SimpleTestCase):
-    def test_default_rate_limit_history_is_shared_between_calls(self):
-        api_key = ("test", "secret")
-        with (
-            mock.patch.dict(codeforces._API_QUERY_TIMES, {}, clear=True),
-            mock.patch.object(REQ, "get", return_value={"status": "OK"}),
-        ):
-            codeforces.api_query("user.info", {"handles": "alice"}, api_key=api_key)
-            codeforces.api_query("user.info", {"handles": "bob"}, api_key=api_key)
-            assert len(codeforces._API_QUERY_TIMES[api_key]) == 2
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.req = requester(proxy=False, caching=True, cookie_filename=f"{directory}/cookies")
+        self.req.cookie_filename = None
+        self.req.dir_cache = f"{directory}/"
+        self.req.debug_output = False
+        self.req.time_sleep = 0
+        self.enterContext(mock.patch.object(codeforces, "REQ", self.req))
+        self.enterContext(mock.patch.dict(codeforces._API_QUERY_LIMITERS, {}, clear=True))
 
-            custom_history = {}
-            codeforces.api_query("user.info", {"handles": "carol"}, api_key=api_key, prev_time_queries=custom_history)
-            assert len(custom_history[api_key]) == 1
-            assert len(codeforces._API_QUERY_TIMES[api_key]) == 2
+    def _mock_network(self, connect_delays=(), responses=()):
+        self.elapsed = 0
+        self.sends = []
+        delays = iter(connect_delays)
+        responses = iter(responses)
+        ok = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"status":"OK"}'
+
+        def advance(seconds):
+            self.elapsed += seconds
+
+        def connect(connection):
+            advance(next(delays, 0))
+            connection.sock = mock.Mock()
+            connection.sock.sendall.side_effect = lambda data: self.sends.append(self.elapsed)
+            connection.sock.makefile.return_value = BytesIO(next(responses, ok))
+
+        self.enterContext(mock.patch("http.client.HTTPSConnection.connect", connect))
+        self.enterContext(mock.patch("utils.http_limits.sleep", side_effect=advance))
+        self.enterContext(mock.patch("utils.http_limits.monotonic", side_effect=lambda: self.elapsed))
+        self.enterContext(mock.patch("utils.ratelimiter.time.monotonic", side_effect=lambda: self.elapsed))
+
+    @staticmethod
+    def _status(params):
+        return codeforces.api_query("contest.status", {"contestId": 1234, **params}, api_key=("test", "secret"))
+
+    def test_rate_limit_spaces_sends_after_connection_setup_and_retries(self):
+        self.req.time_sleep = 0.1
+        self.req.n_attempts = 3
+        self.req.max_wire_bytes = 32
+        self._mock_network(
+            connect_delays=[1.5, 0.125],
+            responses=[b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", b"", b""],
+        )
+
+        with mock.patch("utils.requester.gauss", side_effect=[2.5, 0, 0]):
+            with pytest.raises(ResponseSizeLimitError):
+                self._status({"from": 1, "count": 4})
+            self._status({"from": 1, "count": 2})
+            codeforces.api_query("user.info", {"handles": "alice"}, api_key=("test", "secret"), prev_time_queries={})
+        assert self.sends == pytest.approx([1.75, 3.75, 5.75, 7.75, 7.75])
+
+    def test_rate_limit_stops_at_request_deadline_without_sending(self):
+        self._mock_network(connect_delays=[0, 0.125])
+        page = {"from": 1, "count": 1}
+        self._status(page)
+
+        self.req.request_timeout = 0.25
+        with pytest.raises(ResponseLimitError, match="timed out"):
+            self._status(page)
+        assert self.elapsed == pytest.approx(0.25)
+        assert self.sends == [0]
+
+    def test_only_paginated_status_bypasses_the_requester_cache(self):
+        self._mock_network()
+        for _ in range(2):
+            self._status({"from": 1, "count": 1})
+        assert len(self.sends) == 2
+        for _ in range(2):
+            self._status({"handle": "alice"})
+        assert len(self.sends) == 3
 
 
 class CodeforcesStandingsTest(SimpleTestCase):
@@ -177,6 +242,74 @@ class CodeforcesStandingsTest(SimpleTestCase):
             pytest.raises(ExceptionParseStandings, match=r"contest\.status") as error,
         ):
             Statistic(contest=self.contest).get_standings(users=["bob"], statistics=statistics)
+        assert error.value.preserve_reparse
+
+    def _standings_with_pages(self, pages, page_size, users=None):
+        team = ["alice", "bob"]
+        party = {"participantType": "CONTESTANT", "members": [{"handle": user} for user in team]}
+        statistics = {user: {"rating_rank": 1, "new_rating": 1234} for user in team}
+
+        def api_query(method, params, **kwargs):
+            if method == "contest.standings":
+                return {"status": "OK", "result": {"contest": {"type": "ICPC"}, "problems": [], "rows": []}}
+            if method == "contest.ratingChanges":
+                return {"status": "FAILED"}
+            assert method == "contest.status"
+            batch = pages(**params)
+            if batch is None:
+                return {"status": "FAILED", "comment": "unavailable"}
+            result = [
+                {"id": sid, "author": party, "problem": {"index": "A"}, "verdict": verdict} for sid, verdict in batch
+            ]
+            return {"status": "OK", "result": result}
+
+        with (
+            mock.patch.multiple(Statistic, SUBMISSIONS_PAGE_SIZE=page_size, ARCHIVE_LIMIT=page_size),
+            mock.patch.object(codeforces, "api_query", side_effect=api_query),
+        ):
+            return Statistic(contest=self.contest).get_standings(users=users, statistics=statistics)["result"]
+
+    def test_paginated_submissions_count_attempts_once_across_overlapping_pages(self):
+        def batch(*ids):
+            return [(sid, "OK" if sid == 4 else "WRONG_ANSWER") for sid in ids]
+
+        pages = mock.Mock(side_effect=[batch(6, 5, 4, 3), ResponseSizeLimitError(), batch(3, 2), batch(1)])
+        problem = self._standings_with_pages(pages, page_size=4)["alice"]["problems"]["A"]
+        assert problem["submission_id"] == 4
+        assert problem["attempts"] == 3
+        assert [call.kwargs for call in pages.call_args_list] == [
+            {"contestId": "1234", "from": start, "count": count} for start, count in [(1, 4), (5, 4), (5, 2), (7, 2)]
+        ]
+
+    def test_latest_team_verdict_wins_before_counting_attempts(self):
+        users = ["alice", "bob"]
+        first = [(6, "WRONG_ANSWER"), (5, "TESTING"), (4, "WRONG_ANSWER")]
+        tail = [(5, "OK"), (4, "WRONG_ANSWER")]
+        for selected in (None, users):
+            with self.subTest(users=selected):
+                pages = mock.Mock(side_effect=[first, tail])
+                rows = self._standings_with_pages(pages, page_size=3, users=selected)
+                for user in users:
+                    problem = rows[user]["problems"]["A"]
+                    assert problem["verdict"] == "OK"
+                    assert problem["attempts"] == 1
+
+    def test_invalid_second_submission_page_aborts_reparse(self):
+        first = [(2, "OK"), (1, "WRONG_ANSWER")]
+        for second in (first, None):
+            with self.subTest(second=second):
+                pages = mock.Mock(side_effect=[first, second])
+                with pytest.raises(ExceptionParseStandings, match=r"contest\.status") as error:
+                    self._standings_with_pages(pages, page_size=2)
+                assert error.value.preserve_reparse
+
+    def test_repeated_archive_page_after_size_limit_aborts_reparse(self):
+        self.contest.start_time -= timedelta(days=110)
+        self.contest.end_time -= timedelta(days=110)
+        repeated = [(4, "OK"), (3, "WRONG_ANSWER")]
+        pages = mock.Mock(side_effect=[ResponseSizeLimitError(), repeated, repeated])
+        with pytest.raises(ExceptionParseStandings, match="repeated page") as error:
+            self._standings_with_pages(pages, page_size=4)
         assert error.value.preserve_reparse
 
     def test_rating_changes_include_unranked_participants_and_their_submissions(self):
