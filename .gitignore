@@ -4,6 +4,7 @@ logs/
 volumes/
 /backups/
 /.venv/
+__pycache__/
 /mise.local.toml
 
 # Shared VS Code workspace configuration
