@@ -19,6 +19,7 @@ from logify.models import EventStatus
 LIVE_LOG_QUEUE_SIZE = 256
 LIVE_LOG_BATCH_SIZE = 50
 LIVE_LOG_BATCH_INTERVAL = 0.05
+LIVE_LOG_FIRST_SEND_TIMEOUT = 5
 LIVE_LOG_SEND_TIMEOUT = 2
 LIVE_LOG_CLOSE_TIMEOUT = 3
 LIVE_PROGRESS_INTERVAL = 0.5
@@ -229,7 +230,7 @@ class LiveLogSession:
         queue_size=LIVE_LOG_QUEUE_SIZE,
         batch_size=LIVE_LOG_BATCH_SIZE,
         batch_interval=LIVE_LOG_BATCH_INTERVAL,
-        send_timeout=LIVE_LOG_SEND_TIMEOUT,
+        send_timeout=None,
         close_timeout=LIVE_LOG_CLOSE_TIMEOUT,
         channel_layer_factory=None,
     ):
@@ -240,7 +241,8 @@ class LiveLogSession:
         self.queue_size = queue_size
         self.batch_size = batch_size
         self.batch_interval = batch_interval
-        self.send_timeout = send_timeout
+        self.first_send_timeout = LIVE_LOG_FIRST_SEND_TIMEOUT if send_timeout is None else send_timeout
+        self.send_timeout = LIVE_LOG_SEND_TIMEOUT if send_timeout is None else send_timeout
         self.close_timeout = close_timeout
         self.channel_layer_factory = channel_layer_factory or self._make_channel_layer
 
@@ -249,6 +251,7 @@ class LiveLogSession:
         self._closing = False
         self._dropped = 0
         self._terminal_event = None
+        self._send_task = None
         self._sequence = count(1)
         self._bar_sequence = count(1)
         self._context_token = None
@@ -334,6 +337,8 @@ class LiveLogSession:
                     event["dropped_before"] = self._dropped
                     self._dropped = 0
                 self._terminal_event = event
+                if (task := self._send_task) is not None:
+                    task.get_loop().call_soon_threadsafe(task.cancel)
                 self._condition.notify()
                 return True
             if len(self._events) >= self.queue_size:
@@ -377,31 +382,52 @@ class LiveLogSession:
                 batch.append(self._events.popleft())
             return batch
 
+    async def _send_batch(self, channel_layer, message, timeout):
+        with self._condition:
+            if self._terminal_event is not None:
+                raise asyncio.CancelledError
+            self._send_task = asyncio.current_task()
+        try:
+            await asyncio.wait_for(channel_layer.group_send(self.group_name, message), timeout)
+        except TimeoutError:
+            if self._terminal_event is not None:
+                raise asyncio.CancelledError from None
+            await asyncio.wait_for(channel_layer.group_send(self.group_name, message), self.send_timeout)
+            logger.warning("Sent live log batch for EventLog#%s on retry after timeout", self.event_log_id)
+        finally:
+            self._send_task = None
+
     def _sender(self):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         channel_layer = None
         try:
             channel_layer = self.channel_layer_factory()
+            timeout = self.first_send_timeout
+            pending = []
             while True:
                 batch = self._next_batch()
                 if batch is None:
                     break
+                events = pending + batch
+                if (dropped := len(events) - self.batch_size) > 0:
+                    events = events[dropped:]
+                    events[0] = {**events[0], "dropped_before": events[0].get("dropped_before", 0) + dropped}
                 message = {
                     "type": "live_log",
                     "event_log_id": self.event_log_id,
-                    "events": batch,
+                    "events": events,
                 }
+                pending = []
                 try:
                     append_live_log_history(self.event_log_id, batch)
-                    loop.run_until_complete(
-                        asyncio.wait_for(
-                            channel_layer.group_send(self.group_name, message),
-                            timeout=self.send_timeout,
-                        )
-                    )
+                    loop.run_until_complete(self._send_batch(channel_layer, message, timeout))
+                except asyncio.CancelledError:
+                    # These events are already in history. Send them with the final status.
+                    pending = [event for event in batch if event["kind"] != "status" or event.get("message")]
                 except Exception:
                     logger.exception("Failed to send live log batch for EventLog#%s", self.event_log_id)
+                timeout = self.send_timeout
         finally:
             if channel_layer is not None and hasattr(channel_layer, "close_pools"):
                 try:

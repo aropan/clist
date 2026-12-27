@@ -347,6 +347,45 @@ class LiveLogSessionTest(SimpleTestCase):
         assert all(group == "LIVE_EVENT_LOG__123" for group, _ in channel_layer.messages)
         assert get_live_log_history(123) == events
 
+    def test_send_timeout_retries_the_batch_without_duplicating_history(self):
+        channel_layer = FakeChannelLayer()
+        channel_layer.group_send = mock.AsyncMock(side_effect=[TimeoutError, None])
+
+        with (
+            self.assertLogs("logify.live", level="WARNING") as logs,
+            LiveLogSession(SimpleNamespace(pk=123), channel_layer_factory=lambda: channel_layer) as session,
+        ):
+            session.status(EventStatus.IN_PROGRESS)
+
+        first, retry = channel_layer.group_send.await_args_list
+        assert retry == first
+        assert get_live_log_history(123) == first.args[1]["events"]
+        assert [record.levelno for record in logs.records] == [logging.WARNING]
+
+    def test_terminal_status_reaches_viewer_before_close_when_first_send_stalls(self):
+        started = threading.Event()
+        sent = []
+
+        async def group_send(_group_name, message):
+            if not started.is_set():
+                started.set()
+                await asyncio.sleep(5)
+            sent.extend(message["events"])
+
+        channel_layer = SimpleNamespace(group_send=group_send)
+        with LiveLogSession(
+            SimpleNamespace(pk=123),
+            channel_layer_factory=lambda: channel_layer,
+            close_timeout=0.6,
+        ) as session:
+            session.log("INFO", "done")
+            assert started.wait(timeout=2)
+            session.status(EventStatus.COMPLETED)
+
+        assert [event["kind"] for event in sent] == ["log", "status"]
+        assert sent[-1]["status"] == EventStatus.COMPLETED
+        assert get_live_log_history(123) == sent
+
     def test_nested_command_logger_can_join_current_session(self):
         channel_layer = FakeChannelLayer()
         nested_logger = logging.getLogger("test.live_log.nested")
