@@ -864,6 +864,30 @@ class ParseStatisticConcurrencyTest(StandingsFixture, TestCase):
         assert self.contest.info["_pages_offset"] == 3
         assert Statistics.objects.filter(contest=self.contest, account__key="alice").exists()
 
+    def test_partial_profile_refresh_reschedules_only_unchanged_pending_accounts(self):
+        accounts = self.resource.account_set
+        Account.objects.bulk_create([Account(resource=self.resource, key=key) for key in "abcd"])
+        before = timezone.now()
+        original = accounts.get(key="c").updated
+        later = before + timedelta(days=7)
+        accounts.filter(key="a").update(updated=before - timedelta(days=1))
+
+        class Plugin(BaseModule):
+            @staticmethod
+            def get_users_infos(**kwargs):
+                yield {"info": {}}
+                accounts.filter(key="b").update(updated=later)
+                accounts.filter(key="c").update(key="renamed")
+
+        with mock.patch.object(Resource, "plugin", SimpleNamespace(Statistic=Plugin)):
+            call_command("parse_accounts_infos", resources=[self.resource.host], stdout=io.StringIO())
+
+        times = dict(accounts.values_list("key", "updated"))
+        assert times["a"] > later
+        assert times["b"] == later
+        assert times["renamed"] == original
+        assert before + timedelta(days=1) < times["d"] < later
+
     def test_sentry_tags_follow_parser_errors_only(self):
         events = []
         logs = []

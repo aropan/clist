@@ -32,6 +32,17 @@ from utils.logger import suppress_db_logging_context
 from utils.mathutils import max_with_none, sum_with_none
 
 
+@transaction.atomic
+def reschedule_accounts(resource_id, candidates, updated):
+    """Skip accounts renamed or rescheduled while profile requests were in flight."""
+    Account.lock_resource(resource_id)
+    accounts = Account.objects.filter(resource_id=resource_id)
+    current = accounts.filter(pk__in=candidates).order_by("pk").select_for_update(no_key=True)
+    rows = current.values_list("pk", "key", "updated")
+    unchanged = [pk for pk, key, scheduled in rows if candidates[pk] == (key, scheduled)]
+    return accounts.filter(pk__in=unchanged).update(updated=updated, modified=timezone.now())
+
+
 def rename_related_accounts(old_account, new_account, locked_resources):
     for related_account in old_account.related_accounts.all():
         if related_account.resource_id not in locked_resources:

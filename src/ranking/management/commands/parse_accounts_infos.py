@@ -29,7 +29,7 @@ from ranking.management.modules.common import LOG
 from ranking.management.modules.excepts import ExceptionParseAccounts, ProxyLimitReached
 from ranking.models import Account
 from ranking.standings import lock_account_resources
-from ranking.utils import account_update_contest_additions, rename_account
+from ranking.utils import account_update_contest_additions, rename_account, reschedule_accounts
 from true_coders.models import Coder, CoderList
 from utils.attrdict import AttrDict
 from utils.countrier import Countrier
@@ -82,8 +82,8 @@ def get_subscriptions_with_upsolving(resource, account):
     query = Q()
     if account.n_subscribers:
         query |= Q(accounts=account)
-    if account.has_coders and (coders := account.coders.filter(n_subscribers__gt=0)):
-        query |= Q(coders__in=coders)
+    if account.has_coders:
+        query |= Q(coders__in=account.coders.filter(n_subscribers__gt=0))
     if not query:
         return None
     qs = Subscription.for_upsolving
@@ -96,8 +96,8 @@ def get_coderlist_value(account, func, field):
     query = Q()
     if account.n_listvalues:
         query |= Q(values__account=account)
-    if account.has_coders and (coders := account.coders.filter(n_listvalues__gt=0)):
-        query |= Q(values__coder__in=coders)
+    if account.has_coders:
+        query |= Q(values__coder__in=account.coders.filter(n_listvalues__gt=0))
     if not query:
         return None
     qs = CoderList.objects.filter(**{f"{field}__isnull": False})
@@ -215,7 +215,8 @@ class Command(BaseCommand):
                         if days <= 14 or args.update_new_year:
                             new_year_condition = Q(coders__isnull=False)
 
-                            rating95 = accounts.aggregate(rating95=Percentile("rating", 0.95))["rating95"]
+                            rated = accounts.filter(rating__isnull=False)
+                            rating95 = rated.aggregate(rating95=Percentile("rating", 0.95))["rating95"]
                             if rating95 is not None:
                                 new_year_condition |= Q(rating__gt=rating95)
 
@@ -245,6 +246,12 @@ class Command(BaseCommand):
                     accounts_filter = CoderList.accounts_filter(uuids=[args.coder_list])
                     accounts = accounts.filter(accounts_filter)
 
+            if args.split_by_resource:
+                if args.all or accounts.exists():
+                    active_resources.append(resource)
+                continue
+
+            if not args.all:
                 total = accounts.count() if regular_update else resource.n_accounts
                 if not total:
                     continue
@@ -274,10 +281,6 @@ class Command(BaseCommand):
                 if not accounts:
                     continue
 
-            if args.split_by_resource:
-                active_resources.append(resource)
-                continue
-
             event_log = self._get_resource_event_log(
                 live_event_log,
                 resource,
@@ -291,7 +294,7 @@ class Command(BaseCommand):
             event_status = EventStatus.COMPLETED
             started = monotonic()
             error_fields = {}
-            seen = set()
+            pending = {a.pk: (a.key, a.updated) for a in accounts} if regular_update else {}
             n_accounts_to_update = total
             try:
                 with tqdm(total=len(accounts), desc=f"getting {resource.host} (total = {total})") as pbar:
@@ -330,7 +333,7 @@ class Command(BaseCommand):
                                     concurrent_rating = prior_ratings[account.pk] != rating_snapshot(account)
                                 except Account.DoesNotExist:
                                     # A concurrent rename or deletion invalidated this profile.
-                                    seen.add(account.key)
+                                    pending.pop(account.pk, None)
                                     n_counter["skip"] += 1
                                     continue
 
@@ -341,7 +344,7 @@ class Command(BaseCommand):
                                 n_counter["skip"] += 1
                                 account.updated = now + delta
                                 account.save(update_fields=["updated"])
-                                seen.add(account.key)
+                                pending.pop(account.pk, None)
                                 continue
 
                             if (deleted := data.get("delete", False)) != account.deleted:
@@ -357,7 +360,7 @@ class Command(BaseCommand):
                                     deleted_count, _ = resource.accountrenaming_set.filter(new_key=account.key).delete()
                                     if deleted_count:
                                         n_counter["deleted_renaming"] += deleted_count
-                                seen.add(account.key)
+                                pending.pop(account.pk, None)
                                 continue
 
                             count += 1
@@ -387,7 +390,7 @@ class Command(BaseCommand):
                                 target_unchanged = prior_ratings.get(other.pk) == rating_snapshot(other)
                                 n_counter["rename"] += 1
                                 pbar.set_postfix(rename=f"{n_counter['rename']}: Rename {account} to {other}")
-                                seen.add(account.key)
+                                pending.pop(account.pk, None)
                                 account = rename_account(account, other, locked_resources=locked_resources)
                                 # An in-flight target profile also covers the source's
                                 # inherited history, even if the target kept its own rating.
@@ -397,7 +400,7 @@ class Command(BaseCommand):
                                     prior_ratings[account.pk] = rating_snapshot(account)
                                 account.updated = now
                                 account.save(update_fields=["updated"])
-                                seen.add(account.key)
+                                pending.pop(account.pk, None)
                                 continue
 
                             if coder_keys := data.pop("coders", []):
@@ -448,8 +451,9 @@ class Command(BaseCommand):
 
                                 add_dict_to_dict(updated_info, update_submissions_info)
 
-                                coders = list(account.coders.values_list("username", flat=True))
-                                if coders and updated_info.get("n_updated"):
+                                if updated_info.get("n_updated") and (
+                                    coders := list(account.coders.values_list("username", flat=True))
+                                ):
                                     call_command(
                                         "set_coder_problems",
                                         coders=coders,
@@ -510,7 +514,7 @@ class Command(BaseCommand):
                                 now if concurrent_rating else arrow.get(now + delta).ceil(updated_ceil).datetime
                             )
                             account.save()
-                            seen.add(account.key)
+                            pending.pop(account.pk, None)
             except (ExceptionParseAccounts, ProxyLimitReached) as e:
                 event_status = EventStatus.WARNING
                 exception_error = str(e)
@@ -528,14 +532,10 @@ class Command(BaseCommand):
                 resource.save(update_fields=["n_accounts_to_update"])
 
             summary_status = event_status
-            if regular_update:
+            if pending:
                 try:
                     updated = arrow.get(now + timedelta(days=1)).ceil("day").datetime
-                    for a in tqdm(accounts, desc="changing update time"):
-                        if a.pk and a.key not in seen:
-                            a.updated = updated
-                            a.save(update_fields=["updated"])
-                            n_counter["reupdated"] += 1
+                    n_counter["reupdated"] = reschedule_accounts(resource.pk, pending, updated)
                 except Exception as e:
                     error_fields["reschedule_error_type"] = type(e).__name__
                     if summary_status == EventStatus.COMPLETED:

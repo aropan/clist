@@ -91,7 +91,7 @@ from ranking.standings import (
     save_standings_batch,
     save_standings_rating,
 )
-from ranking.utils import account_update_contest_additions, clear_problems_fields, update_stage
+from ranking.utils import account_update_contest_additions, clear_problems_fields, reschedule_accounts, update_stage
 from ranking.views import update_standings_socket
 from submissions.models import Language, Submission, Testing, Verdict
 from true_coders.models import Coder
@@ -1454,16 +1454,8 @@ class Command(BaseCommand):
             except Exception:
                 self.logger.debug(colored_format_exc())
 
-        if not ready:
-            return
-        # A profile may have been renamed or rescheduled while the requests were in flight.
-        with transaction.atomic():
-            Account.lock_resource(contest.resource_id)
-            current = accounts.filter(pk__in=ready).order_by("pk").select_for_update(no_key=True)
-            rows = current.values_list("pk", "key", "updated")
-            unchanged = [pk for pk, key, updated in rows if ready[pk] == (key, updated)]
-            count = accounts.filter(pk__in=unchanged).update(updated=check_at, modified=timezone_now())
-            counters["account_time_update"] += count
+        if ready:
+            counters["account_time_update"] += reschedule_accounts(contest.resource_id, ready, check_at)
 
     @sentry_sdk.isolation_scope()
     def parse_statistic(
