@@ -400,13 +400,11 @@ class Command(BaseCommand):
                                 seen.add(account.key)
                                 continue
 
-                            coders = data.pop("coders", [])
-                            if coders:
-                                qs = Coder.objects.filter(account__resource=resource, account__key__in=coders).exclude(
-                                    account=account
-                                )
-                                for c in qs:
-                                    account.coders.add(c)
+                            if coder_keys := data.pop("coders", []):
+                                coders = Coder.objects.filter(account__resource=resource, account__key__in=coder_keys)
+                                new_coders = coders.exclude(account=account).values_list("pk", flat=True)
+                                if new_coders:
+                                    account.coders.add(*new_coders)
                                     account.has_coders = True
 
                             upsolving_subscriptions = False

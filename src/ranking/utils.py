@@ -466,7 +466,7 @@ def create_upsolving_statistic(resource, contest, account, *, select_for_update=
         defaults["addition"]["name"] = account.name
     statistics_objects = Statistics.saved_objects.select_related("account", "contest", "resource")
     if select_for_update:
-        statistics_objects = statistics_objects.select_for_update(of=("self",))
+        statistics_objects = statistics_objects.select_for_update(of=("self",), no_key=True)
     stat, created = statistics_objects.get_or_create(contest=contest, account=account, defaults=defaults)
     if stat.skip_in_stats or stat.is_rated:
         return stat, created

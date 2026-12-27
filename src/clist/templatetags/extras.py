@@ -492,10 +492,13 @@ def get_problem_url(problem):
 
 
 @register.simple_tag
-def get_problem_solution(problem):
+def get_problem_solution(problem, statistics_by_contest=None):
     ret = {}
     for contest in problem.contests.all():
-        for statistic in contest.statistics_set.all():
+        statistics = (
+            contest.statistics_set.all() if statistics_by_contest is None else statistics_by_contest.get(contest.pk, ())
+        )
+        for statistic in statistics:
             problems = get_division_problems(contest, statistic.addition)
             group_scores = defaultdict(int)
 

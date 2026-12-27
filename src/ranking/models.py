@@ -39,6 +39,7 @@ class StandingsChanges:
     resources: set
     ratings: set = dataclasses.field(default_factory=set)
     counted: dict = dataclasses.field(default_factory=dict)
+    coder_ids_by_host: dict[str, set[int]] = dataclasses.field(default_factory=dict)
 
     def covers(self, resource_id, using=None):
         return resource_id in self.resources and transaction.get_connection(using) is self.connection
@@ -46,7 +47,7 @@ class StandingsChanges:
 
 @contextmanager
 def collect_standings_changes(locked_resources):
-    """Share rating updates and participation changes with implicit saves and deletes."""
+    """Collect rating, participation and account link changes during a standings import."""
     changes = StandingsChanges(transaction.get_connection(), locked_resources)
     token = _standings_changes.set(changes)
     try:
@@ -58,6 +59,8 @@ def collect_standings_changes(locked_resources):
         Resource.objects.filter(pk__in=changes.ratings).update(
             rating_update_time=Greatest("rating_update_time", now), modified=now
         )
+    for host, coder_ids in changes.coder_ids_by_host.items():
+        schedule_coder_problems(coder_ids, [host], changes.connection.alias)
 
 
 class PriorityAccountManager(BaseManager):
@@ -677,9 +680,28 @@ def update_account_writer(**kwargs):
     update_n_field_on_change(**kwargs, field="n_writers")
 
 
+def schedule_coder_problems(coder_ids, resources, using):
+    def refresh():
+        coders = Coder.objects.using(using).filter(pk__in=coder_ids)
+        try:
+            if usernames := list(coders.values_list("username", flat=True)):
+                call_command("set_coder_problems", coders=usernames, resources=resources)
+        except Exception:
+            # Retry via --no-filled without overwriting other profile settings.
+            pending = models.Value(True, output_field=models.JSONField())
+            coders.update(
+                settings=models.Func("settings", ["need_set_coder_problems"], pending, function="jsonb_set"),
+                modified=timezone.now(),
+            )
+            raise
+
+    # Release the account and standings locks before taking verdict locks.
+    transaction.on_commit(refresh, using=using, robust=True)
+
+
 @receiver(m2m_changed, sender=Account.coders.through)
-def update_coder_n_accounts_and_n_contests(signal, instance, action, reverse, pk_set, **kwargs):
-    if action not in ["post_add", "post_remove"]:
+def update_coder_n_accounts_and_n_contests(signal, instance, action, reverse, pk_set, using, **kwargs):
+    if not pk_set or action not in ("post_add", "post_remove"):
         return
 
     if reverse:
@@ -687,20 +709,23 @@ def update_coder_n_accounts_and_n_contests(signal, instance, action, reverse, pk
         instance.n_contests = instance.account_set.aggregate(total=Sum("n_contests"))["total"] or 0
         instance.save(update_fields=["n_accounts", "n_contests"])
 
-        resources = Resource.objects.annotate(has_account=Exists("account", filter=Q(pk__in=pk_set)))
-        resources = resources.filter(has_account=True)
-        resources = list(resources.values_list("host", flat=True))
-        coders = [instance.username]
+        accounts = Account.objects.using(using).filter(pk__in=pk_set)
+        resources = list(accounts.values_list("resource__host", flat=True).distinct())
+        coder_ids = [instance.pk]
     else:
         Coder.objects.filter(pk__in=pk_set).annotate(n_a=SubqueryCount("account")).annotate(
             n_c=SubquerySum("account__n_contests")
         ).update(n_accounts=F("n_a"), n_contests=Coalesce("n_c", 0))
 
-        coders = list(Coder.objects.filter(pk__in=pk_set).values_list("username", flat=True))
+        if (changes := _standings_changes.get()) and changes.covers(instance.resource_id, using):
+            changes.coder_ids_by_host.setdefault(instance.resource.host, set()).update(pk_set)
+            return
+
+        coder_ids = pk_set
         resources = [instance.resource.host]
 
-    if coders and resources:
-        call_command("set_coder_problems", coders=coders, resources=resources)
+    if resources:
+        schedule_coder_problems(coder_ids, resources, using)
 
 
 class AccountVerification(BaseModel):

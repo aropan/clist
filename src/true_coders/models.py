@@ -226,8 +226,8 @@ class Coder(BaseModel):
                 self.save(update_fields=["country", "auto_detect_country"])
 
     def lock_account_for_binding(self, account):
-        # Serialize the per-resource limit for this coder and competing claims to this account.
-        Coder.objects.select_for_update().only("pk").get(pk=self.pk)
+        # Serialize claims without blocking foreign key checks on new verdicts.
+        Coder.objects.select_for_update(no_key=True).only("pk").get(pk=self.pk)
         return type(account).objects.select_for_update(of=("self",)).select_related("resource").get(pk=account.pk)
 
     def add_account(self, account):
@@ -240,8 +240,9 @@ class Coder(BaseModel):
             virtual = account.coders.filter(is_virtual=True).first()
             if virtual:
                 accounts = list(virtual.account_set.all())
-                for a in accounts:
-                    a.coders.add(coder)
+                for linked in accounts:
+                    if linked != account:
+                        linked.coders.add(coder)
                 virtual.account_set.clear()
                 NotificationMessage = apps.get_model("notification.NotificationMessage")
                 NotificationMessage.link_accounts(to=coder, accounts=accounts)
