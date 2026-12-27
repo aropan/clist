@@ -62,10 +62,14 @@ class Statistic(BaseModule):
             REQ.init_opener()
 
     def get_standings(self, **kwargs):
+        problem_info = {"code": self.key, "url": self.url}
+        if ". " in self.name:
+            problem_info["name"] = self.name.split(". ", 1)[1].strip()
+
         if re.match(r"^[0-9]+$", self.key) and int(self.key) > 1000:
             # Standings are not available anymore, but the proxy is still needed for the schedule parser
             self.refresh_proxy()
-            return {}
+            return {"result": {}, "problems": [problem_info]}
 
         if not self.standings_url:
             self.standings_url = f"https://projecteuler.net/fastest={self.key}"
@@ -121,16 +125,6 @@ class Statistic(BaseModule):
 
         result = {}
 
-        problem_key = self.key
-        problem_info = {
-            "code": problem_key,
-            "url": self.url,
-            "n_total": 100,
-        }
-        if ". " in self.name:
-            problem_info["name"] = self.name.split(". ", 1)[1].strip()
-        problems_info = [problem_info]
-
         regex = "<table[^>]*>.*?</table>"
         page = re.sub(r'<span[^>]*class="[^"]*tooltiptext_narrow[^"]*"[^>]*>[^<]*</span>', "", page)
         html_table = re.search(regex, page, re.DOTALL)
@@ -145,7 +139,7 @@ class Statistic(BaseModule):
                 row["solving"] = 1
 
                 problems = row.setdefault("problems", {})
-                problem = problems.setdefault(problem_key, {})
+                problem = problems.setdefault(self.key, {})
                 problem["result"] = "+"
                 problem["binary"] = True
 
@@ -176,10 +170,13 @@ class Statistic(BaseModule):
                     continue
                 result[row["member"]] = row
 
+        if result:
+            problem_info["n_total"] = 100
+
         standings = {
             "result": result,
             "url": self.standings_url,
-            "problems": problems_info,
+            "problems": [problem_info],
             "fields_types": {"penalty": ["timedelta"]},
             "keep_results_to_skip": True,
         }
