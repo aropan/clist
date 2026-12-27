@@ -844,7 +844,11 @@ def resource(request, resource, template="resource.html", extra_context=None):
             params[field] = value
             accounts = accounts.filter(**{operator: value})
             mute_country_rating = True
-
+    for name in ("rating", "n_participations"):
+        value_from = params.get(f"{name}_from")
+        value_to = params.get(f"{name}_to")
+        if value_from is not None and value_to is not None and value_from > value_to:
+            return HttpResponseBadRequest(f"{name}_from must not be greater than {name}_to")
     if not request.as_coder:
         update_coder_range_filter(coder, range_filter_values, resource.host)
 
