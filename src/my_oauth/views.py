@@ -12,6 +12,8 @@ from django.conf import settings
 from django.contrib import auth, messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.core.management.commands import dumpdata
 from django.db import transaction
 from django.db.models import Count, Q
@@ -25,8 +27,10 @@ from flatten_dict import flatten
 from guardian.decorators import permission_required_or_403
 
 from clist.templatetags.extras import allowed_redirect
+from my_oauth import oidc
 from my_oauth.models import Credential, Form, Service, Token
 from my_oauth.utils import access_token_from_response, refresh_acccess_token
+from notification.providers import NOTIFICATION_PROVIDERS
 from true_coders.models import Coder
 from utils.chart import make_chart
 
@@ -44,6 +48,7 @@ def _clear_token_context(request):
         "token_timestamp_field",
         "token_code_args",
         "token_service_id",
+        "oidc_attempt",
         "state",
     ):
         request.session.pop(field, None)
@@ -68,12 +73,30 @@ def query(request, name):
     if error := _token_context_error(request, service):
         return error
 
+    request.session.pop("oidc_attempt", None)
+    code_args = request.session.pop("token_code_args", None)
+    redirect_uri = settings.HTTPS_HOST_URL_ + reverse("auth:response", args=(name,))
+    if service.is_oidc:
+        if not oidc.is_configured(service):
+            return HttpResponseBadRequest("Invalid OpenID Connect service configuration")
+        connecting = request.user.is_authenticated and not request.session.get("token_url")
+        if connecting and (request.method != "POST" or "connect" not in request.POST):
+            return HttpResponseBadRequest("Connect this service from settings.")
+        request.session.pop("token_id", None)
+        state = generate_state()
+        try:
+            url = oidc.authorization_url(request, service, redirect_uri, state, connect=connecting, code_args=code_args)
+        except ValueError:
+            return HttpResponseBadRequest("Invalid OpenID Connect form parameters")
+        request.session["state"] = state
+        return redirect(url)
+
     args = model_to_dict(service)
-    args["redirect_uri"] = settings.HTTPS_HOST_URL_ + reverse("auth:response", args=(name,))
+    args["redirect_uri"] = redirect_uri
     args["state"] = generate_state()
     if service.code_args:
         args.update(json.loads(service.code_args % args))
-    if code_args := request.session.pop("token_code_args", None):
+    if code_args:
         args.update(json.loads(code_args % args))
     request.session["state"] = args["state"]
     url = re.sub(r"[\n\r]", "", service.code_uri % args)
@@ -85,7 +108,8 @@ def query(request, name):
 def unlink(request, name):
     with transaction.atomic():
         coder = Coder.objects.select_for_update().get(user=request.user)
-        if coder.token_set.filter(service__disable=False).exclude(service__name=name).exists():
+        remaining = coder.token_set.exclude(service__name=name).select_related("service")
+        if any(token.can_sign_in for token in remaining):
             coder.token_set.filter(service__name=name).delete()
         else:
             messages.error(request, "Keep at least one enabled sign-in provider.")
@@ -110,7 +134,7 @@ def refresh(request, name):
     return ret
 
 
-def process_data(request, service, access_token, data):
+def process_data(request, service, access_token, data, *, granted_scope=None):
     if error := _token_context_error(request, service):
         return error
     if not Service.active_objects.filter(pk=service.pk).exists():
@@ -128,17 +152,55 @@ def process_data(request, service, access_token, data):
     if service.email_field and not email and not redirect_url:
         raise Exception("Email not found.")
 
-    token, _ = Token.objects.get_or_create(service=service, user_id=user_id)
-    token.access_token = access_token
-    token.data = data
-    token.email = email
-    token.update_expires_at(d.get("expires_in"))
-    token.save()
+    oidc_form = service.is_oidc and request.session.get("token_id_field") == "form_token_id"
+    connecting = service.is_oidc and not redirect_url and request.user.is_authenticated
+    provider = NOTIFICATION_PROVIDERS.get(service.oidc_args.get("notification_provider")) if connecting else None
+    with transaction.atomic():
+        if connecting:
+            coder = Coder.objects.select_for_update().get(user=request.user)
+        tokens = Token.objects.select_for_update()
+        if service.is_oidc and not redirect_url and request.user.is_anonymous and not email:
+            # Only a linked identity can sign in. An unlinked token may belong to a separate OAuth form.
+            token = tokens.filter(service=service, user_id=user_id, coder__isnull=False).first()
+            if token is None:
+                raise ValidationError(f"Sign in another way, then connect {service.title} in Social settings.")
+            created = False
+        else:
+            token, created = tokens.get_or_create(service=service, user_id=user_id)
+        if service.is_oidc and not created and token.data.get("iss") != data["iss"]:
+            raise ValidationError("This identity was issued by a different OpenID provider.")
+        if not oidc_form:
+            token.access_token = access_token
+            token.data = data
+            token.email = email
+            token.update_expires_at(d.get("expires_in"))
+        elif created:
+            # Keep only the identity on the token. Extra form claims expire with the form login.
+            token.data = {"iss": data["iss"], "sub": user_id}
+        if connecting:
+            if token.coder_id and token.coder_id != coder.pk:
+                raise ValidationError("This account is already linked to another user.")
+            if coder.token_set.filter(service=service).exclude(pk=token.pk).exists():
+                raise ValidationError("A different account is already connected for this service.")
+            if provider:
+                provider.validate_link(coder, token)
+            token.coder = coder
+        token.save()
+
+    if connecting:
+        # A delivery check may need a network request. Release the identity locks first.
+        if provider and (warning := provider.connect(coder, token, granted_scope)):
+            messages.warning(request, warning)
+        return signup(request)
 
     if redirect_url:
         request.session.pop("token_service_id", None)
         if token_id_field := request.session.pop("token_id_field", None):
             request.session[token_id_field] = token.id
+        if oidc_form:
+            key = f"oidc-form:{secrets.token_urlsafe()}"
+            cache.set(key, data, timeout=settings.FORM_LOGOUT_DELAY_IN_MINUTES * 60)
+            request.session["form_token_key"] = key
         if token_timestamp_field := request.session.pop("token_timestamp_field", None):
             request.session[token_timestamp_field] = timezone.now().timestamp()
         return allowed_redirect(redirect_url)
@@ -194,6 +256,33 @@ def response(request, name):
     if error := _token_context_error(request, service):
         return error
     state = request.session.get(service.state_field, None)
+    if service.is_oidc or "oidc_attempt" in request.session:
+        attempt = request.session.get("oidc_attempt")
+        if (
+            not attempt
+            or attempt["service"] != service.pk
+            or attempt.get("client_id") != service.oidc_credentials[0]
+            or attempt["user"] != request.user.pk
+            or attempt.get("modified") != service.modified.isoformat()
+            or not oidc.is_configured(service)
+            or not state
+            or request.GET.getlist("state") != [state]
+        ):
+            return HttpResponseBadRequest("Invalid OAuth attempt")
+        del request.session["state"]
+        del request.session["oidc_attempt"]
+        redirect_uri = settings.HTTPS_HOST_URL_ + reverse("auth:response", args=(name,))
+        try:
+            if "error" in request.GET or len(request.GET.getlist("code")) != 1 or not request.GET["code"]:
+                raise ValueError("Missing or invalid code")
+            profile, scope = oidc.exchange_code(service, request.GET["code"], redirect_uri, attempt["verifier"])
+            return process_data(request, service, {}, profile, granted_scope=scope)
+        except ValidationError as error:
+            messages.error(request, error.messages[0])
+        except Exception:
+            messages.error(request, f"Could not authenticate with {service.title}. Please try again.")
+        return signup(request)
+
     try:
         if state is None:
             raise KeyError("Not found state")
@@ -299,9 +388,6 @@ def signup(request, action=None):
             token.coder = request.user.coder
             token.save()
             return signup(request)
-        elif not token.email:
-            request.logger.error("Token has no coder or email. Use another service and then connect this one.")
-            return signup(request)
 
         if user and user.is_active:
             was_anonymous = request.user.is_anonymous
@@ -318,6 +404,10 @@ def signup(request, action=None):
                     samesite="Lax",
                 )
             return response
+
+        if not token.email:
+            request.logger.error(f"Sign in another way, then connect {token.service.title} in Social settings.")
+            return signup(request)
 
         request.session["token_id"] = token_id
         q_token = Q(email=token.email, email__isnull=False)
@@ -384,20 +474,27 @@ def _form_window_error(form):
     return HttpResponseBadRequest("Form is closed" if form.is_closed() else "Form is not open yet")
 
 
+def _clear_form_token(request):
+    if key := request.session.pop("form_token_key", None):
+        cache.delete(key)
+    request.session.pop("form_token_id", None)
+    request.session.pop("form_token_timestamp", None)
+
+
 def form(request, uuid):
     form = get_object_or_404(Form.objects.select_related("service"), pk=uuid)
 
     timestamp = request.session.get("form_token_timestamp", None)
     logout_delay = timedelta(minutes=settings.FORM_LOGOUT_DELAY_IN_MINUTES)
     if not timestamp or timezone.now().timestamp() - timestamp > logout_delay.total_seconds():
-        request.session.pop("form_token_id", None)
+        _clear_form_token(request)
 
     action = request.GET.get("action")
     if action:
         form_url = reverse("auth:form", args=(uuid,))
         if action == "logout":
             _clear_token_context(request)
-            request.session.pop("form_token_id", None)
+            _clear_form_token(request)
             return allowed_redirect(form_url)
         if not form.is_open():
             return _form_window_error(form)
@@ -405,7 +502,7 @@ def form(request, uuid):
             if form.service.disable:
                 raise Http404
             _clear_token_context(request)
-            request.session.pop("form_token_id", None)
+            _clear_form_token(request)
             request.session["form_id"] = str(form.pk)
             request.session["token_service_id"] = form.service_id
             request.session["token_id_field"] = "form_token_id"
@@ -459,6 +556,13 @@ def form(request, uuid):
     token_id = request.session.get("form_token_id")
     if token_id and request.session.get("form_id") == str(form.pk) and form.is_open():
         token = Token.objects.filter(pk=token_id, service_id=form.service_id, service__disable=False).first()
+    profile = None
+    if token and form.service.is_oidc:
+        key = request.session.get("form_token_key")
+        profile = cache.get(key) if key else None
+        if profile is None:
+            _clear_form_token(request)
+            token = None
     if token and form.grant_credentials:
         with transaction.atomic():
             # Serialize requests for the same identity before checking its existing assignment.
@@ -483,10 +587,13 @@ def form(request, uuid):
         if token and not credential:
             error = "No accounts are currently available. Please try again later."
     if token and not error:
-        data = {k: quote(str(v)) for k, v in flatten(token.data, reducer="underscore").items()}
+        data = {k: quote(str(v)) for k, v in flatten(profile or token.data, reducer="underscore").items()}
         if credential:
             data["credential_login"] = credential.login
-        code = form.code.format(**data)
+        try:
+            code = form.code.format(**data)
+        except KeyError:
+            error = "The sign-in provider did not return all the required fields."
 
     return render(
         request,

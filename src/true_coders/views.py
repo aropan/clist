@@ -1135,8 +1135,6 @@ def settings(request, tab=None):
             notification_form = NotificationForm(coder, request.POST, instance=instance)
             if notification_form.is_valid():
                 notification = notification_form.save(commit=False)
-                if notification.method == django_settings.NOTIFICATION_CONF.TELEGRAM and not coder.chat:
-                    return HttpResponseRedirect(django_settings.HTTPS_HOST_URL_ + reverse("telegram:me"))
                 if instance is None:
                     notification.coder = coder
                 else:
@@ -1154,8 +1152,8 @@ def settings(request, tab=None):
     if not request.user.has_perm("my_oauth.view_disabled_services"):
         services = services.filter(Q(disable=False) | Q(pk__in=coder.token_set.values("service_id")))
     services = services.annotate(n_tokens=Count("token")).order_by("-n_tokens")
-    tokens = {token.service_id: token for token in coder.token_set.all()}
-    n_enabled_linked_services = sum(service.pk in tokens and not service.disable for service in services)
+    tokens = {token.service_id: token for token in coder.token_set.select_related("service")}
+    n_enabled_linked_services = sum(1 for token in tokens.values() if token.can_sign_in)
 
     selected_resource = request.get_resource()
     selected_account = request.GET.get("account") if selected_resource else None
@@ -1184,6 +1182,7 @@ def settings(request, tab=None):
         "coder_chat",
     )
 
+    notifications = notification_form.fields["method"].choices
     return render(
         request,
         "settings.html",
@@ -1207,7 +1206,8 @@ def settings(request, tab=None):
             "event_description": Calendar.EventDescription,
             "custom_categories": custom_categories,
             "coder_notifications": coder.notification_set.order_by("method"),
-            "notifications": coder.get_notifications(),
+            "notifications": notifications,
+            "telegram_connected": django_settings.NOTIFICATION_CONF.TELEGRAM in dict(notifications),
             "notification_form": notification_form,
             "ace_calendars": django_settings.ACE_CALENDARS_,
             "custom_countries": django_settings.CUSTOM_COUNTRIES_,

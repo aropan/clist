@@ -1,7 +1,9 @@
+import json
 import re
 import uuid
 from datetime import timedelta
 
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -46,6 +48,33 @@ class Service(BaseModel):
     objects = BaseManager()
     active_objects = ActiveServiceManager()
 
+    @property
+    def is_oidc(self):
+        return isinstance(self.signed_args, dict) and self.signed_args.get("oidc") is True
+
+    @property
+    def oidc_credentials(self):
+        issuer = self.signed_args.get("issuer") if self.is_oidc else None
+        if settings.ENVIRONMENT == settings.DEV_ENV and issuer == "https://oauth.telegram.org":
+            # Never send the dev bot's secret to an arbitrary endpoint configured in the database.
+            if self.token_uri != f"{issuer}/token":
+                return "", ""
+            bot_id, _, token = (settings.TELEGRAM_TOKEN or "").partition(":")
+            if not bot_id.isdecimal() or not token:
+                return "", ""
+            return bot_id, settings.TELEGRAM_OIDC_CLIENT_SECRET
+        return self.app_id, self.secret
+
+    @property
+    def oidc_args(self):
+        if not self.is_oidc:
+            return {}
+        try:
+            args = json.loads(self.code_args)
+        except json.JSONDecodeError:
+            return {}
+        return args if isinstance(args, dict) else {}
+
 
 class Token(BaseModel):
     service = models.ForeignKey(Service, on_delete=models.CASCADE)
@@ -67,6 +96,16 @@ class Token(BaseModel):
 
     def __str__(self):
         return f"{self.user_id} on {self.service} Token#{self.id}"
+
+    @property
+    def can_sign_in(self):
+        from my_oauth import oidc
+
+        service = self.service
+        return not service.disable and (
+            not service.is_oidc
+            or (oidc.is_configured(service) and self.data.get("iss") == service.signed_args["issuer"])
+        )
 
     def email_hint(self):
         def hint(s):

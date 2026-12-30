@@ -64,26 +64,36 @@ class Chat(BaseModel):
         )
 
     @classmethod
-    @transaction.atomic
     def claim_link(cls, key, chat_id):
+        digest = cls.link_key_digest(key)
+        coder_id = cls.objects.filter(secret_key=digest, is_group=False).values_list("coder_id", flat=True).first()
+        if coder_id is None:
+            return None
+        return cls.link_private(coder_id, chat_id, digest=digest)
+
+    @classmethod
+    @transaction.atomic
+    def link_private(cls, coder_id, chat_id, *, digest=None):
+        coder = Coder.objects.select_for_update().get(pk=coder_id)
         # Serialize claims for a Telegram chat even before a binding exists for it.
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"telegram:{chat_id}"])
-        if cls.objects.filter(chat_id=chat_id).exists():
+        chat = cls.objects.select_for_update().filter(coder=coder, is_group=False).first()
+        if digest is not None and (not chat or not chat.has_active_link_key or chat.secret_key != digest):
+            return None
+        if chat and chat.chat_id and chat.chat_id != chat_id:
+            return None
+        if cls.objects.filter(chat_id=chat_id).exclude(pk=chat.pk if chat else None).exists():
             return None
 
-        chat = (
-            cls.objects
-            .select_for_update()
-            .filter(secret_key=cls.link_key_digest(key), chat_id__isnull=True, is_group=False)
-            .first()
-        )
-        if not chat or not chat.has_active_link_key:
-            return None
-
-        chat.chat_id = chat_id
-        chat.secret_key = chat.secret_key_expires_at = None
-        chat.save(update_fields=["chat_id", "secret_key", "secret_key_expires_at"])
+        if not chat:
+            chat = cls.objects.create(coder=coder, chat_id=chat_id)
+        elif not chat.chat_id:
+            chat.chat_id = chat_id
+            chat.secret_key = chat.secret_key_expires_at = None
+            chat.save(update_fields=["chat_id", "secret_key", "secret_key_expires_at"])
+        if coder.settings.get("telegram", {}).pop("unauthorized", None):
+            coder.save(update_fields=["settings"])
         return chat
 
     class Meta:

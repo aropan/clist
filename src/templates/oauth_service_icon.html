@@ -1,0 +1,5 @@
+{% if service.is_oidc and service.fa_icon %}
+<i class="fa-fw fab {{ service.fa_icon }}" title="{{ service.title }}" data-toggle="tooltip"></i>
+{% else %}
+{% icon_to service.name default=service.title %}
+{% endif %}

@@ -290,6 +290,12 @@ def main(request, party=None):
         hide_contest = coder.settings.get("hide_contest", hide_contest)
         open_new_tab = coder.settings.get("open_new_tab", open_new_tab)
         share_to_category = coder.settings.get("share_to_category", share_to_category)
+        if (
+            share_to_category
+            and share_to_category != "disable"
+            and share_to_category not in dict(coder.get_notifications())
+        ):
+            share_to_category = None
     else:
         coder = None
     viewmode = request.GET.get("view", viewmode)

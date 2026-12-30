@@ -204,6 +204,10 @@ independent random URL-safe value. Once the workers have loaded it, run
 a bot command. Registration keeps pending updates. Old pairing links expire on
 upgrade and users can get a new link in settings.
 
+Telegram sign-in uses the [Login Widget credentials from BotFather](https://core.telegram.org/bots/telegram-login#registering-your-allowed-urls).
+In dev, set `TELEGRAM_OIDC_CLIENT_SECRET` to the dev bot's Login Widget secret.
+The client ID comes from `TELEGRAM_TOKEN`. Production uses the credentials in `Service`.
+
 API clients should use `Authorization: Bearer <token>` or
 `Authorization: ApiKey <username>:<key>`. Requests that supply credentials only
 in the URL receive HTTP 401 on authenticated routes. Review the retention of

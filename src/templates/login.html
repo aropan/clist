@@ -22,7 +22,7 @@
                 <input type="hidden" name="service">
     {% for service in services %}
                 <div class="custom-btn-group-justified btn-group">
-                    <a class="btn btn-default active icon service-icon-btn">{% icon_to service.name %}</a>
+                    <a class="btn btn-default active icon service-icon-btn">{% include "oauth_service_icon.html" %}</a>
                     <a href="#" data-service="{{ service.name }}" class="btn btn-default login-service-button"{% if service.name == last_oauth_provider %} aria-describedby="last-oauth-provider-description"{% endif %}>
                         <span class="login-service-label">
                             <span class="login-service-name">{{ service.title }}</span>

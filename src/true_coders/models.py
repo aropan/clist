@@ -160,10 +160,9 @@ class Coder(BaseModel):
         return categories
 
     def get_notifications(self):
-        ret = list(django_settings.NOTIFICATION_CONF.METHODS_CHOICES)
-        for chat in self.chat_set.filter(is_group=True):
-            ret.append((chat.get_notification_method(), chat.get_group_name()))
-        return ret
+        from notification.providers import get_notification_methods
+
+        return get_notification_methods(self)
 
     def account_set_order_by_pk(self):
         return self.account_set.select_related("resource").order_by("pk")
