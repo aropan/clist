@@ -15,6 +15,22 @@ from ranking.models import Account, Module, Statistics
 CONTEST_URL = "https://samcoding.uz/api/contests/16/"
 
 
+def pending_response():
+    return FailOnGetResponse(SimpleNamespace(code=400, bounded_body=b'{"status":"error"}'))
+
+
+def mock_requests(responses, before_response=None):
+    def get_response(url, **kwargs):
+        if before_response:
+            before_response(url)
+        response = responses[url]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    return mock.patch.object(samcoding_uz.REQ, "get", side_effect=get_response)
+
+
 def page(number, pages, rows, total=None):
     if total is None:
         assert pages == 1
@@ -87,13 +103,7 @@ class SamcodingParserTest(SimpleTestCase):
         }
         responses.update(extra_responses or {})
 
-        def get_response(url, **kwargs):
-            response = responses[url]
-            if isinstance(response, FailOnGetResponse):
-                raise response
-            return response
-
-        with mock.patch.object(samcoding_uz.REQ, "get", side_effect=get_response):
+        with mock_requests(responses):
             return samcoding_uz.Statistic(contest=self.contest).get_standings(statistics=statistics)
 
     def test_rated_contest_with_hidden_problems_and_submissions(self):
@@ -638,15 +648,7 @@ class SamcodingAccountSubmissionsTest(TestCase):
         }
         responses[CONTEST_URL] = contest_data
 
-        def get_response(url, **kwargs):
-            if before_response:
-                before_response(url)
-            response = responses[url]
-            if isinstance(response, Exception):
-                raise response
-            return response
-
-        with mock.patch.object(samcoding_uz.REQ, "get", side_effect=get_response) as request_get:
+        with mock_requests(responses, before_response) as request_get:
             ret = samcoding_uz.Statistic.update_submissions(
                 self.account, self.resource, with_submissions=with_submissions
             )
@@ -686,7 +688,7 @@ class SamcodingAccountSubmissionsTest(TestCase):
         assert ret["n_updated"] == 1
         assert "submissions" not in ret
 
-    def test_reparse_saves_corrected_contest_ratings(self):
+    def setup_standings(self, *members):
         Module.objects.create(
             resource=self.resource,
             path=samcoding_uz.__name__,
@@ -694,34 +696,109 @@ class SamcodingAccountSubmissionsTest(TestCase):
             delay_on_success=timedelta(minutes=10),
             delay_on_error=timedelta(minutes=10),
         )
-        statistic = self.add_statistic({}, place="1")
-        statistic.addition.update(old_rating=1400, new_rating=1500, rating_change=100)
-        statistic.save(update_fields=["addition"])
-        changes = [{"contestId": 16, "handle": "coder", "oldRating": 1500, "newRating": 1620}]
-        responses = {
-            CONTEST_URL: {"status": "finished", "is_rating": True, "format_type": "icpc", "problems": []},
+        return {
+            CONTEST_URL: {
+                "status": "finished",
+                "is_rating": True,
+                "format_type": "icpc",
+                "problems": [
+                    {"letter": short, "problem_title": f"Task {short}", "url": short, "score": 500} for short in "AB"
+                ],
+            },
             CONTEST_URL + "clist-standings/": {
                 "status": "ok",
                 "url": self.contest.url,
                 "problems": [],
-                "standings": [{"member": "coder", "place": 1}],
+                "standings": [{"member": member, "place": i} for i, member in enumerate(members, 1)],
             },
             CONTEST_URL + "standings/?page=1": page(
-                1, 1, [{"username": "coder", "solved_count": 0, "penalty": 0, "problems_data": {}}]
+                1, 1, [{"username": member, "solved_count": 0, "penalty": 0, "problems_data": {}} for member in members]
             ),
-            CONTEST_URL + "rating-changes/": {"status": "ok", "result": changes},
-            CONTEST_URL + "submissions/?page=1&pageSize=1": page(1, 0, [], total=0),
+            CONTEST_URL + "rating-changes/": pending_response(),
         }
-        with mock.patch.object(samcoding_uz.REQ, "get", side_effect=lambda url, **kwargs: responses[url]):
-            for expected in ((1500, 1620, 120), (None, None, None)):
-                result = Command().parse_statistic(
-                    Contest.objects.filter(pk=self.contest.pk), with_check=False, without_subscriptions=True
-                )
-                assert result.status == "completed"
-                statistic.refresh_from_db()
-                fields = ("old_rating", "new_rating", "rating_change")
-                assert tuple(statistic.addition.get(k) for k in fields) == expected
-                changes.clear()
+
+    def parse_contest(self, responses, *, upsolve=None, **options):
+        for size in (1, 100):
+            responses[CONTEST_URL + f"submissions/?page=1&pageSize={size}"] = page(1, 1, [upsolve] if upsolve else [])
+        with mock_requests(responses):
+            result = Command().parse_statistic(
+                Contest.objects.filter(pk=self.contest.pk), with_check=False, without_subscriptions=True, **options
+            )
+        self.contest.refresh_from_db()
+        return result.status
+
+    def test_unfinished_contest_preserves_saved_standings(self):
+        statistic = self.add_statistic({"result": "+"}, place="1", solving=1)
+        responses = self.setup_standings("coder")
+        responses[CONTEST_URL]["status"] = "running"
+        responses[CONTEST_URL + "clist-standings/"] = pending_response()
+
+        assert self.parse_contest(responses) == "completed"
+        statistic.refresh_from_db()
+        assert (statistic.place, statistic.solving) == ("1", 1)
+        assert statistic.addition["problems"]["A"] == {"result": "+"}
+
+    def test_missing_problem_preserves_submission_cursor(self):
+        responses = self.setup_standings("coder")
+        assert self.parse_contest(responses) == "completed"
+        problem = self.contest.problem_set.get(short="B")
+        cursor = self.contest.submissions_info
+        self.contest.require_statistics_update()
+
+        missing = responses[CONTEST_URL]["problems"].pop()
+        upsolve = submission(151) | {"problem": "B", "is_upsolve": True}
+        assert self.parse_contest(responses, upsolve=upsolve, with_reparse=True) == "warning"
+        assert self.contest.statistics_update_required
+        assert self.contest.submissions_info == cursor
+        assert self.contest.problem_set.get(short="B") == problem
+
+        responses[CONTEST_URL]["problems"].append(missing)
+        assert self.parse_contest(responses, upsolve=upsolve) == "completed"
+        assert self.contest.submissions_info["last_submission_id"] == 151
+        assert self.account.statistics_set.get().addition["problems"]["B"]["upsolving"]["submission_id"] == 151
+
+    def test_upsolving_preserves_omitted_contest_result(self):
+        statistic = self.add_statistic({"result": "+"}, place="2", solving=1)
+        responses = self.setup_standings("other")
+        upsolve = submission(151) | {"problem": "B", "is_upsolve": True}
+
+        assert self.parse_contest(responses, upsolve=upsolve) == "completed"
+        statistic.refresh_from_db()
+        assert (statistic.place, statistic.solving, statistic.skip_in_stats) == ("2", 1, False)
+        assert statistic.addition["problems"]["A"]["result"] == "+"
+        assert statistic.addition["problems"]["B"]["upsolving"]["result"] == "+"
+
+    def test_selected_user_preserves_other_results_and_submission_cursor(self):
+        saved = self.add_statistic({"result": "+"}, place="1", solving=1)
+        saved.addition.update(old_rating=1400, new_rating=1500, rating_change=100)
+        saved.save(update_fields=["addition"])
+        original = saved.addition
+        responses = self.setup_standings("other", "coder")
+        upsolve = submission(151) | {"is_upsolve": True}
+
+        assert self.parse_contest(responses, upsolve=upsolve, specific_users=["other"]) == "completed"
+        assert self.contest.statistics_set.get(account__key="other").place == "1"
+        saved.refresh_from_db()
+        assert (saved.place, saved.solving, saved.addition) == ("1", 1, original)
+        assert self.contest.submissions_info == {}
+
+    def test_reparse_saves_corrected_contest_ratings(self):
+        statistic = self.add_statistic({}, place="2")
+        statistic.addition.update(old_rating=1400, new_rating=1500, rating_change=100)
+        statistic.save(update_fields=["addition"])
+        responses = self.setup_standings("coder")
+        changes = [{"contestId": 16, "handle": "coder", "oldRating": 1500, "newRating": 1620}]
+        fields = ("old_rating", "new_rating", "rating_change")
+        for response, expected in [
+            (pending_response(), (1400, 1500, 100)),
+            ({"status": "ok", "result": changes}, (1500, 1620, 120)),
+            ({"status": "ok", "result": []}, (None, None, None)),
+        ]:
+            responses[CONTEST_URL + "rating-changes/"] = response
+            assert self.parse_contest(responses) == "completed"
+            statistic.refresh_from_db()
+            assert statistic.place == "1"
+            assert tuple(statistic.addition.get(k) for k in fields) == expected
 
     def test_pagination_stops_at_saved_cursor_and_caches_problems(self):
         self.account.submissions_info = {"last_submission_id": 150, "count": 10}

@@ -331,6 +331,7 @@ def repeats_stale_solve(row, before, current):
             problem.get("first_ac"),
             problem.get("first_ac_of_all"),
             problem.get("_first_ac_declared"),
+            problem.get("upsolving"),
         )
 
     incoming = row.get("problems", {})
@@ -1742,7 +1743,6 @@ class Command(BaseCommand):
                 statistics_to_delete = snapshot.pending
                 if clear_submissions_info:
                     contest.submissions_info = {}
-                keep_rating_fields = get_item(resource, "info.standings.keep_rating_fields")
                 standings_statistics = snapshot.plugin_statistics()
 
                 stage = "get_standings"
@@ -1792,6 +1792,9 @@ class Command(BaseCommand):
                     retained_members = set()
                     # Check identities before synthesizing omitted rows or applying filters.
                     returned = standings.get("result") or {}
+                    keep_rating_fields = standings.get("keep_rating_fields") or get_item(
+                        resource, "info.standings.keep_rating_fields"
+                    )
                     partial_standings = (
                         standings.get("keep_results")
                         or standings.get("keep_results_to_skip")

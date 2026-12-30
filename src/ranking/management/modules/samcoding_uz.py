@@ -1,5 +1,7 @@
+import json
 import re
 from collections import defaultdict
+from contextlib import suppress
 from copy import deepcopy
 from datetime import timedelta
 from urllib.parse import quote, urlsplit
@@ -55,9 +57,27 @@ def validate_page(data, page, url):
     return data
 
 
+def get_contest_data(url, *, allow_pending=False):
+    try:
+        data = REQ.get(url, headers=JSON_HEADERS, return_json=True)
+    except FailOnGetResponse as e:
+        if not allow_pending or e.code != 400:
+            raise
+        with suppress(ValueError, RecursionError):
+            data = json.loads(e.response or "")
+            if isinstance(data, dict) and data.get("status") == "error":
+                return None
+        raise
+    if not isinstance(data, dict):
+        raise ExceptionParseStandings(f"Unexpected contest response: {url}")
+    return data
+
+
 def get_rating_changes(url):
-    data = REQ.get(url, headers=JSON_HEADERS, return_json=True)
-    if isinstance(data, dict) and data.get("status") == "ok" and isinstance(data.get("result"), list):
+    data = get_contest_data(url, allow_pending=True)
+    if data is None:
+        return None
+    if data.get("status") == "ok" and isinstance(data.get("result"), list):
         return data["result"]
     data = validate_page(data, 1, url)
     total = data.get("total")
@@ -102,23 +122,22 @@ def merge_problems(contest_problems, clist_problems):
     return problems
 
 
-def restore_upsolving(result, statistics, problems):
+def restore_upsolving(get_problem, statistics, problems):
     for member, old_row in statistics.items():
         for short, old_problem in old_row.get("problems", {}).items():
             if short not in problems or "upsolving" not in old_problem:
                 continue
-            row = result.setdefault(member, {"member": member, "place": None, "_no_update_n_contests": True})
-            problem = row.setdefault("problems", {}).setdefault(short, {})
+            problem = get_problem(member, short, upsolve=True)
             problem["upsolving"] = deepcopy(old_problem["upsolving"])
 
 
 class Statistic(BaseModule):
-    def get_standings(self, users=None, statistics=None, **kwargs):
+    def get_standings(self, users=None, statistics=None, more_statistics=None, **kwargs):
         contest_url = f"{API_URL}contests/{quote(str(self.key), safe='')}/"
-        contest_data = REQ.get(contest_url, headers=JSON_HEADERS, return_json=True)
-        if not isinstance(contest_data, dict) or not isinstance(contest_data.get("problems"), list):
+        contest_data = get_contest_data(contest_url)
+        if not isinstance(contest_data.get("problems"), list):
             raise ExceptionParseStandings(f"Unexpected contest response: {contest_url}")
-        if "is_rating" not in contest_data or not isinstance(contest_data["is_rating"], bool):
+        if not isinstance(contest_data.get("is_rating"), bool):
             raise ExceptionParseStandings(f"Missing or invalid is_rating: {contest_url}", preserve_reparse=True)
         if contest_data["status"] == "upcoming":
             return {"action": "skip"}
@@ -126,11 +145,13 @@ class Statistic(BaseModule):
         if format_type not in {"icpc", "ioi"}:
             raise ExceptionParseStandings(f"Unexpected contest format: {format_type}")
 
+        finished = contest_data["status"] == "finished"
         clist_url = contest_url + "clist-standings/"
-        clist_data = REQ.get(clist_url, headers=JSON_HEADERS, return_json=True)
+        clist_data = get_contest_data(clist_url, allow_pending=not finished)
+        if clist_data is None:
+            return {"action": "skip", "keep_results": True}
         if (
-            not isinstance(clist_data, dict)
-            or clist_data.get("status") != "ok"
+            clist_data.get("status") != "ok"
             or not isinstance(clist_data.get("problems"), list)
             or not isinstance(clist_data.get("standings"), list)
         ):
@@ -140,21 +161,48 @@ class Statistic(BaseModule):
         problems = merge_problems(contest_data["problems"], clist_data["problems"])
         full_scores = {short: problem["full_score"] for short, problem in problems.items()}
         result = self._get_standings_rows(contest_url, clist_rows, format_type, full_scores, statistics)
-        if contest_data["is_rating"] and contest_data["status"] == "finished":
-            self._apply_rating_changes(contest_url + "rating-changes/", result)
-
-        restore_upsolving(result, statistics, problems)
-
         standings = {
             "url": clist_data["url"],
             "standings_kind": "icpc" if format_type == "icpc" else "scoring",
             "problems": list(problems.values()),
             "result": result,
         }
+        if finished and contest_data["is_rating"]:
+            ratings_url = contest_url + "rating-changes/"
+            changes = get_rating_changes(ratings_url)
+            if changes is not None:
+                self._apply_rating_changes(ratings_url, result, changes)
+            else:
+                # Reject incomplete problem lists before advancing the submission cursor.
+                missing = {p["short"] for p in self.info.get("problems") or []} - problems.keys()
+                if missing:
+                    raise ExceptionParseStandings(
+                        f"Missing problems {sorted(missing)}: {contest_url}", preserve_reparse=True
+                    )
+                standings.update(keep_results=True, keep_rating_fields=True)
+
+        def get_problem(member, short, *, upsolve):
+            if not upsolve:
+                return result.get(member, {}).get("problems", {}).get(short)
+            if member not in result:
+                # An upsolve can belong to a participant omitted from a partial table.
+                saved = (more_statistics or {}).get(member)
+                if standings.get("keep_results") and saved:
+                    row = result[member] = deepcopy(statistics[member])
+                    row.update(member=member, place=saved["place"], solving=saved["score"])
+                    if saved["_no_update_n_contests"]:
+                        row["_no_update_n_contests"] = True
+                else:
+                    result[member] = {"member": member, "place": None, "_no_update_n_contests": True}
+            return result[member].setdefault("problems", {}).setdefault(short, {})
+
+        restore_upsolving(get_problem, statistics, problems)
         submissions_info = self._update_contest_submissions(
-            contest_url + "submissions/", result, format_type, full_scores
+            contest_url + "submissions/", get_problem, format_type, full_scores
         )
-        if submissions_info is not None:
+        if users:
+            standings["result"] = {member: result[member] for member in users if member in result}
+        elif submissions_info is not None:
             standings["submissions_info"] = submissions_info
         return standings
 
@@ -200,7 +248,9 @@ class Statistic(BaseModule):
                 row_problems = row.setdefault("problems", {})
                 for short, task in item["problems_data"].items():
                     if short not in full_scores:
-                        raise ExceptionParseStandings(f"Unknown problem {short} on {standings_url}")
+                        raise ExceptionParseStandings(
+                            f"Unknown problem {short} on {standings_url}", preserve_reparse=True
+                        )
                     old_problem = statistics.get(member, {}).get("problems", {}).get(short, {})
                     row_problems[short] = self._parse_problem_result(task, format_type, old_problem)
 
@@ -252,9 +302,9 @@ class Statistic(BaseModule):
                 problem.update(parse_verdict(old_problem.get("verdict_full", old_problem["verdict"])))
         return problem
 
-    def _apply_rating_changes(self, ratings_url, result):
+    def _apply_rating_changes(self, ratings_url, result, changes):
         rated_handles = set()
-        for change in get_rating_changes(ratings_url):
+        for change in changes:
             if (
                 not isinstance(change, dict)
                 or str(change.get("contestId")) != str(self.key)
@@ -278,7 +328,7 @@ class Statistic(BaseModule):
             row["new_rating"] = change["newRating"]
             row["rating_change"] = row["new_rating"] - row["old_rating"]
 
-    def _update_contest_submissions(self, submissions_url, result, format_type, full_scores):
+    def _update_contest_submissions(self, submissions_url, get_problem, format_type, full_scores):
         try:
             metadata = get_page(submissions_url, 1, page_size=1)
         except FailOnGetResponse as e:
@@ -326,7 +376,7 @@ class Statistic(BaseModule):
                     pending_submission_ids.add(item["id"])
                     continue
                 pending_submission_ids.discard(item["id"])
-                self._apply_contest_submission(item, result, format_type, full_scores)
+                self._apply_contest_submission(item, get_problem, format_type, full_scores)
             if ids[0] <= stop_id:
                 break
         if newest_id > last_submission_id:
@@ -338,17 +388,18 @@ class Statistic(BaseModule):
             submissions_info.pop("pending_submission_ids", None)
         return submissions_info
 
-    def _apply_contest_submission(self, item, result, format_type, full_scores):
+    def _apply_contest_submission(self, item, get_problem, format_type, full_scores):
         member = item.get("username")
-        short = item.get("problem")
-        if not member or short not in full_scores:
+        if not member:
             return
+        short = item.get("problem")
+        if short not in full_scores:
+            raise ExceptionParseStandings(f"Unknown problem {short} in submission {item['id']}", preserve_reparse=True)
         is_upsolve = item.get("is_upsolve")
         if is_upsolve is None:
             is_upsolve = item.get("relative_time_seconds", 0) > self.contest.duration.total_seconds()
+        problem = get_problem(member, short, upsolve=is_upsolve)
         if is_upsolve:
-            row = result.setdefault(member, {"member": member, "place": None, "_no_update_n_contests": True})
-            problem = row.setdefault("problems", {}).setdefault(short, {})
             upsolving = parse_submission(item)
             if format_type == "icpc":
                 upsolving["result"] = "+" if item.get("verdict") == "Accepted" else "-"
@@ -368,10 +419,6 @@ class Statistic(BaseModule):
             ):
                 problem["upsolving"] = upsolving
             return
-        row = result.get(member)
-        if row is None:
-            return
-        problem = row.get("problems", {}).get(short)
         if problem is None or "result" not in problem:
             return
         if format_type == "icpc":
