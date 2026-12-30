@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import jwt
 import urllib3
+from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django.contrib.auth import SESSION_KEY
 from django.contrib.auth.models import User
@@ -92,14 +93,15 @@ class TelegramLoginTest(TestCase):
     def test_connect_enables_notifications_after_delivery(self):
         params = self.start()
         assert params["scope"] == "openid profile telegram:bot_access"
-        assert self.complete(params).url == self.social
+        assert self.complete(params, id="42", preferred_username="owner").url == self.social
         exchange = self.post.call_args.kwargs
         assert exchange["auth"] == (self.service.app_id, self.service.secret)
         verifier = exchange["data"]["code_verifier"]
         assert params["code_challenge"] == base64url_encode(hashlib.sha256(verifier.encode()).digest()).decode()
         assert self.coder.token_set.get().user_id == "subject-42"
         assert self.bot.call_args.kwargs["chat_id"] == "42"
-        assert self.coder.chat_set.get().chat_id == "42"
+        chat = self.coder.chat_set.get(is_group=False)
+        assert (chat.chat_id, chat.title) == ("42", "@owner")
         assert "telegram" in dict(self.coder.get_notifications())
 
     def test_login_without_email_does_not_reconnect_unlinked_bot(self):
@@ -180,21 +182,30 @@ class TelegramLoginTest(TestCase):
         assert not self.coder.token_set.exists()
         self.bot.assert_not_called()
 
-    def test_failed_delivery_keeps_sign_in_and_group_notifications(self):
+    def test_retry_notifications_after_failed_delivery(self):
         self.bot.side_effect = Forbidden("write access denied")
         Chat.objects.create(coder=self.coder, chat_id="-7", is_group=True, title="Team")
-        self.complete(self.start())
-        assert self.coder.token_set.exists()
+        with self.assertLogs("notification.providers", "WARNING") as logs:
+            self.complete(self.start(), scope="openid profile")
+        assert "Forbidden" in logs.output[0]
+        assert "write access denied" not in logs.output[0]
+        token = self.coder.token_set.get()
         assert not self.coder.chat_set.filter(is_group=False).exists()
         methods = dict(self.coder.get_notifications())
         assert "telegram" not in methods
         assert "telegram:-7" in methods
 
-    def test_denied_scope_skips_delivery(self):
-        self.complete(self.start(), scope="openid profile")
-        assert self.coder.token_set.exists()
-        assert not Chat.objects.exists()
-        self.bot.assert_not_called()
+        self.bot.reset_mock(side_effect=True)
+        page = BeautifulSoup(self.client.get(self.social).content, "html.parser")
+        button = page.find("button", title="Connect Telegram notifications")
+        response = self.client.post(button["formaction"], {button["name"]: ""})
+        params = dict(parse_qsl(urlsplit(response.url).query))
+        assert "telegram:bot_access" in params["scope"].split()
+        assert self.complete(params, scope="openid profile", id="42").url == self.social
+        self.bot.assert_called_once()
+        assert self.coder.token_set.get() == token
+        assert self.coder.chat_set.get(is_group=False).chat_id == "42"
+        self.assertNotContains(self.client.get(self.social), "Connect Telegram notifications")
 
     def test_connect_and_unlink_preserve_existing_chat(self):
         chat = Chat.objects.create(coder=self.coder, chat_id="43")

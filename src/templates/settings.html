@@ -246,9 +246,6 @@
             </div>
         </div>
         <div id="notifications-tab" class="tab-pane{% if tab == 'notifications' %} active{% endif %}">
-            {% if not telegram_connected %}
-            <p class="help-block"><a href="{% url 'coder:settings' 'social' %}">Connect Telegram in Social settings</a> to receive personal notifications.</p>
-            {% endif %}
             <div>
                 {% if not notification_form.errors %}
                 <div>
@@ -322,17 +319,22 @@
             {% with chat=coder.chat %}
             <div class="key">Telegram</div>
             <div class="value">
-                <form class="btn-block btn-group" method="post" action="{% url 'telegram:unlink' %}">
+                <form class="btn-block" method="post" action="{% url 'telegram:unlink' %}">
                     {% csrf_token %}
-                    <a class="btn btn-default active service-icon-btn"><i class="fab fa-telegram-plane"></i></a>
-                    <a {% if not chat.chat_id %}href="{% url 'telegram:me' %}"{% endif %} class="btn btn-default{% if chat.chat_id %} disabled{% endif %}">
-                        <div class="text-left">{% if chat.chat_id %}{{ chat.chat_id }}{% else %}Connect{% endif %}</div>
-                    </a>
-                    {% if chat.chat_id %}
-                    <button type="submit" class="btn btn-default" aria-label="Unlink Telegram"><i class="far fa-trash-alt"></i></button>
-                    {% elif chat.has_active_link_key %}
-                    <button type="submit" class="btn btn-default" name="cancel_link" value="{{ chat.secret_key_expires_at.isoformat }}">Cancel</button>
-                    {% endif %}
+                    <div class="btn-block btn-group">
+                        <a class="btn btn-default active service-icon-btn"><i class="fab fa-telegram-plane"></i></a>
+                        <a {% if not chat.chat_id %}href="{% url 'telegram:me' %}"{% endif %} class="btn btn-default{% if chat.chat_id %} disabled{% endif %}">
+                            <div class="text-left">{% if chat.chat_id %}{{ chat.chat_id }}{% else %}Connect{% endif %}</div>
+                        </a>
+                        {% if chat.chat_id %}
+                        <button type="submit" class="btn btn-default confirm-action" aria-label="Unlink Telegram"
+                                data-action="Unlink" data-confirm-class="btn-danger" data-message="Unlink your Telegram chat and stop receiving personal notifications there?">
+                            <i class="far fa-trash-alt"></i>
+                        </button>
+                        {% elif chat.has_active_link_key %}
+                        <button type="submit" class="btn btn-default" name="cancel_link" value="{{ chat.secret_key_expires_at.isoformat }}">Cancel</button>
+                        {% endif %}
+                    </div>
                 </form>
             </div>
             {% endwith %}
@@ -344,29 +346,40 @@
                     <a class="btn btn-default" href="{% url "oauth2_provider:authorized-token-list" %}">OAuth Tokens</a>
                 </div>
             {% for service in services %}
-            {% with token=tokens|get_item:service.pk %}
-                <form class="btn-block btn-group" method="post" action="{% url 'auth:unlink' service.name %}">
+            {% with token=tokens|get_item:service.pk provider=service.oidc_args.notification_provider %}
+                <form class="btn-block" method="post" action="{% url 'auth:unlink' service.name %}">
                     {% csrf_token %}
-                    <a class="btn btn-default active service-icon-btn">{% include "oauth_service_icon.html" %}</a>
-                    {% if not token and not service.disable and service.is_oidc %}
-                    <button type="submit" class="btn btn-default" name="connect" formaction="{% url 'auth:query' service.name %}?next={% url 'coder:settings' %}social/" aria-label="Connect {{ service.title }}">
-                        <div class="text-left">Connect{% if service.oidc_args.notification_provider %} for sign-in and notifications{% endif %}</div>
-                    </button>
-                    {% else %}
-                    <a {% if not token and not service.disable %}href="{% url 'auth:query' service.name %}?next={% url 'coder:settings' %}social/"{% endif %} class="btn btn-default{% if token or service.disable %} disabled{% endif %}">
-                        <div class="text-left">{% if token %}{{ token.user_id }}{% if token.email %} ({{ token.email }}){% endif %}{% if service.disable %} (disabled){% endif %}{% elif service.disable %}Disabled{% else %}Connect{% endif %}</div>
-                    </a>
-                    {% endif %}
-                    {% if not service.disable and token and token.expires_at and service.refresh_token_uri %}
-                    <button type="submit" class="btn btn-default" formaction="{% url 'auth:refresh' service.name %}" aria-label="Refresh {{ service.title }}">
-                        <span title="{{ token.expires_at|timezone:timezone|timezone:timezone|naturaltime }}" data-toggle="tooltip">{% icon_to 'expires' '' %}</span>
-                    </button>
-                    {% endif %}
-                    {% if token and n_enabled_linked_services %}
-                    {% if not token.can_sign_in or n_enabled_linked_services > 1 %}
-                    <button type="submit" class="btn btn-default" aria-label="Unlink {{ service.title }}{% if service.oidc_args.notification_provider %} sign-in{% endif %}"><i class="far fa-trash-alt"></i></button>
-                    {% endif %}
-                    {% endif %}
+                    <div class="btn-block btn-group">
+                        <a class="btn btn-default active service-icon-btn">{% include "oauth_service_icon.html" %}</a>
+                        {% if not token and not service.disable and service.is_oidc %}
+                        <button type="submit" class="btn btn-default" name="connect" formaction="{% url 'auth:query' service.name %}?next={% url 'coder:settings' %}social/" aria-label="Connect {{ service.title }}">
+                            <div class="text-left">Connect{% if provider %} for sign-in and notifications{% endif %}</div>
+                        </button>
+                        {% else %}
+                        <a {% if not token and not service.disable %}href="{% url 'auth:query' service.name %}?next={% url 'coder:settings' %}social/"{% endif %} class="btn btn-default{% if token or service.disable %} disabled{% endif %}">
+                            <div class="text-left">{% if token %}{{ token.user_id }}{% if token.email %} ({{ token.email }}){% endif %}{% if service.disable %} (disabled){% endif %}{% elif service.disable %}Disabled{% else %}Connect{% endif %}</div>
+                        </a>
+                        {% endif %}
+                        {% if provider and token.can_sign_in and provider not in notifications|get_item_from_list:0 %}
+                        <button type="submit" class="btn btn-default" name="connect" formaction="{% url 'auth:query' service.name %}?next={% url 'coder:settings' 'social' %}"
+                                title="Connect {{ service.title }} notifications" data-toggle="tooltip" aria-label="Connect {{ service.title }} notifications">
+                            <i class="far fa-bell" aria-hidden="true"></i>
+                        </button>
+                        {% endif %}
+                        {% if not service.disable and token and token.expires_at and service.refresh_token_uri %}
+                        <button type="submit" class="btn btn-default" formaction="{% url 'auth:refresh' service.name %}" aria-label="Refresh {{ service.title }}">
+                            <span title="{{ token.expires_at|timezone:timezone|timezone:timezone|naturaltime }}" data-toggle="tooltip">{% icon_to 'expires' '' %}</span>
+                        </button>
+                        {% endif %}
+                        {% if token and n_enabled_linked_services %}
+                        {% if not token.can_sign_in or n_enabled_linked_services > 1 %}
+                        <button type="submit" class="btn btn-default confirm-action" aria-label="Unlink {{ service.title }}{% if provider %} sign-in{% endif %}"
+                                data-action="Unlink" data-confirm-class="btn-danger" data-message="Remove {{ service.title }} as a sign-in method?">
+                            <i class="far fa-trash-alt"></i>
+                        </button>
+                        {% endif %}
+                        {% endif %}
+                    </div>
                 </form>
             {% endwith %}
             {% endfor %}

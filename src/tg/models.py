@@ -73,7 +73,7 @@ class Chat(BaseModel):
 
     @classmethod
     @transaction.atomic
-    def link_private(cls, coder_id, chat_id, *, digest=None):
+    def link_private(cls, coder_id, chat_id, *, digest=None, title=None):
         coder = Coder.objects.select_for_update().get(pk=coder_id)
         # Serialize claims for a Telegram chat even before a binding exists for it.
         with connection.cursor() as cursor:
@@ -87,11 +87,12 @@ class Chat(BaseModel):
             return None
 
         if not chat:
-            chat = cls.objects.create(coder=coder, chat_id=chat_id)
+            chat = cls.objects.create(coder=coder, chat_id=chat_id, title=title)
         elif not chat.chat_id:
             chat.chat_id = chat_id
+            chat.title = title or chat.title
             chat.secret_key = chat.secret_key_expires_at = None
-            chat.save(update_fields=["chat_id", "secret_key", "secret_key_expires_at"])
+            chat.save(update_fields=["chat_id", "title", "secret_key", "secret_key_expires_at"])
         if coder.settings.get("telegram", {}).pop("unauthorized", None):
             coder.save(update_fields=["settings"])
         return chat

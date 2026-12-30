@@ -150,6 +150,7 @@ img.resource-icon {
 .btn.active.service-icon-btn,
 .btn.active.service-icon-btn:hover {
   width: 40px;
+  padding-inline: 0;
   cursor: default !important;
   color: #333;
   background-color: #e6e6e6;

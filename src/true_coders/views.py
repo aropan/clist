@@ -1182,7 +1182,6 @@ def settings(request, tab=None):
         "coder_chat",
     )
 
-    notifications = notification_form.fields["method"].choices
     return render(
         request,
         "settings.html",
@@ -1206,8 +1205,7 @@ def settings(request, tab=None):
             "event_description": Calendar.EventDescription,
             "custom_categories": custom_categories,
             "coder_notifications": coder.notification_set.order_by("method"),
-            "notifications": notifications,
-            "telegram_connected": django_settings.NOTIFICATION_CONF.TELEGRAM in dict(notifications),
+            "notifications": notification_form.fields["method"].choices,
             "notification_form": notification_form,
             "ace_calendars": django_settings.ACE_CALENDARS_,
             "custom_countries": django_settings.CUSTOM_COUNTRIES_,
