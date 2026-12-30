@@ -1,6 +1,7 @@
 import hashlib
 import json
 import secrets
+import time
 from functools import lru_cache
 from urllib.parse import urlencode, urlsplit
 
@@ -50,9 +51,20 @@ def is_configured(service):
     )
 
 
+class _JWKClient(jwt.PyJWKClient):
+    def fetch_data(self):
+        # Telegram sometimes serves gzip even when urllib requests identity encoding.
+        response = requests.get(self.uri, timeout=self.timeout, allow_redirects=False)
+        if response.status_code != requests.codes.ok:
+            raise jwt.PyJWKClientConnectionError("JWKS request failed")
+        data = response.json()
+        self._last_successful_fetch = time.monotonic()  # Preserve PyJWT's refresh cooldown.
+        return data
+
+
 @lru_cache(maxsize=8)
 def _keys(uri):
-    return jwt.PyJWKClient(uri, timeout=5)
+    return _JWKClient(uri, timeout=5)
 
 
 def authorization_url(request, service, redirect_uri, state, *, connect, code_args=None):

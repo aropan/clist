@@ -1,9 +1,12 @@
+import gzip
 import hashlib
 import json
+from io import BytesIO
 from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 import jwt
+import urllib3
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django.contrib.auth import SESSION_KEY
 from django.contrib.auth.models import User
@@ -14,6 +17,7 @@ from django.utils.timezone import now
 from jwt.utils import base64url_encode
 from telegram.error import Forbidden
 
+from my_oauth import oidc
 from my_oauth.models import Form, Service, Token
 from tg.models import Chat
 from true_coders.models import Coder
@@ -26,7 +30,12 @@ class TelegramLoginTest(TestCase):
         super().setUpClass()
         cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         jwk = jwt.algorithms.RSAAlgorithm.to_jwk(cls.key.public_key(), as_dict=True)
-        cls.enterClassContext(patch("jwt.PyJWKClient.fetch_data", return_value={"keys": [{**jwk, "kid": "test"}]}))
+        jwks = gzip.compress(json.dumps({"keys": [{**jwk, "kid": "test"}]}).encode())
+        response = urllib3.HTTPResponse(
+            body=BytesIO(jwks), headers={"Content-Encoding": "gzip"}, status=200, preload_content=False
+        )
+        cls.enterClassContext(patch("urllib3.HTTPSConnectionPool.urlopen", return_value=response))
+        cls.addClassCleanup(oidc._keys.cache_clear)
 
     def setUp(self):
         issuer = "https://oauth.telegram.org"
@@ -132,7 +141,9 @@ class TelegramLoginTest(TestCase):
                 self.complete(self.start(), **claims)
                 assert not Token.objects.exists()
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        self.complete(self.start())
+        with self.assertLogs("my_oauth.views", "WARNING") as logs:
+            self.complete(self.start())
+        assert "InvalidSignatureError" in logs.output[0]
         assert not Token.objects.exists()
         self.bot.assert_not_called()
 

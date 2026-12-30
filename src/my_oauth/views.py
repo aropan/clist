@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import secrets
 import string
@@ -34,6 +35,7 @@ from notification.providers import NOTIFICATION_PROVIDERS
 from true_coders.models import Coder
 from utils.chart import make_chart
 
+logger = logging.getLogger(__name__)
 LAST_OAUTH_PROVIDER_COOKIE = "last_oauth_provider"
 
 
@@ -279,7 +281,8 @@ def response(request, name):
             return process_data(request, service, {}, profile, granted_scope=scope)
         except ValidationError as error:
             messages.error(request, error.messages[0])
-        except Exception:
+        except Exception as error:
+            logger.warning("OIDC authentication failed for %s (%s)", service.name, type(error).__name__)
             messages.error(request, f"Could not authenticate with {service.title}. Please try again.")
         return signup(request)
 
