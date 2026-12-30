@@ -31,6 +31,20 @@ $(() => {
   $('.nav a[href="' + url + '"]')
     .parent()
     .addClass("active");
+
+  // Bootstrap 3 expects links for dropdown styling and arrow-key navigation.
+  const logoutButton = document.querySelector("#logout-form button");
+  if (logoutButton) {
+    $('<a href="#" role="button">')
+      .append($(logoutButton).contents())
+      .on("click keydown", (event) => {
+        if (event.type === "keydown" && event.key !== " ") return;
+        logoutButton.click();
+        return false;
+      })
+      .insertBefore(logoutButton.form);
+    logoutButton.form.hidden = true;
+  }
 });
 
 // https://github.com/gouch/to-title-case/blob/master/to-title-case.js
