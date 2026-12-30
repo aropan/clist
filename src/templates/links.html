@@ -1,39 +1,36 @@
 {% extends "base.html" %}
 
 {% block ogtitle %}{% block title %}Links{% endblock %}{% endblock %}
+{% block description %}Competitive programming archives, contest calendars, rating predictors and practice tools.{% endblock %}
+
+{% block end-head %}
+<link href="{% static_ts 'css/links.css' %}" rel="stylesheet">
+{% endblock %}
 
 {% block content %}
-<style>
-#links .list-group-item > * {
-  vertical-align: middle;
-}
-#links img {
-  border-radius: 20%;
-}
-</style>
-
-<div id="links" class="row">
-  <div class="col-lg-8 col-lg-offset-2">
-    <h1>Links</h1>
-    <hr/>
-    <ul class="list-group lead">
-      {% for link in links %}
-      <li class="list-group-item">
-        <img{% if link.icon %} src="{{ link.icon.url }}"{% endif %} width="40px" height="40px">
-        <span>
-          <a href="{{ link.url }}" rel="external noopener" target="_blank">{{ link.name }}</a>
-          {% if link.desc %}&mdash; {{ link.desc }}{% endif %}
-        </span>
-
-        {% if perms.clist.change_promolink %}
-        <span class="inline-button">
-          <a class="database-href btn btn-default" data-href="{% url 'admin:clist_promolink_change' link.id %}">{% icon_to 'database' "PromoLink#"|concat:link.id %}</a>
-        </span>
+<div id="links">
+  <h1>Links</h1>
+  <ul class="list-group">
+    {% for link in links %}
+    <li class="list-group-item">
+      <div class="link-main">
+        {% if link.icon %}
+        <img src="{{ link.icon.url }}" alt="" width="40" height="40">
+        {% else %}
+        <i class="fas fa-link fa-2x" aria-hidden="true"></i>
         {% endif %}
-      </li>
-
-      {% endfor %}
-    </ul>
-  </div>
+        <span>
+          <a class="link-name" href="{{ link.url }}" rel="external noopener" target="_blank">{{ link.name }}</a>
+          {% if link.desc %}{{ link.desc }}{% endif %}
+        </span>
+      </div>
+      {% if perms.clist.change_promolink %}
+      <a class="inline-button btn btn-default btn-sm" href="{% url 'admin:clist_promolink_change' link.id %}" target="_blank" rel="noopener" aria-label="Edit {{ link.name }}">
+        {% icon_to 'database' "PromoLink#"|concat:link.id %}
+      </a>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
 </div>
 {% endblock %}

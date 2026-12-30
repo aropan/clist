@@ -1,0 +1,83 @@
+#links {
+  max-width: 800px;
+  margin: 0 auto;
+}
+
+#links h1 {
+  margin-bottom: 20px;
+}
+
+#links .list-group-item,
+#links .link-main {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+}
+
+#links .list-group-item {
+  grid-template-columns: minmax(0, 1fr) 34px;
+}
+
+#links .link-main {
+  position: relative;
+  grid-template-columns: 40px minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+#links .link-main > i {
+  text-align: center;
+}
+
+#links img {
+  object-fit: contain;
+  border-radius: 20%;
+  background-color: Canvas;
+}
+
+#links .link-name {
+  display: block;
+  font-size: 1.2em;
+  font-weight: 500;
+}
+
+#links .link-name::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+#links .inline-button {
+  padding-inline: 0;
+}
+
+#links a:focus-visible {
+  box-shadow: 0 0 0 2px currentColor;
+}
+
+#links .list-group-item:focus-within .inline-button {
+  visibility: visible;
+}
+
+@media (hover: none) {
+  #links .inline-button {
+    visibility: visible;
+  }
+}
+
+@media (max-width: 480px) {
+  #links .list-group-item {
+    padding-inline: 10px;
+    gap: 8px;
+  }
+
+  #links .link-main {
+    grid-template-columns: 32px minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  #links img {
+    width: 32px;
+    height: 32px;
+  }
+}
