@@ -1,6 +1,7 @@
 import json
 from contextlib import nullcontext
 from copy import deepcopy
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -173,18 +174,46 @@ class AccountCanonicalKeysTest(SimpleTestCase):
 
     def test_tlx_uses_api_username(self):
         for user in ("canonical", "Canonical"):
-
-            def get(url, user=user, **kwargs):
-                if url == tlx_toki.Statistic.API_USER_SEARCH_:
-                    return json.dumps({user: "user-jid"})
-                if url.endswith("/basic"):
-                    return json.dumps({"username": "Canonical"})
-                return json.dumps({"data": [], "contestsMap": {}})
-
-            with self.subTest(user=user), mock.patch.object(tlx_toki.REQ, "get", side_effect=get):
+            with self.subTest(user=user), mock.patch.object(tlx_toki.REQ, "get") as get:
+                get.side_effect = [
+                    json.dumps({"username": "Canonical", "userJid": "user-jid", "rating": {"publicRating": 1500}}),
+                    json.dumps({"data": [], "contestsMap": {}}),
+                ]
                 (result,) = tlx_toki.Statistic.get_users_infos([user], None, [])
 
-            self.assert_canonical_profile(result, user, "Canonical")
+                self.assert_canonical_profile(result, user, "Canonical")
+                assert result["info"]["avatar_url"] == "https://api.tlx.toki.id/v2/users/user-jid/avatar"
+                assert result["info"]["rating"] == 1500
+                assert get.call_args_list == [
+                    mock.call(f"https://api.tlx.toki.id/v2/profiles/username/{user}/basic"),
+                    mock.call("https://api.tlx.toki.id/v2/contest-history/public?username=Canonical"),
+                ]
+
+    def test_tlx_defers_unconfirmed_profiles_and_keeps_history_in_order(self):
+        def get(url):
+            if url.endswith("/missing/basic"):
+                raise tlx_toki.FailOnGetResponse(SimpleNamespace(code=404))
+            if url.endswith("/mismatch/basic"):
+                return json.dumps({"username": "other", "userJid": "other-jid"})
+            if url.endswith("/player/basic"):
+                return json.dumps({"username": "player", "userJid": "player-jid"})
+            return json.dumps({
+                "data": [{"contestJid": "rated", "rating": {"publicRating": 1600}}, {"contestJid": "unrated"}],
+                "contestsMap": {
+                    "unrated": {"slug": "practice", "beginTime": 1},
+                    "rated": {"slug": "round", "beginTime": 2},
+                },
+            })
+
+        with mock.patch.object(tlx_toki.REQ, "get", side_effect=get):
+            missing, mismatch, profile = tlx_toki.Statistic.get_users_infos(["missing", "mismatch", "player"], None, [])
+
+        assert missing == mismatch == {"skip": True, "delta": timedelta(days=1)}
+        assert profile["canonical_key"] == "player"
+        assert profile["info"]["rating"] == 1600
+        assert profile["contest_addition_update_params"]["update"] == {
+            "https://tlx.toki.id/contests/round": {"new_rating": 1600}
+        }
 
     def test_kaggle_uses_api_username(self):
         for user in ("canonical", "Canonical"):
@@ -245,6 +274,43 @@ class AccountCanonicalKeysTest(SimpleTestCase):
 
         self.assert_canonical_profile(result, member_id, member_id)
         assert result["info"]["profile_url"] == {"account": "Canonical"}
+
+    def test_eolymp_resolves_nicknames_and_fetches_history_by_member_id(self):
+        member_id = "a" * 26
+        missing_id = "b" * 26
+        users = ["missing", "unknown", "unrelated", missing_id, "canonical"]
+
+        def get(url, post, return_json):
+            assert url == e_olymp.Statistic.API_URL
+            request = json.loads(post)
+            key = request["variables"]["id"]
+            if "query Performance" in request["query"]:
+                assert key == member_id
+                performance = {"nodes": [{"contestId": "round", "value": 1500, "level": 1}]}
+                performance["pageInfo"] = {"hasNextPage": False}
+                return {"data": {"performance": performance}}
+            if key == "missing":
+                raise e_olymp.FailOnGetResponse(SimpleNamespace(code=404))
+            if key in {"unknown", missing_id}:
+                return {"data": {"member": None}, "errors": [{"extensions": {"code": "NOT_FOUND"}}]}
+            member = {
+                "id": member_id,
+                "account": {"nickname": "Canonical", "name": None, "country": None},
+                "picture": None,
+                "stats": {},
+            }
+            return {"data": {"member": member}}
+
+        accounts = [Account(key=user) for user in users]
+        with mock.patch.object(e_olymp.REQ, "get", side_effect=get):
+            deferred, *skipped, deleted, result = e_olymp.Statistic.get_users_infos(users, None, accounts)
+
+        assert deferred == {"skip": True, "delta": timedelta(days=1)}
+        assert skipped == [{"skip": True}] * 2
+        assert deleted == {"delete": True}
+        self.assert_canonical_profile(result, "canonical", member_id)
+        assert result["info"]["profile_url"] == {"account": "Canonical"}
+        assert result["contest_addition_update_params"]["update"]["round"]["new_rating"] == 1500
 
     def test_codingame_uses_numeric_user_id_instead_of_pseudo(self):
         account = Account(key="42", info={"profile_url": {"public_handle": "public-handle"}})

@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -157,6 +158,30 @@ class HackerRankOrchestrateTest(SimpleTestCase):
 
 
 class HackerRankUsersInfoTest(SimpleTestCase):
+    def test_missing_history_keeps_profile_and_continues_with_next_user(self):
+        resource = SimpleNamespace(url="https://www.hackerrank.com/")
+
+        def get(url):
+            if url.endswith("/profile"):
+                username = url.split("/")[-2].capitalize()
+                return json.dumps({"model": {"username": username, "name": "Player"}})
+            if url.endswith("/Alice/rating_histories_elo"):
+                raise hackerrank.FailOnGetResponse(SimpleNamespace(code=404))
+            assert url.endswith("/Bob/rating_histories_elo")
+            events = [{"contest_name": "Round", "rating": 1500}]
+            return json.dumps({"models": [{"category": "Algorithms", "events": events}]})
+
+        with mock.patch.object(hackerrank.Statistic, "get", side_effect=get):
+            alice, bob = hackerrank.Statistic.get_users_infos(["alice", "Bob"], resource, [])
+
+        assert alice["canonical_key"] == alice["rename"] == "Alice"
+        assert alice["info"]["name"] == "Player"
+        assert alice["info"]["delta"] == timedelta(days=1)
+        assert "rating" not in alice["info"]
+        assert "contest_addition_update_params" not in alice
+        assert bob["info"]["rating"] == 1500
+        assert bob["contest_addition_update_params"]["update"]["Round"]["new_rating"] == 1500
+
     def test_api_username_restores_canonical_case(self):
         resource = SimpleNamespace(url="https://www.hackerrank.com/")
 
@@ -171,6 +196,7 @@ class HackerRankUsersInfoTest(SimpleTestCase):
             with self.subTest(user=user), mock.patch.object(hackerrank.Statistic, "get", side_effect=get):
                 (info,) = hackerrank.Statistic.get_users_infos([user], resource, [])
                 assert info["canonical_key"] == "Canonical"
+                assert "delta" not in info["info"]
 
                 if user == "Canonical":
                     assert "rename" not in info

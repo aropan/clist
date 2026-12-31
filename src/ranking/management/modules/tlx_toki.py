@@ -1,6 +1,8 @@
 import collections
 import json
 from concurrent.futures import ThreadPoolExecutor as PoolExecutor
+from datetime import timedelta
+from urllib.parse import quote
 
 from flatten_dict import flatten
 
@@ -19,8 +21,7 @@ class Statistic(BaseModule):
     )
     API_PROBLEMS_URL_FORMAT_ = "https://api.tlx.toki.id/v2/contests/{jid}/problems"
     API_HISTORY_URL_FORMAT_ = "https://api.tlx.toki.id/v2/contest-history/public?username={handle}"
-    API_USER_SEARCH_ = "https://api.tlx.toki.id/v2/user-search/username-to-jid"
-    API_PROFILE_URL_FORMAT_ = "https://api.tlx.toki.id/v2/profiles/{jid}/basic"
+    API_PROFILE_URL_FORMAT_ = "https://api.tlx.toki.id/v2/profiles/username/{handle}/basic"
     API_AVATAR_URL_FORMAT_ = "https://api.tlx.toki.id/v2/users/{jid}/avatar"
 
     def __init__(self, **kwargs):
@@ -179,42 +180,43 @@ class Statistic(BaseModule):
     @staticmethod
     def get_users_infos(users, resource, accounts, pbar=None):
         @RateLimiter(max_calls=5, period=1)
-        def fetch_profile(jid, handle):
-            if jid is None:
+        def fetch_profile(handle):
+            url = Statistic.API_PROFILE_URL_FORMAT_.format(handle=quote(handle, safe=""))
+            try:
+                data = json.loads(REQ.get(url))
+            except FailOnGetResponse as e:
+                if e.code != 404:
+                    raise
+                # TLX returns the same 404 for an unknown user and a removed API route.
                 return None, None
-            url = Statistic.API_PROFILE_URL_FORMAT_.format(jid=jid)
-            page = REQ.get(url)
-            data = json.loads(page)
+
+            if not isinstance(data, dict):
+                return None, None
+            username = data.get("username")
+            jid = data.pop("userJid", None)
+            if not isinstance(username, str) or username.lower() != handle.lower() or not jid:
+                return None, None
             data = flatten(data, "dot")
             data["rating"] = data.pop("rating.publicRating", None)
 
-            url = Statistic.API_AVATAR_URL_FORMAT_.format(jid=jid)
-            data["avatar_url"] = url
+            data["avatar_url"] = Statistic.API_AVATAR_URL_FORMAT_.format(jid=jid)
 
             try:
-                url = Statistic.API_HISTORY_URL_FORMAT_.format(handle=handle)
+                url = Statistic.API_HISTORY_URL_FORMAT_.format(handle=quote(username, safe=""))
                 history = json.loads(REQ.get(url))
             except Exception:
                 history = None
 
             return data, history
 
-        page = REQ.get(Statistic.API_USER_SEARCH_, post=json.dumps(users), content_type="application/json")
-        data = json.loads(page)
-        jids = [data.get(user) for user in users]
-
         with PoolExecutor(max_workers=8) as executor:
-            profiles = executor.map(fetch_profile, jids, users)
+            profiles = executor.map(fetch_profile, users)
             for user, (data, history) in zip(users, profiles):
                 if pbar:
                     pbar.update()
-                if not data:
-                    if data is None:
-                        yield {"delete": True}
-                    else:
-                        yield {"skip": True}
+                if data is None:
+                    yield {"skip": True, "delta": timedelta(days=1)}
                     continue
-                assert user.lower() == data["username"].lower()
 
                 ret = {"info": data, "canonical_key": data["username"]}
                 if user != data["username"]:
@@ -229,7 +231,7 @@ class Statistic(BaseModule):
                         slug = history["contestsMap"][contest["contestJid"]]["slug"]
                         url = f"https://tlx.toki.id/contests/{slug}"
                         update = contest_addition_update.setdefault(url, collections.OrderedDict())
-                        if contest["rating"]:
+                        if contest.get("rating"):
                             rating = contest["rating"]["publicRating"]
                             if last_rating is not None:
                                 update["old_rating"] = last_rating

@@ -4,11 +4,12 @@ import json
 import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor as PoolExecutor
+from datetime import timedelta
 
 from clist.templatetags.extras import normalize_field
 from logify.live import tqdm
 from ranking.management.modules.common import REQ, BaseModule
-from ranking.management.modules.excepts import ExceptionParseStandings
+from ranking.management.modules.excepts import ExceptionParseStandings, FailOnGetResponse
 from utils.ratelimiter import RateLimiter
 
 
@@ -169,20 +170,7 @@ query GetScoreboard($id: ID!, $first: Int, $offset: Int) {
             if account.info.get("is_team") or account.info.get("_no_profile_url"):
                 return False
 
-            info = {}
-            return_data = {"info": info}
-            if account.name or re.match(r"^[a-z0-9]{26}$", account.key):
-                member_id = account.key
-            else:
-                url = resource.profile_url.format(**account.dict_with_info())
-                page = REQ.get(url)
-                match = re.search(r'typename\\":\\"CommunityMember\\",\\"id\\":\\"(?P<id>[^"]+)\\"', page)
-                if not match:
-                    return False
-                member_id = match.group("id")
-                if member_id != account.key:
-                    return_data["rename"] = member_id
-
+            # The member query accepts both nicknames and permanent member IDs.
             profile_query = """
 query Profile($id: ID!) {
   member(id: $id) {
@@ -198,21 +186,33 @@ query Profile($id: ID!) {
   }
 }
             """
-            data = {"query": profile_query, "variables": {"id": member_id}}
-            data = REQ.get(Statistic.API_URL, post=json.dumps(data), return_json=True)
+            data = {"query": profile_query, "variables": {"id": user}}
+            try:
+                data = REQ.get(Statistic.API_URL, post=json.dumps(data), return_json=True)
+            except FailOnGetResponse as e:
+                if e.code == 404:
+                    return {"skip": True, "delta": timedelta(days=1)}
+                raise
             for error in data.get("errors", []):
                 if error.get("extensions", {}).get("code") == "NOT_FOUND":
-                    return None
+                    # A missing nickname may have changed since the contest.
+                    return None if re.fullmatch(r"[a-z0-9]{26}", user) else False
             data = data["data"]["member"]
-            if canonical_key := data.pop("id", None):
-                return_data["canonical_key"] = canonical_key
-                if canonical_key != account.key:
-                    return_data["rename"] = canonical_key
-            account_data = data.pop("account")
+            if not data or not (member_id := data.pop("id", None)):
+                return False
+            account_data = data.pop("account", None)
+            if not account_data or not (nickname := account_data.pop("nickname", None)):
+                return False
+
+            info = {"name": nickname}
+            return_data = {"info": info, "canonical_key": member_id}
+            if member_id != user:
+                if nickname.lower() != user.lower():
+                    return False
+                return_data["rename"] = member_id
             country = account_data.pop("country")
             if country:
                 info["country"] = country["name"]
-            info["name"] = account_data.pop("nickname")
             if full_name := account_data.pop("name"):
                 info["full_name"] = full_name
             picture = data.pop("picture")

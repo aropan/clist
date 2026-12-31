@@ -3,8 +3,9 @@ import copy
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor as PoolExecutor
+from datetime import timedelta
 from time import sleep
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 from clist.templatetags.extras import as_number, get_item, get_problem_key
 from logify.live import tqdm
@@ -453,7 +454,7 @@ class Statistic(BaseModule):
     def get_users_infos(users, resource, accounts, pbar=None):
         @RateLimiter(max_calls=Statistic.MAX_WORKERS, period=1)
         def fetch_profile(user):
-            url = urljoin(resource.url, f"/rest/contests/master/hackers/{user}/profile")
+            url = urljoin(resource.url, f"/rest/contests/master/hackers/{quote(user, safe='')}/profile")
             try:
                 page = Statistic.get(url)
             except FailOnGetResponse as e:
@@ -467,9 +468,16 @@ class Statistic(BaseModule):
                 return None
             data = data["model"]
 
-            url = urljoin(resource.url, f"/rest/hackers/{user}/rating_histories_elo")
-            page = Statistic.get(url)
-            data["ratings"] = json.loads(page)["models"]
+            username = quote(data["username"], safe="")
+            url = urljoin(resource.url, f"/rest/hackers/{username}/rating_histories_elo")
+            try:
+                page = Statistic.get(url)
+            except FailOnGetResponse as e:
+                if e.code != 404:
+                    raise
+                data["ratings"] = None
+            else:
+                data["ratings"] = json.loads(page)["models"]
             return data
 
         with PoolExecutor(max_workers=Statistic.MAX_WORKERS) as executor:
@@ -509,7 +517,9 @@ class Statistic(BaseModule):
                 contest_addition_update = {}
 
                 ratings = data.pop("ratings", None)
-                if ratings:
+                if ratings is None:
+                    info["delta"] = timedelta(days=1)
+                elif ratings:
                     for category in ratings:
                         last_rating = None
                         for rating in category["events"]:
@@ -535,15 +545,13 @@ class Statistic(BaseModule):
 
                 info["extra"] = data
 
-                ret = {
-                    "info": info,
-                    "canonical_key": data["username"],
-                    "contest_addition_update_params": {
+                ret = {"info": info, "canonical_key": data["username"]}
+                if contest_addition_update:
+                    ret["contest_addition_update_params"] = {
                         "update": contest_addition_update,
                         "by": "title",
                         "clear_rating_change": True,
-                    },
-                }
+                    }
 
                 if user != data["username"]:
                     ret["rename"] = data["username"]
