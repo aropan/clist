@@ -108,6 +108,21 @@ class RequestLimitsTest(SimpleTestCase):
         assert body.closed
         assert self.req.opener.open.call_count == 2
 
+    def test_http_failure_message_omits_credentials_query_and_body(self):
+        url = "https://user:password@judge.example/standings?token=private&page=2#fragment"
+        for with_curl in (False, True):
+            body = CachedResponse(b"forbidden", url, code=403)
+            self.req.opener.open = Mock(side_effect=HTTPError(url, 403, "Forbidden", {}, body))
+            with (
+                self.subTest(with_curl=with_curl),
+                patch("utils.requester.curl_response", return_value=body),
+                pytest.raises(FailOnGetResponse) as error,
+            ):
+                self.req.get(url, with_curl=with_curl, n_attempts=1)
+            assert str(error.value) == f"FailOnGetResponse: HTTP 403 for {URL}"
+            assert error.value.url == url
+            assert error.value.response == "forbidden"
+
     def test_curl_transfer_failure_can_retry_by_http_status(self):
         self.req.max_wire_bytes = 6
         for exit_code, protocol, status in ((56, "1.1", 429), (92, "2", 429), (22, "2", 404), (18, "1.1", 200)):

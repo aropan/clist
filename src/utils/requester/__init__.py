@@ -67,11 +67,14 @@ logging.getLogger("chardet.charsetprober").setLevel(logging.INFO)
 logger = logging.getLogger("utils.requester")
 
 
-def redact_url(url):
+def redact_url(url, *, include_query=True):
     if not url:
         return url
     try:
         parsed = urllib.parse.urlsplit(str(url))
+        parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], fragment="")
+        if not include_query:
+            return parsed._replace(query="").geturl()
         query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
         query = [
             (
@@ -82,9 +85,9 @@ def redact_url(url):
             )
             for key, value in query
         ]
-        return urllib.parse.urlunsplit((*parsed[:3], urllib.parse.urlencode(query), parsed.fragment))
+        return parsed._replace(query=urllib.parse.urlencode(query)).geturl()
     except ValueError:
-        return str(url)
+        return "<redacted>"
 
 
 def redact_headers(headers):
@@ -120,6 +123,14 @@ class ProxyLimitReached(BaseException):
 
 
 class FailOnGetResponse(BaseException):
+    def __str__(self):
+        if not self.args or self.code is None:
+            return super().__str__()
+        message = f"{type(self).__name__}: HTTP {self.code}"
+        if self.url:
+            message += f" for {redact_url(self.url, include_query=False)}"
+        return message
+
     @property
     def code(self):
         return getattr(self.args[0], "code", None)

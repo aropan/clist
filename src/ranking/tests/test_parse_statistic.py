@@ -896,8 +896,10 @@ class ParseStatisticConcurrencyTest(StandingsFixture, TestCase):
             events.append(tag_parser_event(event, hint).get("tags", {}))
 
         class Statistic(BaseModule):
+            status = 403
+
             def get_standings(self, **kwargs):
-                raise FailOnGetResponse(HTTPError("https://example.org", 403, "Forbidden", {}, None))
+                raise FailOnGetResponse(HTTPError("https://example.org", self.status, "Error", {}, None))
 
             @staticmethod
             def get_users_infos(**kwargs):
@@ -912,20 +914,27 @@ class ParseStatisticConcurrencyTest(StandingsFixture, TestCase):
         )
         with sentry_sdk.isolation_scope() as scope:
             scope.set_client(client)
+            with self.assertLogs("ranking.parse.statistic", level=logging.WARNING) as warnings:
+                self.run_with_plugin(Statistic)
+            assert [record.levelno for record in warnings.records] == [logging.WARNING]
+            assert "HTTP 403" in warnings.output[0]
+            Statistic.status = 500
             self.run_with_plugin(Statistic)
             with mock.patch.object(Resource, "plugin", SimpleNamespace(Statistic=Statistic)):
                 call_command("parse_accounts_infos", resources=[self.resource.host], all=True, stdout=io.StringIO())
             sentry_sdk.capture_message("outside the parser")
         assert events == [
-            {"command": "parse_statistic", "resource": self.resource.host, "http_status": "403"},
+            {"command": "parse_statistic", "resource": self.resource.host, "http_status": "500"},
             {"command": "parse_accounts_infos", "resource": self.resource.host},
             {},
         ]
-        standings, accounts = logs
+        standings, failed, accounts = logs
         assert f"resource={self.resource.host} contest_id={self.contest.pk} " in standings["body"]
         assert standings["attributes"]["http_status"] == 403
         assert standings["attributes"]["stage"] == "get_standings"
         assert standings["severity_text"] == "warn"
+        assert failed["attributes"]["http_status"] == 500
+        assert failed["severity_text"] == "error"
         assert "contest_id=" not in accounts["body"]
         assert accounts["attributes"]["resource"] == self.resource.host
         assert accounts["attributes"]["error_type"] == "ValueError"

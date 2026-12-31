@@ -3263,13 +3263,14 @@ class Command(BaseCommand):
             except Exception as e:
                 event_status = EventStatus.FAILED
                 parse_result.status = EventStatus.WARNING
-                if isinstance(e, FailOnGetResponse) and e.code in {403}:
+                if isinstance(e, FailOnGetResponse) and e.code == 403:
                     event_status = EventStatus.WARNING
                 exception_error = str(e)
                 result_fields.update(stage=stage, error_type=type(e).__name__, http_status=parser_http_status(e))
-                error_counter[str(e)] += 1
+                error_counter[exception_error] += 1
                 self.logger.debug(colored_format_exc())
-                self.logger.error(f"parse_statistic exception: {e}")
+                log = self.logger.warning if event_status == EventStatus.WARNING else self.logger.error
+                log(f"parse_statistic exception: {exception_error}")
                 has_error = True
                 if stop_on_error:
                     print(colored_format_exc())
