@@ -17,19 +17,14 @@ function reload_standings(delay) {
 function color_by_group_score(attr = "data-result") {
   var prev = null;
   var idx = 0;
-  $("table.standings tr[data-result]").each(function (e) {
-    var node = $(this);
-    node.removeClass("odd");
-    node.removeClass("even");
-    node.removeClass("parity-border");
-    var result = node.attr(attr);
+  $("table.standings tr[data-result]").each(function () {
+    const result = this.getAttribute(attr);
+    this.classList.toggle("parity-border", prev != null && result != prev);
     if (result != prev) {
       idx = 1 - idx;
-      if (prev != null) {
-        node.addClass("parity-border");
-      }
     }
-    node.addClass(idx ? "odd" : "even");
+    this.classList.toggle("odd", idx === 1);
+    this.classList.toggle("even", idx === 0);
     prev = result;
   });
 }
@@ -934,7 +929,6 @@ function set_timeline(percent = null, duration = null, scroll_to_element = null)
     color_by_group_score("data-score");
     $(".accepted-switcher").click(switcher_click);
 
-    bind_starring();
     restarred();
 
     clear_tooltip();
@@ -1291,7 +1285,80 @@ function clear_extra_info_timeline() {
   update_table_sticky();
 }
 
+$(() => {
+  const row = $(".standings-remainder");
+  if (!row.length) {
+    return;
+  }
+  const link = row.find("a");
+  const loading = row.find("span");
+  const isPending = () => row.data("request")?.state() === "pending";
+
+  function appendRows(fragment, status) {
+    // Keep the loading row until the fragment is valid so Timeline still requests the full table.
+    const next = $(fragment);
+    const rows = $("table.standings tr.stat-cell").add(next.filter("tr.stat-cell")).not(".floating");
+    const ids = new Set(Array.from(rows, (tr) => tr.dataset.statisticId));
+    if (status === "nocontent" || ids.size !== rows.length) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("standings_paging", "1");
+      window.location.replace(url);
+      return;
+    }
+    row.replaceWith(next);
+    toggle_tooltip();
+    resize_window();
+  }
+
+  function showRetry() {
+    if (isPending()) {
+      return;
+    }
+    row[0].hidden = false;
+    loading.prop("hidden", true);
+    link.show();
+  }
+
+  function loadRemainder() {
+    if (!row[0].isConnected || row[0].hidden || isPending()) {
+      return;
+    }
+    link.hide();
+    loading.prop("hidden", false);
+    const request = $.get(link.attr("href"), { querystring_key: "standings_paging" });
+    row.data("request", request);
+    request.done(appendRows).fail(showRetry);
+  }
+
+  link.on("click", (event) => {
+    event.preventDefault();
+    loadRemainder();
+  });
+  window.navigation?.addEventListener("navigateerror", showRetry);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      row[0].hidden = false;
+      loadRemainder();
+    }
+  });
+  requestAnimationFrame(() => requestAnimationFrame(loadRemainder));
+});
+
 function show_timeline() {
+  const remainder = $(".standings-remainder");
+  const hasPinnedUpsolving = $(".standings .pinned-upsolving").length > 0;
+  if (remainder.length || hasPinnedUpsolving) {
+    remainder.data("request")?.abort();
+    const url = new URL(window.location.href);
+    url.searchParams.set("timeline", "show");
+    if (hasPinnedUpsolving) {
+      url.searchParams.set("standings_paging", "1");
+    }
+    // assign() can fire navigateerror for a previous navigation and reveal the retry link.
+    window.location.assign(url);
+    remainder.prop("hidden", true);
+    return;
+  }
   $("#timeline-buttons").toggleClass("hidden");
   $("#timeline").show();
   $(".standings .endless_container").remove();
@@ -1558,13 +1625,18 @@ function starring() {
   restarred();
 }
 
-function bind_starring() {
-  $(".stat-cell .star").unbind("click").click(starring);
+function update_floating_rows() {
+  $("tr.stat-cell.floating").each(function () {
+    const row = $(`tr.stat-cell[data-statistic-id="${this.dataset.statisticId}"]:not(.floating)`);
+    if (row.length) {
+      $(this).remove();
+    } else {
+      $(this).removeClass("hidden");
+    }
+  });
 }
 
 function apply_starring() {
-  bind_starring();
-
   var starred = Cookies.get("starred", { path: starred_cookie_path });
   starred = !starred ? [] : starred.split(",");
   starred.forEach((element) => {
@@ -1577,6 +1649,8 @@ function apply_starring() {
 }
 
 $(() => {
+  $("table.standings").on("click", ".stat-cell .star", starring);
+
   $("#unstar_unpin").click(() => {
     $(".stat-cell.starred .star").click();
     Cookies.remove("starred", { path: starred_cookie_path });
@@ -1897,19 +1971,20 @@ $(() => {
  */
 
 $(() => {
-  $(".drop-zone").on("dragover", function (e) {
+  const standings = $("table.standings");
+  standings.on("dragover", ".drop-zone", function (e) {
     e.preventDefault();
     e.stopPropagation();
     $(this).addClass("dragover");
   });
 
-  $(".drop-zone").on("dragleave", function (e) {
+  standings.on("dragleave", ".drop-zone", function (e) {
     e.preventDefault();
     e.stopPropagation();
     $(this).removeClass("dragover");
   });
 
-  $(".drop-zone").on("drop", function (e) {
+  standings.on("drop", ".drop-zone", function (e) {
     e.preventDefault();
     e.stopPropagation();
     $(this).removeClass("dragover");

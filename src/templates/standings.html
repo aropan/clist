@@ -261,7 +261,7 @@
 
   {% if charts %}
     {% include "standings_charts.html" with charts=charts %}
-  {% elif statistics.distinct.exists %}
+  {% elif has_statistics %}
     {% if not groupby or groupby == 'none' %}
 
     {% if contest.resource.info.standings.style %}
@@ -458,7 +458,7 @@
 {% endif %}
 
 {% if with_table_inner_scroll %}
-<script>$(window).resize(update_table_sticky)</script>
+<script>$(update_table_sticky); $(window).resize(update_table_sticky)</script>
 {% endif %}
 
 {% endblock %}

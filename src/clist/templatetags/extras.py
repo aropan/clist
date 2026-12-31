@@ -629,7 +629,20 @@ def get_country_code(name):
     if name is None:
         return name
     name = str(name)
+    if not name:
+        return ""
     return countries.alpha2(name) or countries.by_name(name)
+
+
+@register.simple_tag(takes_context=True)
+def standings_country_code(context, name):
+    if not name:
+        return ""
+    codes = context.get("standings_country_codes", {})
+    name = str(name)
+    if name not in codes:
+        codes[name] = get_country_code(name)
+    return codes[name]
 
 
 @register.filter
@@ -1968,14 +1981,12 @@ def submissions_timeline(contest):
     if not contest.has_submissions:
         return False
     ret = {}
-    for submission in contest.submissions.order_by("contest_time"):
-        d = ret.setdefault(str(submission.statistic_id), {})
-        d = d.setdefault(submission.problem_index, [])
-        d.append([
-            int(submission.contest_time.total_seconds()),
-            submission.current_result,
-            submission.current_attempt,
-        ])
+    submissions = contest.submissions.order_by("contest_time").values_list(
+        "statistic_id", "problem_key", "problem_short", "contest_time", "current_result", "current_attempt"
+    )
+    for statistic_id, key, short, time, result, attempt in submissions:
+        problems = ret.setdefault(str(statistic_id), {})
+        problems.setdefault(key or short, []).append([int(time.total_seconds()), result, attempt])
     return ret
 
 
@@ -2186,9 +2197,9 @@ def standings_statistic_problem_attributes(context):
     contest = context["contest"]
     statistic = context["statistic"]
     my_stat = getattr(statistic, "my_stat", None)
-    problem = get_default_dict(context["problem"], "")
-    key = get_problem_short(problem)
-    full_score = problem["full_score"]
+    problem = context["problem"]
+    key = context["key"] if "key" in context else get_problem_short(problem)
+    full_score = problem.get("full_score", "")
     result = get_default_dict(context["stat"], "")
     division = context.get("division")
     with_first = allow_first(division, problem, result)
@@ -2220,7 +2231,7 @@ def standings_statistic_problem_attributes(context):
         attrs += f' data-result="{html.escape(str(result["result"]))}"'
         attrs += f' data-penalty="{html.escape(str(result["time"]))}"'
 
-        problem_sec = problem["time_in_seconds"]
+        problem_sec = problem.get("time_in_seconds")
         result_sec = result["time_in_seconds"]
         penalty_in_seconds = problem_sec if problem_sec and contest.is_stage() else result_sec
         attrs += f' data-penalty-in-seconds="{html.escape(str(penalty_in_seconds))}"'
@@ -2282,15 +2293,14 @@ def format_upsolving_icon(upsolving_stat):
 @register.simple_tag(takes_context=True)
 def standings_statistic_problem_detail(context, small, stat=None, scoreformat_cache=None):
     upsolving_small = small
-    stat = get_default_dict(stat or context["stat"], "")
+    stat = stat or context["stat"] or {}
     result_html = []
     has_failed_verdict = stat_has_failed_verdict(stat)
 
     if small:
         result_html.append('<small class="text-muted">')
     else:
-        subscores = stat["subscores"]
-        if subscores:
+        if subscores := stat.get("subscores"):
             result_html.append("<div>")
             for i, subscore in enumerate(subscores):
                 if not isinstance(subscore, dict):
@@ -2307,26 +2317,26 @@ def standings_statistic_problem_detail(context, small, stat=None, scoreformat_ca
             if full_verdict:
                 verdict_text = html.escape(str(full_verdict))
             else:
-                verdict_text = format_verdict(stat["verdict"], stat["test"])
+                verdict_text = format_verdict(stat["verdict"], stat.get("test"))
             result_html.append(f'<div class="rej">{verdict_text}</div>')
-        if result_rank := stat["result_rank"]:
+        if result_rank := stat.get("result_rank"):
             result_html.append(f"<div>Rank: {html.escape(str(result_rank))}</div>")
 
     result_html.append('<div class="nowrap">')
 
-    stat_status = stat["status"]
-    stat_time = stat["time"]
-    stat_result = stat["result"]
-    stat_extra_score = stat["extra_score"]
-    stat_penalty = stat["penalty"]
-    stat_time_rank = stat["time_rank"]
-    stat_attempt = stat["attempt"]
-    stat_status_tag = stat["status_tag"]
-    stat_delta_time = stat["delta_time"]
-    stat_virtual_start_ts = stat["virtual_start_ts"]
-    stat_best_score = stat["best_score"]
-    stat_language = stat["language"]
-    stat_upsolving = stat["upsolving"]
+    stat_status = stat.get("status")
+    stat_time = stat.get("time")
+    stat_result = stat.get("result")
+    stat_extra_score = stat.get("extra_score")
+    stat_penalty = stat.get("penalty")
+    stat_time_rank = stat.get("time_rank")
+    stat_attempt = stat.get("attempt")
+    stat_status_tag = stat.get("status_tag")
+    stat_delta_time = stat.get("delta_time")
+    stat_virtual_start_ts = stat.get("virtual_start_ts")
+    stat_best_score = stat.get("best_score")
+    stat_language = stat.get("language")
+    stat_upsolving = stat.get("upsolving")
 
     without_score = not stat_result and not stat_extra_score
     status_and_time_cond = (stat_status and stat_time) and ((without_score and context.get("with_detail")) or not small)
@@ -2353,7 +2363,7 @@ def standings_statistic_problem_detail(context, small, stat=None, scoreformat_ca
     elif failed_verdict_cond:
         full_verdict = stat.get("verdict_full")
         title = f' title="{html.escape(str(full_verdict))}" data-toggle="tooltip"' if full_verdict else ""
-        result_html.append(f"<span{title}>{format_verdict(stat['verdict'], stat['test'])}</span>")
+        result_html.append(f"<span{title}>{format_verdict(stat['verdict'], stat.get('test'))}</span>")
     elif virtual_start_cond:
         time_passed = has_passed_since_timestamp(stat_virtual_start_ts)
         countdown_str = countdown(time_passed)
@@ -2464,6 +2474,15 @@ def profile_statistic_values(context):
 
 
 @register.simple_tag(takes_context=True)
+def standings_columns(context, resource):
+    statistic_fields = context.get("statistic_fields", ())
+    return [
+        (field, get_rating_predicition_field(field), field in statistic_fields, field in resource.RATING_FIELDS)
+        for field in context["fields"]
+    ]
+
+
+@register.simple_tag(takes_context=True)
 def standings_column_values(context, addition):
     if (not context.get("fields") and not context.get("field_instead_key")) or can_view_standings_solution(
         context, standings_result_contest(context)
@@ -2487,7 +2506,9 @@ def standings_statistic_problem(context, scoreformat_cache=None):
     standings_options = context.get("standings_options")
     fields_to_select = context.get("fields_to_select")
     with_result_name = context.get("with_result_name")
-    languages = get_list(request.GET, "languages")
+    languages = context.get("standings_languages")
+    if languages is None:
+        languages = get_list(request.GET, "languages")
 
     is_upsolving = context.get("with_upsolving") and not is_solved(stat) and is_upsolved(stat)
     if is_upsolving:
@@ -2665,14 +2686,15 @@ def standings_statistic_problem(context, scoreformat_cache=None):
             standings_statistic_problem_detail(context, small=True, stat=stat, scoreformat_cache=scoreformat_cache)
         )
 
-    languages = get_list(request.GET, "languages")
     if stat.get("language") and languages:
         lang_class = "text-muted" if languages and stat["language"] not in languages and "any" not in languages else ""
         html_parts.append(
             f'<small class="{lang_class}"><div class="language">{html.escape(str(stat["language"]))}</div></small>'
         )
 
-    verdicts = get_list(request.GET, "verdicts")
+    verdicts = context.get("standings_verdicts")
+    if verdicts is None:
+        verdicts = get_list(request.GET, "verdicts")
     if stat.get("verdict") and verdicts:
         verdict_class = "text-muted" if verdicts and stat["verdict"] not in verdicts and "any" not in verdicts else ""
         html_parts.append(
@@ -2685,27 +2707,26 @@ def standings_statistic_problem(context, scoreformat_cache=None):
     return mark_safe(" ".join(html_parts))
 
 
+@register.simple_tag
+def standings_problem_columns(problems):
+    return [(get_problem_short(problem), problem) for problem in problems]
+
+
 @register.simple_tag(takes_context=True)
 def standings_statistic_problems(context):
-    problems = context["problems"]
-    addition = context["addition"]
-    addition_problems = addition.get("problems", {})
-    tag = "td"
+    # Resolve the template context once per row and keep cell variables local.
+    context = context.flatten()
+    addition_problems = context["addition"].get("problems", {})
     scoreformat_cache = context.get("standings_scoreformat_cache")
 
     html_parts = []
-    for problem in problems:
-        key = get_problem_short(problem)
-        stat = addition_problems.get(key)
+    for key, problem in context["problem_columns"]:
         context["problem"] = problem
         context["key"] = key
-        context["stat"] = stat
+        context["stat"] = addition_problems.get(key)
         attributes = standings_statistic_problem_attributes(context)
         content = standings_statistic_problem(context, scoreformat_cache=scoreformat_cache)
-        html_parts.append(f"<{tag} {attributes}>{content}</{tag}>")
-        del context["problem"]
-        del context["key"]
-        del context["stat"]
+        html_parts.append(f"<td {attributes}>{content}</td>")
 
     return mark_safe("\n".join(html_parts))
 

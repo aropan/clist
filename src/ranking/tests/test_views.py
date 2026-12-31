@@ -16,7 +16,7 @@ from guardian.shortcuts import assign_perm
 
 from clist.models import Contest, Resource
 from ranking.enums import AccountType
-from ranking.models import Account, Statistics, VirtualStart
+from ranking.models import Account, Stage, Statistics, VirtualStart
 from ranking.views import (
     _get_standings_row,
     get_standings_account_type,
@@ -331,6 +331,11 @@ class MixedTeamStandingsTest(TestCase):
         self.contest.save(update_fields=["info"])
         self.assert_rendered_rows()
 
+    def test_highlight_keeps_one_row_per_team(self):
+        self.contest.info["standings"] = {"n_highlight": 2}
+        self.contest.save(update_fields=["info"])
+        self.assert_rendered_rows()
+
     @override_settings(STANDINGS_SMALL_N_STATISTICS=0)
     def test_forced_grouping_keeps_tied_individuals_and_supports_find_me(self):
         self.assert_rendered_rows(find_me=self.bob.pk)
@@ -544,6 +549,129 @@ class StandingsRowTest(TestCase):
                 )
             )
         cls.alice, cls.bob, cls.carol = statistics
+
+    def create_upsolving(self, key):
+        return Statistics.objects.create(
+            account=Account.objects.create(resource=self.resource, key=key),
+            contest=self.contest,
+            resource=self.resource,
+            skip_in_stats=True,
+            solving=0,
+            addition={"problems": {"A": {"upsolving": {"result": "+"}}}},
+        )
+
+    def test_find_me_pins_only_visible_upsolving_without_ownership(self):
+        self.contest.n_statistics = 3
+        self.contest.save(update_fields=["n_statistics"])
+        target = self.create_upsolving("dave")
+        url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+        response = self.client.get(url, {"find_me": target.pk})
+        rows = BeautifulSoup(response.content, "html.parser").select("tr.stat-cell")
+        assert [int(row["data-statistic-id"]) for row in rows] == [self.alice.pk, self.bob.pk, self.carol.pk, target.pk]
+        assert {"starred", "find-me-row"} <= set(rows[-1]["class"])
+        assert "my-stat" not in rows[-1]["class"]
+
+        response = self.client.get(url, {"find_me": target.pk, "search": "alice"})
+        self.assertContains(response, f'data-statistic-id="{self.alice.pk}"')
+        self.assertNotContains(response, f'data-statistic-id="{target.pk}"')
+
+    def create_tied_statistics(self):
+        self.contest.n_statistics = 66
+        self.contest.info = {"fields": ["penalty"]}
+        self.contest.save(update_fields=["n_statistics", "info"])
+        accounts = Account.objects.bulk_create([Account(resource=self.resource, key=f"tied{i}") for i in range(63)])
+        return Statistics.objects.bulk_create([
+            Statistics(contest=self.contest, resource=self.resource, account=a, place_as_int=2, solving=90, penalty=0)
+            for a in accounts
+        ])
+
+    def test_stage_timeline_loads_all_rows_without_attempt_times(self):
+        self.create_tied_statistics()
+        self.contest.kind = "stage"
+        self.contest.save(update_fields=["kind"])
+        Stage.objects.create(contest=self.contest)
+        self.contest.statistics_set.update(addition={"problems": {"A": {"result": "-"}}})
+
+        url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+        response = self.client.get(url, {"timeline": "show"})
+        assert response.context["timeline"] == "show"
+        self.assertContains(response, 'data-statistic-id="', count=self.contest.n_statistics)
+
+    def test_pagination_with_multiple_accounts(self):
+        self.create_tied_statistics()
+        target = self.create_upsolving("dave")
+        user = get_user_model().objects.create_user(username="viewer")
+        coder = Coder.objects.create(user=user, username=user.username)
+        self.alice.account.coders.add(coder)
+        target.account.coders.add(coder)
+        self.client.force_login(user)
+        url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+
+        first = BeautifulSoup(self.client.get(url).content, "html.parser")
+        assert len(first.select(".standings-remainder a")) == 1
+        response = self.client.get(url, {"find_me": target.pk})
+        page = BeautifulSoup(response.content, "html.parser")
+        assert len(page.select(".endless_more")) == 1
+        rows = page.select(f'tr.find-me-row.my-stat[data-statistic-id="{target.pk}"]')
+        assert len(rows) == 1
+        assert "pinned-upsolving" in rows[0]["class"]
+
+    def standings_fragment(self, link):
+        return self.client.get(f"{link}&querystring_key=standings_paging", HTTP_X_REQUESTED_WITH="XMLHttpRequest")
+
+    def test_remainder_detects_a_shift_without_duplicate_rows(self):
+        tied = self.create_tied_statistics()
+        url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+        first = BeautifulSoup(self.client.get(url, {"search": "score:90"}).content, "html.parser")
+        link = first.select_one(".standings-remainder a")["href"]
+
+        # A row leaves the first 50 and another enters at the end of the filtered table.
+        Statistics.objects.filter(pk=tied[0].pk).update(solving=0)
+        Statistics.objects.filter(pk=self.alice.pk).update(solving=90, place_as_int=3)
+        assert self.standings_fragment(link).status_code == 204
+
+        # Moving a later row to the front restores the original 50th row.
+        Statistics.objects.filter(pk=tied[-1].pk).update(place_as_int=1)
+        assert self.standings_fragment(link).status_code == 204
+
+    def test_stale_remainder_does_not_repeat_first_page(self):
+        self.create_tied_statistics()
+        url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+        first = BeautifulSoup(self.client.get(url).content, "html.parser")
+        link = first.select_one(".standings-remainder a")["href"]
+
+        self.contest.info["problems"] = [{"short": "A"}]
+        self.contest.save(update_fields=["info"])
+        assert self.standings_fragment(link).status_code == 204
+
+        del self.contest.info["problems"]
+        self.contest.n_statistics = 501
+        self.contest.save(update_fields=["info", "n_statistics"])
+        assert self.standings_fragment(link).status_code == 204
+
+    def test_pagination_across_tied_places_and_upsolving(self):
+        tied = self.create_tied_statistics()
+        unplaced = [self.create_upsolving(key) for key in ("dave", "eve")]
+        url = reverse("ranking:standings_by_id", args=[self.contest.pk])
+
+        first = BeautifulSoup(self.client.get(url, {"search": "regex:.*"}).content, "html.parser")
+        link = first.select_one(".standings-remainder a")["href"]
+        rest = BeautifulSoup(self.standings_fragment(link).content, "html.parser")
+        link = rest.select_one(".endless_more")["href"]
+        assert "standings_paging=2" in link
+        more = BeautifulSoup(self.standings_fragment(link).content, "html.parser")
+        rows = [part.select("tr.stat-cell") for part in (first, rest, more)]
+        assert list(map(len, rows)) == [50, 16, 2]
+        expected = [self.bob, self.alice, self.carol, *tied, *unplaced]
+        for i, row in enumerate(rows[0] + rows[1] + rows[2], 1):
+            assert int(row["data-statistic-id"]) == expected[i - 1].pk
+            assert f"({i})" in row.select_one(".place-cell").text
+
+        # After a 204 or a Cloudflare challenge, only upsolving should require another request.
+        for params in ({"standings_paging": 1}, {"__cf_chk__": ""}):
+            retry = self.client.get(url, params)
+            assert not retry.context["paginate_on_scroll"]
+            self.assertContains(retry, 'data-statistic-id="', count=self.contest.n_statistics)
 
     def test_submission_identifiers_round_trip_as_data_and_link_text(self):
         standings_url = reverse("ranking:standings_by_id", args=[self.contest.pk])

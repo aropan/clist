@@ -1037,24 +1037,23 @@ function show_field_to_input(event, element, field_id) {
  */
 
 function restarred() {
-  var total_height = 0;
-  var selector = ".starred";
+  const rows = $(".starred");
+  if (!rows.length) {
+    return;
+  }
+  const heights = rows.map((_, row) => $(row).height()).get();
+  const total_height = heights.reduce((total, height) => total + height, 0);
   var thead_height = $("#table-inner-scroll thead").height() || 0;
   var offset_height = 0;
-  var total_count = 0;
-  $(selector)
-    .each(function () {
-      total_height += $(this).height();
-      total_count += 1;
-    })
+  rows
     .each(function (index) {
       var el = $(this);
       var selection = $.browser.firefox ? el.find("td") : el;
       selection.css({
         top: offset_height + thead_height - index,
-        bottom: total_height - offset_height - el.height() - (total_count - index + 1),
+        bottom: total_height - offset_height - heights[index] - (rows.length - index + 1),
       });
-      offset_height += el.height();
+      offset_height += heights[index];
     })
     .css("z-index", "");
 }
@@ -1214,18 +1213,14 @@ function update_table_tr_hover() {
 }
 
 function update_table_sticky() {
-  $("tr.header-problems").css("top", $("tr.header-row:first").height());
-
-  var width = 0;
-  var seen = [];
-  $("tr .sticky-column").each(function () {
-    var column = $(this).attr("data-sticky-column");
-    if (seen[column]) {
-      return;
-    }
-    seen[column] = true;
-    $("tr ." + column).css("left", width);
-    width += $(this).outerWidth();
+  const headerHeight = $("tr.header-row:first").height();
+  const columns = $("th.sticky-column");
+  const widths = columns.map((_, column) => $(column).outerWidth()).get();
+  $("tr.header-problems").css("top", headerHeight);
+  let left = 0;
+  columns.each(function (index) {
+    $("tr ." + this.dataset.stickyColumn).css("left", left);
+    left += widths[index];
   });
 
   update_table_sticky_side("left");
@@ -1332,7 +1327,7 @@ $(() => {
       var url = new URL(window.location.href);
       if (!url.searchParams.has("__cf_chk__")) {
         url.searchParams.set("__cf_chk__", "");
-        window.location.href = url.href;
+        window.location.replace(url.href);
       }
     }
   });

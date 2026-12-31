@@ -1,13 +1,19 @@
 {% load preload_statistics %}
 
+{% if page_rows is not None %}{% define page_rows as statistics %}{% endif %}
 {% lazy_paginate per_page,per_page_more statistics using 'standings_paging' %}{% get_pages %}
 
-{% with rev=my_statistics_rev|default:False resource=contest.resource %}
+{% with rev=my_statistics_rev|default:False resource=contest.resource start_index=row_offset|default:0|add:pages.current_start_index page_size=statistics|length %}
+{% standings_columns resource as columns %}
+{% standings_problem_columns problems as problem_columns %}
+{% define request.GET|get_list:"languages" as standings_languages %}
+{% define request.GET|get_list:"verdicts" as standings_verdicts %}
 
 {% if not my_statistics or not rev %}
 {% include "standings_paging_previous.html" %}
 {% endif %}
 
+{% if pinned_statistics %}{% define statistics|add:pinned_statistics as statistics %}{% endif %}
 {% preload_statistics statistics resource as preload_statistics_data %}
 {% with statistics_chained=statistics|pass_arg:my_statistics|chain_rev:rev|chain:virtual_start_statistics %}
 {% for statistic in statistics_chained %}
@@ -15,9 +21,9 @@
 {% with statistic_id=statistic.id statistic_my_stat=statistic.my_stat statistic_floating=statistic.floating statistic_virtual_start=statistic.virtual_start %}
 {% with addition=statistic.addition_replacement|default:statistic.addition place=statistic.addition_replacement.place|default:statistic.place|default:unspecified_place %}
 {% standings_column_values addition as column_values %}
-{% if statistic_my_stat and statistic_floating and not rev %}{% include "standings_paging_next.html" %}{% endif %}
+{% if statistic_floating and not rev and forloop.counter0 == page_size %}{% include "standings_paging_next.html" %}{% endif %}
 <tr
-    class="stat-cell {{ statistic_id }}{% if statistic_my_stat %} my-stat info starred{% endif %}{% if statistic_floating %} floating hidden{% endif %}{% if statistic_id == find_me %} find-me-row info starred{% endif %}{% if versus_statistic_id == statistic_id %} success{% endif %}{% if statistic_virtual_start %} info starred virtual-start-statistic{% endif %}"
+    class="stat-cell {{ statistic_id }}{% if statistic_my_stat %} my-stat info starred{% endif %}{% if statistic_floating %} floating hidden{% endif %}{% if statistic_id == find_me %} find-me-row info starred{% if pinned_upsolving %} pinned-upsolving{% endif %}{% endif %}{% if versus_statistic_id == statistic_id %} success{% endif %}{% if statistic_virtual_start %} info starred virtual-start-statistic{% endif %}"
 data-statistic-id="{{ statistic_id }}"
 {% if colored_by_group_score %}data-result="{{ statistic.solving|scoreformat }}"{% endif %}
 {% if addition.hack %}
@@ -39,7 +45,7 @@ data-place="{{ place }}"
     {% endif %}
   >
     {{ place }}
-    {% if with_row_num and not statistic_floating %}({{ forloop.counter0|add:pages.current_start_index }}){% endif %}
+    {% if with_row_num and not statistic_floating %}({{ forloop.counter0|add:start_index }}){% endif %}
     {% if other_contests %}{{ contests_ids|get_item:statistic.contest_id }}{% endif %}
   </td>
   {% endwith %}
@@ -141,16 +147,15 @@ data-place="{{ place }}"
   {% endif %}
 
   {% with advance_url=addition|get_item:"_advance_url" advance_medal=addition|get_item:"_advance_medal" advance_icon=addition|get_item:"_advance_icon" %}
-  {% for field in fields.keys %}
-  {% if field|get_rating_predicition_field %}
-  {% define field|get_rating_predicition_field as predicition_field %}
-  {% define statistic.rating_prediction|get_item:predicition_field as value %}
-  {% elif field in statistic_fields %}
+  {% for field, prediction_field, statistic_field, rating_field in columns %}
+  {% if prediction_field %}
+  {% define statistic.rating_prediction|get_item:prediction_field as value %}
+  {% elif statistic_field %}
   {% define statistic|get_item:field as value %}
   {% else %}
   {% define column_values|get_item:field as value %}
   {% endif %}
-  <td{% if field in resource.RATING_FIELDS %} class="rating-cell"{% else %} class="addition-{{ field }}-cell"{% endif %}>
+  <td{% if rating_field %} class="rating-cell"{% else %} class="addition-{{ field }}-cell"{% endif %}>
     <span{% if field == 'advance' and advance_medal %} class="trophy {{ advance_medal|lower }}-trophy"{% endif %}>
       {% if field == 'advance' and advance_url %}<a href="{{ advance_url|safe_href }}">{% endif %}
       {% if field == 'new_global_rating' and statistic.new_global_rating is not None %}
@@ -177,36 +182,20 @@ data-place="{{ place }}"
   {% comment %} {% endif %} {% endcomment %}
   {% standings_statistic_problems %}
 </tr>
-{% if statistic_my_stat and statistic_floating and rev %}{% include "standings_paging_previous.html" %}{% endif %}
+{% if statistic_floating and rev and forloop.counter == my_statistics|length %}{% include "standings_paging_previous.html" %}{% endif %}
 {% endwith %}
-
-{% if statistic_my_stat %}
-<script>
-  var selector = $('tr.my-stat.floating')
-  if (!$('tr.my-stat:not(.floating)').length) {
-{% if rev %}
-    selector = selector.not(':first')
-{% else %}
-    selector = selector.not(':last')
-{% endif %}
-  }
-  selector.remove()
-  $('tr.my-stat.floating').removeClass('hidden')
-</script>
-{% endif %}
-
 {% endwith %}
 {% endfor %}
 {% endwith %}
 
 {% if not without_pagination %}
 
-{% if not my_statistics or rev %}
+{% if rev or not my_statistics and not pinned_statistics %}
 {% include "standings_paging_next.html" %}
 {% endif %}
 
-{% if with_table_inner_scroll %}
-<script>$(update_table_sticky)</script>
+{% if user.is_authenticated or find_me %}
+<script>update_floating_rows()</script>
 {% endif %}
 
 {% if colored_by_group_score %}

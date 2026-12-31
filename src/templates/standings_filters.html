@@ -153,7 +153,7 @@
         {% if timeline %}
         <input type="hidden" name="timeline" value="{{ request.GET.timeline }}"/>
         {% endif %}
-        <button id="show-timeline" onclick="show_timeline(); update_urls_params({'timeline': ''}); return false" class="btn btn-default btn-sm"{% if disable_switches %} disabled{% endif %}>{% icon_to 'timeline' default='Timeline (T)' %}</button>
+        <button id="show-timeline" onclick="show_timeline(); if (shown_timeline) update_urls_params({'timeline': ''}); return false" class="btn btn-default btn-sm"{% if disable_switches %} disabled{% endif %}>{% icon_to 'timeline' default='Timeline (T)' %}</button>
       </div>
 
       {% if with_virtual_start %}

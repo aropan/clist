@@ -63,7 +63,7 @@
       var charts = []
   {% for field, header in groupby_fields.items %}
   {% if field != "groupby" %}
-  {% with limited_groupby_data=groupby_data|order_by_desc:field|limit:pie_limit_rows_groupby %}
+  {% with limited_groupby_data=groupby_data|dictsortreversed:field|limit:pie_limit_rows_groupby %}
       var ctx = document.getElementById('chart_{{ field }}').getContext('2d');
       var bg_colors = palette('tol-rainbow', {{ num_rows_groupby }}).map(function(hex) { return '#' + hex; })
 

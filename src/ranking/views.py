@@ -18,7 +18,14 @@ from django.db import connections, models
 from django.db.models import Avg, Case, Count, Exists, F, OuterRef, Prefetch, Q, Subquery, Value, When
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Cast, window
-from django.http import HttpRequest, HttpResponseBadRequest, HttpResponseForbidden, HttpResponseNotFound, JsonResponse
+from django.http import (
+    HttpRequest,
+    HttpResponse,
+    HttpResponseBadRequest,
+    HttpResponseForbidden,
+    HttpResponseNotFound,
+    JsonResponse,
+)
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import get_template
 from django.urls import reverse
@@ -79,6 +86,8 @@ from utils.mathutils import max_with_none, min_with_none
 from utils.regex import get_iregex_filter
 from utils.requester import ExternalRequestError
 from utils.timetools import parse_datetime
+
+STANDINGS_INITIAL_ROWS = 50
 
 
 @page_template("standings_list_paging.html")
@@ -323,6 +332,8 @@ def _standings_highlight(contest, statistics, options):
     ret = {}
     data_1st_u = options.get("1st_u")
     participants_info = {}
+    # Keep annotations used by DISTINCT ON, including individual_account_id for mixed teams.
+    distinct_fields = statistics.query.distinct_fields
 
     if data_1st_u:
         lasts = {}
@@ -335,11 +346,10 @@ def _standings_highlight(contest, statistics, options):
         force_highlight = options.get("force_highlight")
         if more:
             more["n"] = 0
-        for s in statistics:
-            if s.place_as_int is None:
-                continue
-            string = s.addition.get(data_1st_u["field"]) if "field" in data_1st_u else s.account.key
-            if string is None:
+        field = f"addition__{data_1st_u['field']}" if "field" in data_1st_u else "account__key"
+        rows = statistics.values_list("pk", "place_as_int", "solving", "addition__penalty", field, *distinct_fields)
+        for pk, place, solving, penalty, string, *_ in rows:
+            if place is None or string is None:
                 continue
             match = re.search(data_1st_u["regex"], string)
             if not match:
@@ -351,10 +361,7 @@ def _standings_highlight(contest, statistics, options):
                 continue
             add_quota = k in quotas or "default_quota" in data_1st_u
 
-            solving = s.solving
-            penalty = s.addition.get("penalty")
-
-            info = participants_info.setdefault(s.id, {})
+            info = participants_info.setdefault(pk, {})
             info["search"] = rf"regex:^{k}"
             info["first_u_key"] = k
             info["first_u_quota"] = quota
@@ -387,7 +394,7 @@ def _standings_highlight(contest, statistics, options):
                 })
             elif n_quota[k] <= quota:
                 n_highlight += 1
-                lasts[k] = s.id
+                lasts[k] = pk
                 info.update({"n": n_highlight, "solving": solving, "penalty": penalty})
                 if "n_highlight_prefix" in options:
                     info["prefix"] = options["n_highlight_prefix"]
@@ -397,7 +404,7 @@ def _standings_highlight(contest, statistics, options):
                     last_hl = info
             elif more and more["n"] < more["n_highlight"]:
                 more["n"] += 1
-                lasts[k] = s.id
+                lasts[k] = pk
                 info.update({
                     "n": more["n"],
                     "solving": solving,
@@ -413,16 +420,17 @@ def _standings_highlight(contest, statistics, options):
                 info["highlight"] = True
     elif "n_highlight" in options:
         if isinstance(options["n_highlight"], int):
-            for idx, s in enumerate(statistics[: options["n_highlight"]], 1):
-                participants_info[s.id] = {"n": idx}
+            rows = statistics.values("pk", *distinct_fields)[: options["n_highlight"]]
+            for idx, row in enumerate(rows, 1):
+                participants_info[row["pk"]] = {"n": idx}
         else:
             n_highlight = copy.deepcopy(options["n_highlight"])
             stats = statistics
             if "order_by" in n_highlight:
                 stats = stats.order_by(*n_highlight["order_by"])
-            for s in stats:
+            for pk, solving, addition, *_ in stats.values_list("pk", "solving", "addition", *distinct_fields):
                 for param in n_highlight["params"]:
-                    value = s.addition.get(param["field"])
+                    value = addition.get(param["field"])
                     if not value:
                         continue
                     if param.get("regex"):
@@ -433,10 +441,10 @@ def _standings_highlight(contest, statistics, options):
                     values = param.setdefault("_values", {})
                     counter = values.setdefault(value, {})
                     counter["count"] = counter.get("count", 0) + 1
-                    last_score = (s.solving, s.addition.get("penalty"))
+                    last_score = (solving, addition.get("penalty"))
                     if counter["count"] <= param["number"] or counter.get("_last") == last_score:
-                        participants_info[s.id] = {"highlight": True}
-                        ret.setdefault("statistics_ids", set()).add(s.id)
+                        participants_info[pk] = {"highlight": True}
+                        ret.setdefault("statistics_ids", set()).add(pk)
                         if param.get("all"):
                             counter["_last"] = last_score
     ret.update({
@@ -458,6 +466,35 @@ def _get_order_by(fields):
         order_field = order_field.desc() if desc else order_field.asc()
         order_by.append(order_field)
     return order_by
+
+
+def _first_standings_page(statistics, size, *, standard_order):
+    if not standard_order:
+        return list(statistics[: size + 1])
+
+    # Don't sort the entire tied upsolving group just to fetch LazyPaginator's extra row.
+    rows = list(statistics.filter(place_as_int__isnull=False)[: size + 1])
+    unplaced = statistics.filter(place_as_int__isnull=True).select_related(None)
+    if len(rows) < size:
+        rows.extend(unplaced[: size - len(rows) + 1])
+    elif len(rows) == size and unplaced.exists():
+        rows.append(None)  # LazyPaginator discards the extra item.
+    return rows
+
+
+def _find_standings_target(statistics, order, statistic_id, standard_order, *, pin_upsolving):
+    """Return a ranked row or an upsolving result to pin outside the page."""
+    if standard_order:
+        target = statistics.filter(pk=statistic_id).first()
+        if target is None:
+            return None, None
+        if target.place_as_int is not None:
+            statistics = statistics.filter(place_as_int__isnull=False)
+        elif pin_upsolving and target.skip_in_stats:
+            problems = target.addition.get("problems") or {}
+            if any(isinstance(p, dict) and "upsolving" in p for p in problems.values()):
+                return None, target
+    return _get_standings_row(statistics, order, statistic_id), None
 
 
 def _get_standings_row(statistics, order, statistic_id):
@@ -522,7 +559,7 @@ def standings_charts(request, context):
     problems = context["problems"]
     statistics = context["statistics"]
     timeline = context["contest_timeline"]
-    contests_timelines = context["contests_timelines"] or {}
+    contests_timelines = context["contests_timelines"]
     params = context["params"]
 
     statistics = statistics.prefetch_related(None)
@@ -545,8 +582,11 @@ def standings_charts(request, context):
     top_values = []
     scores_values = []
     int_scores = True
-    my_values = {}
+    my_values = {"problems": {}}
     is_stage = hasattr(contest, "stage") and contest.stage is not None
+    # Filtering before DISTINCT ON could select a different team representative.
+    if not is_stage and not statistics.query.distinct_fields:
+        statistics = statistics.filter(skip_in_stats=False)
     is_scoring = contest.standings_kind in {"cf", "scoring"}
 
     full_scores = {}
@@ -623,7 +663,7 @@ def standings_charts(request, context):
 
             problems_values[key].append(time)
             if is_my_stat:
-                my_values.setdefault("problems", {})[key] = time
+                my_values["problems"][key] = time
 
         if is_top and scores_info["times"]:
             top_values.append(scores_info)
@@ -710,7 +750,7 @@ def standings_charts(request, context):
         problems_chart["fields"].append(short)
         problems_chart["labels"][short] = get_problem_title(problem)
 
-        if short in my_values.get("problems", {}):
+        if short in my_values["problems"]:
             idx = bisect.bisect(problems_bins, my_values["problems"][short]) - 1
             if idx < len(problems_chart["data"]):
                 my_data.append({"x": problems_bins[idx], "y": problems_chart["data"][idx][short], "field": short})
@@ -887,6 +927,7 @@ def render_standings_paging(contest, statistics, with_detail=True):
         "contest_timeline": contest.get_timeline_info(),
         "has_country": has_country,
         "with_detail": with_detail,
+        "standings_country_codes": {},
         "standings_scoreformat_cache": {},
         "find_me": None,
         "per_page": contest.standings_per_page,
@@ -924,7 +965,7 @@ def update_standings_socket(contest, statistics):
     async_to_sync(channel_layer.group_send)(contest.channel_group_name, context)
 
 
-def get_standings_mod_penalty(contest, division, problems, statistics):
+def get_standings_mod_penalty(contest, division, problems, statistics, first=None):
     for p in problems:
         if "full_score" in p and isinstance(p["full_score"], (int, float)) and abs(p["full_score"] - 1) > 1e-9:
             return None
@@ -932,7 +973,9 @@ def get_standings_mod_penalty(contest, division, problems, statistics):
     if contest.duration_in_secs and all("time" not in k for k in contest_fields):
         if division and division != "any":
             statistics = statistics.filter(addition__division=division)
-        first = statistics.values("addition", "solving", *statistics.query.distinct_fields).first()
+            first = None
+        if first is None:
+            first = statistics.values("addition", "solving", *statistics.query.distinct_fields).first()
         if first:
             addition = first["addition"]
             penalty = addition.get("penalty")
@@ -1126,6 +1169,7 @@ def get_advancing_contests(contest):
 @inject_contest()
 def standings(request, contest, other_contests=None, template="standings.html", extra_context=None):
     context = {}
+    full_page = template == "standings.html"
     contests_timelines = {}
     contests_ids = {}
     contests = [contest, *(other_contests or [])]
@@ -1201,7 +1245,8 @@ def standings(request, contest, other_contests=None, template="standings.html", 
 
     per_page = 50 if contests_ids else contest.standings_per_page
     per_page_more = per_page if find_me else 200
-    if is_yes(request.GET.get("fulltable")) and request.user.has_perm("clist.view_full_table"):
+    full_table = is_yes(request.GET.get("fulltable")) and request.user.has_perm("clist.view_full_table")
+    if full_table:
         per_page = contest.n_statistics
         per_page_more = contest.n_statistics
 
@@ -1385,7 +1430,7 @@ def standings(request, contest, other_contests=None, template="standings.html", 
     if n_highlight_context.get("statistics_ids"):
         add_field_to_select("highlight")
 
-    chats = coder.chats.all() if coder else None
+    chats = coder.chats.all() if coder and (full_page or request.GET.getlist("chat")) else None
     if chats:
         options_values = {c.chat_id: c.title for c in chats}
         fields_to_select["chat"] = {
@@ -1401,7 +1446,11 @@ def standings(request, contest, other_contests=None, template="standings.html", 
             request.logger.warning(f"You are not a member of chat = {c}")
 
     list_uuids = [v for v in request.GET.getlist("list") if v]
-    coder_lists, list_uuids = CoderList.filter_for_coder_and_uuids(coder=coder, uuids=list_uuids, logger=request.logger)
+    coder_lists = []
+    if full_page or list_uuids or is_yes(request.GET.get("add_to_list")):
+        coder_lists, list_uuids = CoderList.filter_for_coder_and_uuids(
+            coder=coder, uuids=list_uuids, logger=request.logger
+        )
     add_to_list = bool(is_yes(request.GET.get("add_to_list")) and coder_lists)
     if coder_lists:
         options_values = {str(v.uuid): v.name for v in coder_lists}
@@ -1429,29 +1478,27 @@ def standings(request, contest, other_contests=None, template="standings.html", 
     if sort_by_fields and (sort_fields or always_show_fields.get("sort_fields")):
         add_field_to_select("sort_fields")
 
-    paginate_on_scroll = True
-    force_both_scroll = False
-
     enable_timeline = False
     timeline = None
+    first_statistic = None
     if contest.duration_in_secs:
-        first_statistic = statistics.values("addition", *statistics.query.distinct_fields).first()
-        if first_statistic is not None:
+        first_statistic = statistics.values("addition", "solving", *statistics.query.distinct_fields).first() or {}
+        if first_statistic:
             first_problems = list(first_statistic["addition"].get("problems", {}).values())
             enable_timeline = all(not is_reject(p) for p in first_problems) or any("time" in p for p in first_problems)
+    contest_timeline = contest.get_timeline_info()
+    enable_timeline = (enable_timeline and contest_timeline) or contest.is_stage()
     if enable_timeline and "timeline" in request.GET:
         timeline = request.GET.get("timeline") or "show"
         if timeline and re.match(r"^(show|unfreezing|play|[01]|[01]?(?:\.[0-9]+)?|[0-9]+(?::[0-9]+){2})$", timeline):
             if ":" in timeline:
                 val = reduce(lambda x, y: x * 60 + int(y), timeline.split(":"), 0)
-                timeline = f"{val / contest.duration_in_secs:.6f}"
+                timeline = f"{val / contest.duration_in_secs:.6f}" if contest.duration_in_secs else None
         else:
             timeline = None
-    contest_timeline = contest.get_timeline_info()
-    enable_timeline = (enable_timeline and contest_timeline) or contest.is_stage()
 
     problems = get_standings_problems(contest, division)
-    mod_penalty = get_standings_mod_penalty(contest, division, problems, statistics)
+    mod_penalty = get_standings_mod_penalty(contest, division, problems, statistics, first_statistic)
     freeze_duration_factor = options.get("freeze_duration_factor", settings.STANDINGS_FREEZE_DURATION_FACTOR_DEFAULT)
     freeze_duration_factor = request.GET.get("t_freeze", freeze_duration_factor)
     freeze_duration = (mod_penalty or "t_freeze" in request.GET) and freeze_duration_factor
@@ -1800,34 +1847,49 @@ def standings(request, contest, other_contests=None, template="standings.html", 
         }
         for medal in settings.ORDERED_MEDALS_:
             labels_groupby[f"n_{medal}"] = "Number of " + medals.get(medal, {}).get("value", medal)
-        num_rows_groupby = statistics.count()
-        map_colors_groupby = {s["groupby"]: idx for idx, s in enumerate(statistics)}
+        statistics = list(statistics)
+        if full_page:
+            context["pie_limit_rows_groupby"] = 50
+            context["num_rows_groupby"] = len(statistics)
+            context["map_colors_groupby"] = {s["groupby"]: idx for idx, s in enumerate(statistics)}
     else:
         groupby = "none"
         labels_groupby = None
-        num_rows_groupby = None
-        map_colors_groupby = None
 
-    # find me
-    if find_me and groupby == "none":
-        find_me_stat = _get_standings_row(statistics, order, find_me)
+    virtual_start = VirtualStart.objects.filter(contest=contest, coder=coder).first() if coder else None
+    with_virtual_start = bool(virtual_start and virtual_start.is_active() and enable_timeline)
+    if with_virtual_start:
+        timeline = None
+
+    is_charts = is_yes(request.GET.get("charts"))
+    standard_order = (
+        groupby == "none"
+        and not contests_ids
+        and not inplace_division
+        and not statistics.query.distinct_fields
+        and order in (["place_as_int", "-solving", "pk"], ["place_as_int", "-solving", "penalty", "pk"])
+    )
+    paging_free = "querystring_key" not in request.GET and "standings_paging" not in request.GET
+    force_both_scroll = False
+    find_me_stat = None
+    pinned = None
+    if find_me and groupby == "none" and (paging_free or statistics.query.distinct_fields):
+        find_me_stat, pinned = _find_standings_target(
+            statistics, order, find_me, standard_order, pin_upsolving=not (timeline or with_virtual_start)
+        )
         if find_me_stat is not None:
             find_me = find_me_stat["pk"]
             row_number = find_me_stat["row_number"]
-            paging_free = "querystring_key" not in request.GET and "standings_paging" not in request.GET
             if paging_free and row_number > per_page:
                 paging = (row_number - per_page - 1) // per_page_more + 2
                 old_mutable = request.GET._mutable
                 request.GET._mutable = True
                 request.GET["querystring_key"] = "standings_paging"
-                request.GET["standings_paging"] = paging
+                request.GET["standings_paging"] = str(paging)
                 request.GET._mutable = old_mutable
                 force_both_scroll = True
-            paginate_on_scroll = False
-        else:
+        elif pinned is None:
             request.logger.warning(f"Not found statistic = {find_me}")
-    else:
-        find_me_stat = None
 
     my_statistics = []
     my_stat = None
@@ -1838,11 +1900,13 @@ def standings(request, contest, other_contests=None, template="standings.html", 
             my_stat = next(iter(my_statistics))
             params["find_me"] = my_stat.pk
             if (
-                my_stat.place_as_int
+                full_page
+                and my_stat.place_as_int
                 and find_me_stat
                 and (not find_me_stat["place_as_int"] or find_me_stat["place_as_int"] > my_stat.place_as_int)
             ):
                 context["my_statistics_rev"] = True
+                context["row_offset"] = -len(my_statistics)
 
     # field_instead_key
     field_instead_key = request.GET.get("field_instead_key")
@@ -1857,13 +1921,60 @@ def standings(request, contest, other_contests=None, template="standings.html", 
     name_instead_key = contest.info.get("standings", {}).get("name_instead_key", name_instead_key)
     context["name_instead_key"] = name_instead_key
 
-    virtual_start = VirtualStart.objects.filter(contest=contest, coder=coder).first() if coder else None
-    with_virtual_start = bool(virtual_start and virtual_start.is_active() and enable_timeline)
-    if with_virtual_start:
-        timeline = None
+    page_number, _, first_page_hash = request.GET.get("standings_paging", "").partition("_")
+    remainder = template == "standings_paging.html" and page_number == "remainder"
+    small_table = (
+        groupby == "none"
+        and not (is_charts or find_me or full_table or timeline or with_virtual_start or contests_ids)
+        and contest.is_over()
+        and not contest.has_hidden_results
+        and contest.n_statistics == per_page
+        and STANDINGS_INITIAL_ROWS < per_page <= 500
+    )
+    split_page = (
+        small_table
+        and (paging_free or remainder)
+        and not request.GET.get("scroll_up")
+        and "__cf_chk__" not in request.GET  # Avoid retrying a challenged request on every reload.
+    )
+    if remainder and not split_page:
+        # The contest changed between requests. Never append page one a second time.
+        return HttpResponse(status=204)
+
+    if split_page and not remainder:
+        per_page = STANDINGS_INITIAL_ROWS
+
+    page_rows = None
+    if split_page or (standard_order and not is_charts and page_number in ("", "1")):
+        page_rows = _first_standings_page(statistics, per_page, standard_order=standard_order)
+        if pinned and pinned not in page_rows[:per_page]:
+            context["pinned_upsolving"] = True
+            if pinned not in my_statistics:
+                pinned.floating = True
+                context["pinned_statistics"] = [pinned]
+
+    if split_page and (remainder or len(page_rows) > per_page):
+        # The next rows must match both the header and the participants already shown.
+        first_ids = [row.pk for row in page_rows[:STANDINGS_INITIAL_ROWS]]
+        columns = (
+            bool(n_highlight_context.get("data_1st_u")),
+            versus_data.get("fields", []) if versus_data else None,
+            bool(mod_penalty),
+            list(fields),
+            [(get_problem_short(p), p.get("full_score"), p.get("time_in_seconds")) for p in problems],
+            [p.get("first_ac") for p in problems] if division == "any" else None,
+        )
+        page_hash = hashlib.sha256(str((first_ids, columns)).encode()).hexdigest()
+        if not remainder:
+            context["remainder_page"] = f"remainder_{page_hash}"
+        elif page_hash != first_page_hash:
+            return HttpResponse(status=204)
+        else:
+            page_rows = page_rows[STANDINGS_INITIAL_ROWS:]
+            per_page -= STANDINGS_INITIAL_ROWS
+            context["row_offset"] = STANDINGS_INITIAL_ROWS
 
     inner_scroll = not request.user_agent.is_mobile and not is_yes(request.GET.get("force_default_scroll"))
-    is_charts = is_yes(request.GET.get("charts"))
     with_table_inner_scroll = (
         inner_scroll
         and (not groupby or groupby == "none")
@@ -1884,6 +1995,7 @@ def standings(request, contest, other_contests=None, template="standings.html", 
         "versus_data": versus_data,
         "versus_statistic_id": versus_statistic_id,
         "standings_options": options,
+        "standings_country_codes": {},
         "standings_scoreformat_cache": {},
         "has_alternative_result": with_detail and options.get("alternative_result_field"),
         "mod_penalty": mod_penalty,
@@ -1897,7 +2009,8 @@ def standings(request, contest, other_contests=None, template="standings.html", 
         "contests_by_id": {c.pk: c for c in contests} if other_contests else {},
         "contests_timelines": contests_timelines,
         "statistics": statistics,
-        "my_statistics": my_statistics,
+        "page_rows": page_rows,
+        "my_statistics": my_statistics if full_page else [],
         "virtual_start": virtual_start,
         "virtual_start_statistics": virtual_start.statistics() if with_virtual_start else None,
         "with_virtual_start": with_virtual_start,
@@ -1913,7 +2026,7 @@ def standings(request, contest, other_contests=None, template="standings.html", 
         "has_country": has_country,
         "per_page": per_page,
         "per_page_more": per_page_more,
-        "paginate_on_scroll": paginate_on_scroll,
+        "paginate_on_scroll": not (small_table or find_me_stat or pinned),
         "force_both_scroll": force_both_scroll,
         "with_row_num": with_row_num,
         "merge_problems": merge_problems,
@@ -1926,10 +2039,7 @@ def standings(request, contest, other_contests=None, template="standings.html", 
         "with_autoreload": with_autoreload,
         "find_me": find_me,
         "groupby": groupby,
-        "pie_limit_rows_groupby": 50,
         "labels_groupby": labels_groupby,
-        "num_rows_groupby": num_rows_groupby,
-        "map_colors_groupby": map_colors_groupby,
         "advance": contest.info.get("advance"),
         "timezone": get_timezone(request),
         "timeformat": get_timeformat(request),
@@ -1950,8 +2060,11 @@ def standings(request, contest, other_contests=None, template="standings.html", 
     })
 
     context.update(n_highlight_context)
-    context["can_view_contest_live_log"] = can_view_live_related(request.user, contest)
-    context["can_update_statistics"] = has_update_statistics_permission(request.user, contest)
+    if full_page:
+        rows = statistics if groupby != "none" else page_rows
+        context["has_statistics"] = bool(rows) if rows is not None else statistics.distinct().exists
+        context["can_view_contest_live_log"] = can_view_live_related(request.user, contest)
+        context["can_update_statistics"] = has_update_statistics_permission(request.user, contest)
 
     if extra_context is not None:
         context.update(extra_context)

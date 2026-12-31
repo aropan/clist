@@ -1,5 +1,12 @@
 {% if not without_pagination %}
-{% if force_both_scroll or not request.GET.scroll_up %}
+{% if remainder_page %}
+<tr class="standings-remainder">
+  <td colspan="100%">
+    <a href="{% url_transform request standings_paging=remainder_page %}">more</a>
+    <span hidden>loading</span>
+  </td>
+</tr>
+{% elif force_both_scroll or not request.GET.scroll_up %}
 {% show_more_table %}
 {% endif %}
 {% endif %}
