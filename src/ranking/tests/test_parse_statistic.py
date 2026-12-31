@@ -27,7 +27,7 @@ from ranking import standings, views
 from ranking.management.commands import parse_statistic
 from ranking.management.commands.calculate_rating_prediction import ELO_MMR_RATING_FIELDS
 from ranking.management.commands.parse_statistic import Command, get_standings_log_summary, log_long_operation
-from ranking.management.modules import atcoder, hackerrank
+from ranking.management.modules import atcoder, hackerrank, yandex
 from ranking.management.modules.common import BaseModule
 from ranking.models import Account, AccountRenaming, AccountType, Module, Statistics
 from ranking.tests import test_calculate_rating_prediction
@@ -841,6 +841,64 @@ class ParseStatisticConcurrencyTest(StandingsFixture, TestCase):
         self.contest.refresh_from_db()
         assert self.contest.statistics_update_required
         assert self.contest.parsed_time == parsed_time
+
+    def test_yandex_no_results_retries_soon_after_finish(self):
+        self.contest.url = "https://official.contest.yandex.ru/CYF/contest/76068/standings"
+        self.contest.has_unlimited_statistics = True
+        self.contest.parsed_time = None
+        self.contest.save()
+        now = self.contest.end_time + timedelta(minutes=10)
+        empty = '<div class="msg msg_type_info">Нет результатов</div>'
+        with (
+            mock.patch.object(parse_statistic, "timezone_now", return_value=now),
+            mock.patch.object(yandex, "request_get", return_value=empty),
+        ):
+            result = self.run_with_plugin(yandex.Statistic)
+        self.contest.refresh_from_db()
+        assert result.status == parse_statistic.EventStatus.COMPLETED
+        assert self.contest.statistic_timing == now + timedelta(minutes=5)
+
+    def test_yandex_no_results_preserves_standings_and_uses_unlimited_schedule(self):
+        self.contest.url = "https://official.contest.yandex.ru/CYF/contest/76068/standings"
+        self.contest.upsolving_url = "https://official.contest.yandex.ru/CYF/contest/76115/standings"
+        self.contest.start_time -= timedelta(days=30)
+        self.contest.end_time -= timedelta(days=30)
+        self.contest.has_unlimited_statistics = True
+        self.contest.statistics_update_required = True
+        self.contest.parsed_time = None
+        self.contest.save()
+        empty = '<div class="msg msg_type_info"><span class="hr-icon"><svg></svg></span>Нет результатов</div>'
+        with mock.patch.object(yandex, "request_get", return_value=empty):
+            result = self.run_with_plugin(yandex.Statistic, with_reparse=True)
+        self.contest.refresh_from_db()
+        assert result.status == parse_statistic.EventStatus.COMPLETED
+        assert not self.contest.statistics_update_required
+        assert self.contest.statistic_timing == self.contest.parsed_time + timedelta(days=1)
+        assert not Statistics.objects.filter(contest=self.contest).exists()
+
+        account = Account.objects.create(resource=self.resource, key="alice")
+        stat = Statistics.objects.create(
+            resource=self.resource, contest=self.contest, account=account, place="1", solving=10
+        )
+        self.contest.info["problems"] = [{"short": "A"}]
+        self.contest.save(update_fields=["info"])
+        with mock.patch.object(yandex, "request_get", return_value='<div class="msg msg_type_info">No results</div>'):
+            result = self.run_with_plugin(yandex.Statistic)
+        assert result.status == parse_statistic.EventStatus.COMPLETED
+        self.contest.refresh_from_db()
+        stat.refresh_from_db()
+        assert (stat.place, stat.solving) == ("1", 10)
+        assert self.contest.info["problems"] == [{"short": "A"}]
+
+        now = timezone.now()
+        with (
+            mock.patch.object(parse_statistic, "timezone_now", return_value=now),
+            mock.patch.object(yandex, "request_get", return_value='<div class="msg msg_type_info">Unavailable</div>'),
+        ):
+            result = self.run_with_plugin(yandex.Statistic)
+        self.contest.refresh_from_db()
+        assert result.status == parse_statistic.EventStatus.WARNING
+        assert self.contest.statistic_timing == now + self.resource.module.delay_on_error
 
     def test_no_update_results_does_not_advance_cursors(self):
         class Statistic(hackerrank.Statistic):

@@ -3290,16 +3290,21 @@ class Command(BaseCommand):
                     delay = min(delay, module.delay_on_success if parsed else module.delay_on_error)
                 if now < contest.end_time and module.long_contest_divider:
                     delay = min(delay, contest.full_duration / module.long_contest_divider)
-                if not parsed and contest.end_time < now < contest.end_time + module.shortly_after:
-                    delay = min(delay, module.delay_shortly_after)
                 if now < contest.end_time < now + delay:
                     delay = min(delay, contest.end_time + (module.min_delay_after_end or timedelta(minutes=7)) - now)
 
                 timing_statistic_delta_seconds = contest.info.get("_timing_statistic_delta_seconds")
-                if is_unlimited_statistics and timing_statistic_delta_seconds and parsed:
+                if (
+                    is_unlimited_statistics
+                    and timing_statistic_delta_seconds
+                    and event_status == EventStatus.COMPLETED
+                    and (parsed or unavailable)
+                ):
                     delay = timedelta(seconds=timing_statistic_delta_seconds)
                 elif timing_statistic_delta_seconds:
                     delay = min(delay, timedelta(seconds=timing_statistic_delta_seconds))
+                if not parsed and contest.end_time < now < contest.end_time + module.shortly_after:
+                    delay = min(delay, module.delay_shortly_after)
 
                 contest.statistic_timing = now + delay
                 contest.save(update_fields=["statistic_timing"])

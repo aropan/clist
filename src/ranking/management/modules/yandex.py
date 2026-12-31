@@ -485,6 +485,14 @@ class Statistic(BaseModule):
                     if standings_by_submissions:
                         LOG.warning(f"Not found table standings for {url}")
                         break
+                    empty_message = re.search(
+                        r'<div class="msg msg_type_info">\s*(?:<span[^>]*>.*?</span>)?'
+                        r"\s*(?:Нет результатов|No results)\s*</div>",
+                        page,
+                        re.DOTALL,
+                    )
+                    if empty_message and not upsolving and n_page == 1 and not pages:
+                        return {"action": "skip", "keep_results": True}
                     raise ExceptionParseStandings("Not found table standings")
 
                 html_table = match.group(0)
